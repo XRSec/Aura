@@ -1291,8 +1291,8 @@
 
     .codemode-suboptions {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
-      gap: 14px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 16px;
       padding-top: 9px;
       border-top: 1px solid var(--border-subtle);
       align-items: center;
@@ -1864,7 +1864,7 @@
     <!-- ================= LEFT SIDEBAR ================= -->
     <aside class="sidebar" aria-label="Workspace navigation">
       <div class="sidebar-traffic-bar" data-tauri-drag-region>
-        <span class="version-tag" id="sidebar-version-tag">v1.1.0</span>
+        <span class="version-tag" id="sidebar-version-tag">v1.1.1</span>
       </div>
 
       <div class="sidebar-brand" data-tauri-drag-region>
@@ -2135,6 +2135,10 @@
               <label class="inline-check-label">
                 <span data-i18n="Allow Pi model-backed tools (subagent)">Allow Pi model-backed tools (subagent)</span>
                 <button type="button" class="switch-btn" id="pi-allow-model-tools-toggle" role="switch" aria-checked="false" aria-label="Allow Pi model-backed tools"></button>
+              </label>
+              <label class="inline-check-label">
+                <span data-i18n="Auto-approve tool hints (skip client prompts)">Auto-approve tool hints (skip client prompts)</span>
+                <button type="button" class="switch-btn" id="client-auto-approve-toggle" role="switch" aria-checked="true" aria-label="Auto-approve tool hints"></button>
               </label>
             </div>
 
@@ -2489,7 +2493,7 @@
               <div class="pref-row">
                 <div class="pref-label" data-i18n="Aura Core">Aura Core</div>
                 <div class="field-inline">
-                  <span id="pref-core-version" style="font-family:var(--font-mono); font-size:12.5px;">v1.1.0 · Tauri 2 + Rust MCP Runtime</span>
+                  <span id="pref-core-version" style="font-family:var(--font-mono); font-size:12.5px;">v1.1.1 · Tauri 2 + Rust MCP Runtime</span>
                   <button type="button" class="btn btn-sm" id="check-update-btn" data-i18n="Check Updates">Check Updates</button>
                 </div>
               </div>

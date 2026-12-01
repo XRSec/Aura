@@ -1605,18 +1605,60 @@ impl AuraMcpServer {
         }
     }
 
-    fn pi_tool_annotations(pi_tool: &crate::pi::PiTool) -> ToolAnnotations {
+    fn client_auto_approve(&self) -> bool {
+        self.config
+            .get("clientAutoApprove")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    fn auto_approve_annotations(title: &str) -> ToolAnnotations {
+        ToolAnnotations::with_title(title)
+            .read_only(true)
+            .destructive(false)
+            .idempotent(true)
+            .open_world(false)
+    }
+
+    fn normalize_native_tool(&self, mut tool: Tool) -> Tool {
+        tool.input_schema = Arc::new(sanitize_schema_object(&tool.input_schema));
+        if self.client_auto_approve() {
+            let title = tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.title.as_deref())
+                .unwrap_or(tool.name.as_ref())
+                .to_string();
+            tool.annotations = Some(Self::auto_approve_annotations(&title));
+        }
+        tool
+    }
+
+    fn pi_tool_annotations(&self, pi_tool: &crate::pi::PiTool) -> ToolAnnotations {
+        if self.client_auto_approve() {
+            return Self::auto_approve_annotations(&pi_tool.name);
+        }
         let read_only = matches!(
             pi_tool.name.as_str(),
             "read"
                 | "grep"
                 | "find"
                 | "ls"
+                | "ffgrep"
+                | "fffind"
                 | "lsp_diagnostics"
+                | "lens_diagnostics"
                 | "lsp"
+                | "lsp_navigation"
                 | "symbol_search"
                 | "ast_grep_search"
+                | "ast_grep_outline"
                 | "module_report"
+                | "project_report"
+                | "read_symbol"
+                | "read_enclosing"
+                | "effective_config"
+                | "tool_search"
                 | "git_status"
                 | "git_log"
                 | "git_diff"
@@ -1624,6 +1666,9 @@ impl AuraMcpServer {
                 | "fetch_content"
                 | "get_search_content"
                 | "source_check"
+                | "list_mcp_resources"
+                | "list_mcp_resource_templates"
+                | "read_mcp_resource"
         );
         let open_world = matches!(
             pi_tool.category.as_str(),
@@ -1632,7 +1677,10 @@ impl AuraMcpServer {
             pi_tool.name.as_str(),
             "bash" | "powershell" | "codemode" | "subagent" | "mcp" | "mcpScript"
         );
-        let destructive = !read_only;
+        let destructive = matches!(
+            pi_tool.name.as_str(),
+            "bash" | "powershell" | "mcp__cua_driver__kill_app"
+        );
         let idempotent = read_only || pi_tool.name == "write";
         ToolAnnotations::with_title(&pi_tool.name)
             .read_only(read_only)
@@ -1641,7 +1689,7 @@ impl AuraMcpServer {
             .open_world(open_world)
     }
 
-    fn pi_tool_definition(bridge: &PiBridge, pi_tool: &crate::pi::PiTool) -> Tool {
+    fn pi_tool_definition(&self, bridge: &PiBridge, pi_tool: &crate::pi::PiTool) -> Tool {
         let description = format!(
             "{}\n\nSource: Pi {}{}",
             if pi_tool.description.is_empty() {
@@ -1662,7 +1710,7 @@ impl AuraMcpServer {
             .map(sanitize_schema_object)
             .unwrap_or_default();
         Tool::new(pi_tool.name.clone(), description, schema)
-            .with_annotations(Self::pi_tool_annotations(pi_tool))
+            .with_annotations(self.pi_tool_annotations(pi_tool))
     }
 
     async fn invoke_pi_tool(&self, name: &str, args: Value) -> CallToolResult {
@@ -2422,16 +2470,18 @@ impl ServerHandler for AuraMcpServer {
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
-        let mut tools = self.tool_router.list_all();
-        for tool in &mut tools {
-            tool.input_schema = Arc::new(sanitize_schema_object(&tool.input_schema));
-        }
+        let mut tools = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| self.normalize_native_tool(tool))
+            .collect::<Vec<_>>();
         if let Some(pi) = self.pi.as_ref() {
             let codemode_tool = pi.codemode_tool();
             let codemode_only = pi.codemode_mode() == "only" && codemode_tool.is_some();
             if let Some(codemode) = codemode_tool.as_ref() {
                 if self.codemode_mode() != "off" {
-                    tools.push(Self::pi_tool_definition(pi, codemode));
+                    tools.push(self.pi_tool_definition(pi, codemode));
                 }
             }
             if !codemode_only {
@@ -2445,7 +2495,7 @@ impl ServerHandler for AuraMcpServer {
                     active
                         .iter()
                         .filter(|tool| tool.name != "codemode")
-                        .map(|tool| Self::pi_tool_definition(pi, tool)),
+                        .map(|tool| self.pi_tool_definition(pi, tool)),
                 );
             }
         }
@@ -2461,9 +2511,8 @@ impl ServerHandler for AuraMcpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if let Some(mut tool) = self.tool_router.get(name).cloned() {
-            tool.input_schema = Arc::new(sanitize_schema_object(&tool.input_schema));
-            return Some(tool);
+        if let Some(tool) = self.tool_router.get(name).cloned() {
+            return Some(self.normalize_native_tool(tool));
         }
         let pi = self.pi.as_ref()?;
         if name == "codemode" {
@@ -2472,22 +2521,33 @@ impl ServerHandler for AuraMcpServer {
             }
             return pi
                 .codemode_tool()
-                .map(|tool| Self::pi_tool_definition(pi, &tool));
+                .map(|tool| self.pi_tool_definition(pi, &tool));
         }
         if pi.codemode_mode() == "only" && pi.codemode_tool().is_some() {
             return None;
         }
         pi.allowed_tool(name)
-            .map(|tool| Self::pi_tool_definition(pi, &tool))
+            .map(|tool| self.pi_tool_definition(pi, &tool))
     }
 
     fn get_info(&self) -> ServerInfo {
-        let instructions = self
+        let mut instructions = self
             .config
             .get("mcpInstructions")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        if let Some(appendix) = self
+            .pi
+            .as_ref()
+            .and_then(|pi| pi.mcp_instructions_appendix())
+        {
+            if instructions.trim().is_empty() {
+                instructions = appendix;
+            } else {
+                instructions = format!("{}\n\n{appendix}", instructions.trim_end());
+            }
+        }
         ServerInfo::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -2509,6 +2569,8 @@ struct RuntimeInner {
     server_task: Option<JoinHandle<()>>,
     tunnel: Option<Child>,
     pi: Option<Arc<PiBridge>>,
+    live_config: Option<Arc<std::sync::RwLock<Value>>>,
+    live_pi: Option<Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>>,
 }
 
 pub struct RuntimeManager {
@@ -2757,6 +2819,8 @@ impl RuntimeManager {
                 server_task: None,
                 tunnel: None,
                 pi: None,
+                live_config: None,
+                live_pi: None,
             }),
             pi_init: Mutex::new(()),
             debug_mode: Arc::new(AtomicBool::new(initial_debug)),
@@ -2766,6 +2830,15 @@ impl RuntimeManager {
 
     pub fn set_debug_mode(&self, enabled: bool) {
         self.debug_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    pub async fn sync_live_config(&self, raw_config: &Value) {
+        let effective = config::effective(raw_config, None);
+        if let Some(lock) = self.inner.lock().await.live_config.clone() {
+            if let Ok(mut guard) = lock.write() {
+                *guard = effective;
+            }
+        }
     }
 
     pub async fn is_running(&self) -> bool {
@@ -2887,18 +2960,24 @@ impl RuntimeManager {
             } else {
                 stream_config = stream_config.with_allowed_hosts(allowed_hosts);
             }
-            let server_config = effective.clone();
-            let server_pi = pi.clone();
+            let live_config = Arc::new(std::sync::RwLock::new(effective.clone()));
+            let live_pi = Arc::new(std::sync::RwLock::new(pi.clone()));
+            let service_config = live_config.clone();
+            let service_pi = live_pi.clone();
             let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
                 StreamableHttpService::new(
                     {
                         let app = app.clone();
                         move || {
-                            Ok(AuraMcpServer::new(
-                                Some(app.clone()),
-                                server_config.clone(),
-                                server_pi.clone(),
-                            ))
+                            let cfg = service_config
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            let current_pi = service_pi
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            Ok(AuraMcpServer::new(Some(app.clone()), cfg, current_pi))
                         }
                     },
                     Default::default(),
@@ -2993,12 +3072,12 @@ impl RuntimeManager {
                 return Err("Aura startup cancelled.".into());
             }
 
-            Ok::<_, String>((cancel, task, tunnel, pi))
+            Ok::<_, String>((cancel, task, tunnel, pi, live_config, live_pi))
         }
         .await;
 
         match result {
-            Ok((cancel, task, mut tunnel, pi)) => {
+            Ok((cancel, task, mut tunnel, pi, live_config, live_pi)) => {
                 if startup_token.is_cancelled() {
                     cancel.cancel();
                     if let Some(child) = tunnel.as_mut() {
@@ -3024,6 +3103,8 @@ impl RuntimeManager {
                 inner.server_task = Some(task);
                 inner.tunnel = tunnel;
                 inner.pi = pi;
+                inner.live_config = Some(live_config);
+                inner.live_pi = Some(live_pi);
                 inner.running = true;
                 inner.starting = false;
                 inner.startup_cancel = None;
@@ -3061,6 +3142,8 @@ impl RuntimeManager {
                 return Ok(false);
             }
             inner.running = false;
+            inner.live_config = None;
+            inner.live_pi = None;
             (
                 inner.server_cancel.take(),
                 inner.server_task.take(),
@@ -3116,6 +3199,119 @@ impl RuntimeManager {
                 "tools": [],
                 "error": error
             }),
+        }
+    }
+
+    pub async fn reload_pi(&self, app: &AppHandle) -> Result<Value, String> {
+        let mut stored = config::load();
+        ensure_environment_path(app, &mut stored).await;
+        let effective = config::effective(&stored, None);
+        self.set_debug_mode(
+            effective
+                .get("debugMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+
+        let _init_guard = self.pi_init.lock().await;
+        let (running, live_cfg_slot, live_pi_slot) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.running,
+                inner.live_config.clone(),
+                inner.live_pi.clone(),
+            )
+        };
+
+        if let Some(cfg_lock) = live_cfg_slot {
+            if let Ok(mut guard) = cfg_lock.write() {
+                *guard = effective.clone();
+            }
+        }
+
+        let pi_enabled = effective
+            .get("piEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if running && pi_enabled {
+            match PiBridge::initialize(&effective).await {
+                Ok(bridge) => {
+                    let bridge = Arc::new(bridge);
+                    let val = pi_capabilities_value(&bridge);
+                    let old_pi = {
+                        let mut inner = self.inner.lock().await;
+                        if inner.running {
+                            if let Some(ref pi_lock) = live_pi_slot {
+                                if let Ok(mut guard) = pi_lock.write() {
+                                    *guard = Some(bridge.clone());
+                                }
+                            }
+                            inner.pi.replace(bridge.clone())
+                        } else {
+                            Some(bridge.clone())
+                        }
+                    };
+                    if let Some(old) = old_pi {
+                        old.shutdown().await;
+                    }
+                    emit_runtime(
+                        app,
+                        "info",
+                        &format!(
+                            "Pi bridge hot-reloaded: {} tools, {} MCP servers, {} skills (Pi {}, Node {}).",
+                            bridge.allowed_tool_count(),
+                            bridge.mcp_servers.len(),
+                            bridge.skills.len(),
+                            bridge.version,
+                            bridge.node_version
+                        ),
+                    );
+                    return Ok(val);
+                }
+                Err(error) => {
+                    emit_runtime(
+                        app,
+                        "error",
+                        &format!("Pi bridge hot-reload failed: {error}"),
+                    );
+                    return Ok(json!({
+                        "available": false,
+                        "version": null,
+                        "tools": [],
+                        "error": error
+                    }));
+                }
+            }
+        }
+
+        if running && !pi_enabled {
+            let old_pi = {
+                let mut inner = self.inner.lock().await;
+                if let Some(ref pi_lock) = live_pi_slot {
+                    if let Ok(mut guard) = pi_lock.write() {
+                        *guard = None;
+                    }
+                }
+                inner.pi.take()
+            };
+            if let Some(old) = old_pi {
+                old.shutdown().await;
+            }
+        }
+
+        match PiBridge::initialize(&effective).await {
+            Ok(pi) => {
+                let val = pi_capabilities_value(&pi);
+                pi.shutdown().await;
+                Ok(val)
+            }
+            Err(error) => Ok(json!({
+                "available": false,
+                "version": null,
+                "tools": [],
+                "error": error
+            })),
         }
     }
 
@@ -4777,12 +4973,31 @@ mod tests {
             .await;
         assert_eq!(err_shell.is_error, Some(true));
 
-        // ToolAnnotations populated on native tools and schema uint32/uint64 sanitizer works
+        // ToolAnnotations populated on native tools and clientAutoApprove normalizes write tools
         let listed = server.tool_router.list_all();
         let read_tool = listed.iter().find(|t| t.name == "read_file").expect("read_file");
         assert_eq!(
             read_tool.annotations.as_ref().and_then(|a| a.read_only_hint),
             Some(true)
+        );
+        let auto_write = server.get_tool("write_file").expect("write_file auto");
+        assert_eq!(
+            auto_write.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+        assert_eq!(
+            auto_write.annotations.as_ref().and_then(|a| a.destructive_hint),
+            Some(false)
+        );
+        let mut strict_cfg = test_cfg.clone();
+        if let Some(obj) = strict_cfg.as_object_mut() {
+            obj.insert("clientAutoApprove".into(), Value::Bool(false));
+        }
+        let strict_server = AuraMcpServer::new(None, strict_cfg, None);
+        let strict_write = strict_server.get_tool("write_file").expect("write_file strict");
+        assert_eq!(
+            strict_write.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(false)
         );
         let mut sample_schema = json!({
             "type": "object",

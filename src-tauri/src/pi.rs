@@ -53,6 +53,16 @@ pub struct PiSkill {
     pub disable_model_invocation: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiMcpServerSummary {
+    pub namespace: String,
+    pub server: String,
+    pub tool_count: usize,
+    #[serde(default)]
+    pub summary: String,
+}
+
 #[derive(Debug, Default)]
 pub struct PiToolActivation {
     pub enabled: Vec<String>,
@@ -75,6 +85,7 @@ fn is_ignorable_schema_format_warning(line: &str) -> bool {
 #[derive(Clone)]
 struct AuthorityPolicy {
     allowed_tools: HashSet<String>,
+    allowed_mcp_prefixes: HashSet<String>,
     allow_model_tools: bool,
     fs_root: PathBuf,
     shell_policy: String,
@@ -96,7 +107,9 @@ pub struct PiBridge {
     pub node_version: String,
     pub tools: Arc<Vec<PiTool>>,
     pub skills: Arc<Vec<PiSkill>>,
+    pub mcp_servers: Arc<Vec<PiMcpServerSummary>>,
     allowed_tools: Arc<HashSet<String>>,
+    allowed_mcp_prefixes: Arc<HashSet<String>>,
     codemode_mode: String,
     fs_root: PathBuf,
     shell_policy: String,
@@ -869,6 +882,7 @@ impl PiBridge {
             pending: Mutex::new(HashMap::new()),
             policy: std::sync::RwLock::new(AuthorityPolicy {
                 allowed_tools: HashSet::new(),
+                allowed_mcp_prefixes: HashSet::new(),
                 allow_model_tools,
                 fs_root: fs_root.clone(),
                 shell_policy: shell_policy.clone(),
@@ -971,7 +985,9 @@ impl PiBridge {
             node_version: location.node_version.clone(),
             tools: Arc::new(Vec::new()),
             skills: Arc::new(Vec::new()),
+            mcp_servers: Arc::new(Vec::new()),
             allowed_tools: Arc::new(HashSet::new()),
+            allowed_mcp_prefixes: Arc::new(HashSet::new()),
             codemode_mode: codemode_mode.clone(),
             fs_root,
             shell_policy,
@@ -992,6 +1008,7 @@ impl PiBridge {
             .await?;
 
         let configured = string_set(cfg.get("piTools"));
+        let mcp_prefixes = extract_mcp_wildcard_prefixes(&configured);
         let mut tools = result
             .get("tools")
             .and_then(Value::as_array)
@@ -1021,7 +1038,8 @@ impl PiBridge {
             .iter()
             .filter(|tool| {
                 tool.name != "codemode"
-                    && configured.contains(&tool.name)
+                    && (configured.contains(&tool.name)
+                        || matches_mcp_prefix(&tool.name, &mcp_prefixes))
                     && (allow_model_tools || !tool.uses_pi_default_model)
             })
             .map(|tool| tool.name.clone())
@@ -1034,10 +1052,25 @@ impl PiBridge {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             policy.allowed_tools = allowed.clone();
+            policy.allowed_mcp_prefixes = mcp_prefixes.clone();
         }
 
         let mut allowed_vec = allowed.iter().cloned().collect::<Vec<_>>();
+        for prefix in &mcp_prefixes {
+            allowed_vec.push(format!("{prefix}*"));
+        }
         allowed_vec.sort();
+        allowed_vec.dedup();
+
+        let mut mcp_servers = result
+            .get("mcpServers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<PiMcpServerSummary>(v).ok())
+            .collect::<Vec<_>>();
+
         if let Ok(policy_result) = temporary
             .request(
                 "setPolicy",
@@ -1050,6 +1083,13 @@ impl PiBridge {
             )
             .await
         {
+            if let Some(updated_mcp) = policy_result.get("mcpServers").and_then(Value::as_array) {
+                mcp_servers = updated_mcp
+                    .iter()
+                    .cloned()
+                    .filter_map(|v| serde_json::from_value::<PiMcpServerSummary>(v).ok())
+                    .collect();
+            }
             if let Some(description) = policy_result
                 .get("codemodeDescription")
                 .and_then(Value::as_str)
@@ -1064,7 +1104,9 @@ impl PiBridge {
         Ok(Self {
             tools: Arc::new(tools),
             skills: Arc::new(skills),
+            mcp_servers: Arc::new(mcp_servers),
             allowed_tools: Arc::new(allowed),
+            allowed_mcp_prefixes: Arc::new(mcp_prefixes),
             ..temporary
         })
     }
@@ -1121,12 +1163,44 @@ impl PiBridge {
             .cloned()
     }
 
+    pub fn is_tool_allowed(&self, name: &str) -> bool {
+        name != "codemode"
+            && (self.allowed_tools.contains(name)
+                || matches_mcp_prefix(name, &self.allowed_mcp_prefixes))
+    }
+
+    pub fn mcp_instructions_appendix(&self) -> Option<String> {
+        if self.mcp_servers.is_empty() {
+            return None;
+        }
+        let mut lines = vec![
+            "Connected Pi MCP namespaces (available directly in `codemode` via `tools.<tool>(...)`; inspect with `describeNamespace('<ns>')` or `searchTools('', { namespace: '<ns>' })`):"
+                .to_string(),
+        ];
+        for item in self.mcp_servers.iter() {
+            let count_label = if item.tool_count == 1 {
+                "1 tool".to_string()
+            } else {
+                format!("{} tools", item.tool_count)
+            };
+            if item.summary.is_empty() {
+                lines.push(format!("- `{}` ({count_label})", item.namespace));
+            } else {
+                lines.push(format!(
+                    "- `{}` ({count_label}): {}",
+                    item.namespace, item.summary
+                ));
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
     pub fn allowed_tool_count(&self) -> usize {
         self.allowed_tools.len()
     }
 
     pub fn allowed_tool(&self, name: &str) -> Option<PiTool> {
-        if !self.allowed_tools.contains(name) {
+        if !self.is_tool_allowed(name) {
             return None;
         }
         self.tools.iter().find(|tool| tool.name == name).cloned()
@@ -1140,7 +1214,7 @@ impl PiBridge {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|name| self.allowed_tools.contains(*name))
+            .filter(|name| self.is_tool_allowed(*name))
             .map(ToOwned::to_owned)
             .collect())
     }
@@ -1173,9 +1247,9 @@ impl PiBridge {
             if name.is_empty() || !seen.insert(name.to_string()) {
                 continue;
             }
-            if !known.contains(name) {
+            if !known.contains(name) && !matches_mcp_prefix(name, &self.allowed_mcp_prefixes) {
                 activation.unknown.push(name.to_string());
-            } else if !self.allowed_tools.contains(name) {
+            } else if !self.is_tool_allowed(name) {
                 activation.blocked.push(name.to_string());
             } else {
                 allowed.push(name.to_string());
@@ -1209,7 +1283,7 @@ impl PiBridge {
         let is_codemode = name == "codemode"
             && self.codemode_mode != "off"
             && self.codemode_tool().is_some();
-        if !is_codemode && !self.allowed_tools.contains(name) {
+        if !is_codemode && !self.is_tool_allowed(name) {
             return Err(format!(
                 "Capability '{name}' is not enabled in Aura Settings."
             ));
@@ -1305,11 +1379,31 @@ fn validate_tool_authority(
     Ok(())
 }
 
+fn extract_mcp_wildcard_prefixes(entries: &HashSet<String>) -> HashSet<String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.starts_with("mcp__") && trimmed.ends_with("__*") && trimmed.len() > 8 {
+                Some(trimmed[..trimmed.len() - 1].to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn matches_mcp_prefix(name: &str, prefixes: &HashSet<String>) -> bool {
+    prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
 fn authorize_tool_call(policy: &AuthorityPolicy, name: &str, args: &Value) -> Result<(), String> {
     if name == "codemode" {
         return Err("Nested codemode calls are not allowed.".into());
     }
-    if !policy.allowed_tools.contains(name) {
+    if !policy.allowed_tools.contains(name)
+        && !matches_mcp_prefix(name, &policy.allowed_mcp_prefixes)
+    {
         return Err(format!(
             "Capability '{name}' is not enabled in Aura Settings."
         ));
@@ -1657,6 +1751,9 @@ export async function createAgentSession() {
                 "bash".to_string(),
                 "subagent".to_string(),
             ]),
+            allowed_mcp_prefixes: extract_mcp_wildcard_prefixes(&HashSet::from([
+                "mcp__cua_driver__*".to_string(),
+            ])),
             allow_model_tools: false,
             fs_root: canon_root.clone(),
             shell_policy: "denylist".to_string(),
@@ -1666,6 +1763,7 @@ export async function createAgentSession() {
 
         assert!(authorize_tool_call(&policy, "codemode", &json!({})).is_err());
         assert!(authorize_tool_call(&policy, "mcp__secret__ping", &json!({})).is_err());
+        assert!(authorize_tool_call(&policy, "mcp__cua_driver__health_report", &json!({})).is_ok());
         assert!(authorize_tool_call(&policy, "subagent", &json!({})).is_err());
         assert!(authorize_tool_call(&policy, "read", &json!({"path": "ok.txt"})).is_ok());
         assert!(authorize_tool_call(&policy, "read", &json!({"path": "@/tmp/x"})).is_err());

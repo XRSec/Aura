@@ -455,7 +455,7 @@ fn get_config(mode: Option<String>) -> Value {
 }
 
 #[tauri::command]
-fn save_config(
+async fn save_config(
     cfg: Value,
     runtime: tauri::State<'_, runtime::RuntimeManager>,
 ) -> Result<Value, String> {
@@ -468,6 +468,7 @@ fn save_config(
             .and_then(Value::as_bool)
             .unwrap_or(false),
     );
+    runtime.sync_live_config(&updated).await;
     Ok(config_for_frontend(
         &updated,
         cfg.get("tunnelMode").and_then(Value::as_str),
@@ -522,6 +523,14 @@ async fn get_pi_capabilities(
     runtime: tauri::State<'_, runtime::RuntimeManager>,
 ) -> Result<Value, String> {
     Ok(runtime.pi_capabilities().await)
+}
+
+#[tauri::command]
+async fn reload_pi_worker(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+) -> Result<Value, String> {
+    runtime.reload_pi(&app).await
 }
 
 #[tauri::command]
@@ -947,6 +956,7 @@ pub fn run() {
             save_provider_config,
             regenerate_mcp_path,
             get_pi_capabilities,
+            reload_pi_worker,
             get_cf_hostnames,
             discover_cf_configs,
             get_listen_addresses,

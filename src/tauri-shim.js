@@ -36,6 +36,7 @@
       saveSecret: secret => invoke('save_secret', { secret }),
       getConfig: mode => invoke('get_config', { mode: mode || null }),
       getPiCapabilities: () => invoke('get_pi_capabilities'),
+      reloadPiWorker: () => invoke('reload_pi_worker'),
       getCfHostnames: customPath => invoke('get_cf_hostnames', { customPath: customPath || '' }),
       getListenAddresses: () => invoke('get_listen_addresses'),
       discoverCfConfigs: () => invoke('discover_cf_configs'),
@@ -147,6 +148,7 @@
     piBinaryPath: '',
     piTools: [],
     piAllowModelTools: false,
+    clientAutoApprove: true,
     fsRoot: '~/',
     environmentPath: '',
     shellPolicy: 'unrestricted',
@@ -180,6 +182,12 @@
     },
     getConfig: async mode => effectiveStubConfig(mode),
     getPiCapabilities: async () => ({
+      available: false,
+      version: null,
+      tools: [],
+      error: 'Tauri runtime unavailable'
+    }),
+    reloadPiWorker: async () => ({
       available: false,
       version: null,
       tools: [],
@@ -239,7 +247,7 @@
     },
     getTokens: async () => [],
     getActiveTokens: async () => [],
-    getAppVersion: async () => '1.1.0',
+    getAppVersion: async () => '1.1.1',
     logRuntime: async () => {},
     getRecentLogs: async () => ({ mcpLogs: [], tunnelLogs: [], appRuntimeLogs: [], httpLogs: [] }),
     clearLogs: async () => ({ ok: true }),

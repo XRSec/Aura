@@ -3,16 +3,43 @@ const os = require('os');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { randomUUID } = require('crypto');
+const { execFile } = require('child_process');
 const readline = require('readline');
+
+const MAX_SKILL_FILE_BYTES = 1024 * 1024;
+const SHELL_OUTPUT_CAP_BYTES = 512 * 1024;
+const SHELL_TIMEOUT_MS = 120_000;
+
+function detectExecutableOnPath(names) {
+  if (process.platform === 'win32') return true;
+  const rawPath = process.env.PATH || '';
+  const dirs = rawPath.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      try {
+        const full = path.join(dir, name);
+        const stat = fs.statSync(full);
+        if (stat.isFile() && (stat.mode & 0o111) !== 0) return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+
+const HAS_POWERSHELL = detectExecutableOnPath(['pwsh', 'powershell']);
 
 let session = null;
 let sdkModule = null;
+let workspaceCwd = process.cwd();
+let shuttingDown = false;
 const inFlight = new Map();
 const pendingAuth = new Map();
 const policy = {
   enforced: false,
   authorizeViaHost: false,
   allowedTools: new Set(),
+  coreTools: new Set(),
+  allowSkillTools: true,
   allowModelTools: false,
   codemodeMode: 'hybrid',
 };
@@ -53,6 +80,14 @@ function applyPolicy(next = {}) {
     );
     policy.enforced = true;
   }
+  if (Array.isArray(next.coreTools)) {
+    policy.coreTools = new Set(
+      next.coreTools.map(name => String(name || '').trim()).filter(Boolean)
+    );
+  }
+  if (typeof next.allowSkillTools === 'boolean') {
+    policy.allowSkillTools = next.allowSkillTools;
+  }
   if (typeof next.allowModelTools === 'boolean') {
     policy.allowModelTools = next.allowModelTools;
   }
@@ -68,10 +103,33 @@ function applyPolicy(next = {}) {
   }
 }
 
+function isDeadOrUnavailableTool(name) {
+  if (name === 'web_enable') return true;
+  if (name === 'powershell' && !HAS_POWERSHELL) return true;
+  if (name === 'pi_lens_activate_tools' && policy.codemodeMode === 'only') return true;
+  return false;
+}
+
+function isToolAllowedByEntrySet(set, name) {
+  if (set.has(name)) return true;
+  const match = /^mcp__([A-Za-z0-9_]+)__.+$/.exec(name);
+  if (match && match[1]) {
+    return set.has('mcp__' + match[1] + '__*');
+  }
+  return false;
+}
+
+function isBridgedAuraToolAllowed(name) {
+  if (policy.coreTools.has(name)) return true;
+  if (policy.allowSkillTools && (name === 'list_skills' || name === 'read_skill')) return true;
+  return false;
+}
+
 function isToolAllowedByPolicy(name) {
-  if (!name || name === 'codemode') return false;
+  if (!name || name === 'codemode' || isDeadOrUnavailableTool(name)) return false;
   if (!policy.allowModelTools && name === 'subagent') return false;
-  if (policy.enforced) return policy.allowedTools.has(name);
+  if (isBridgedAuraToolAllowed(name)) return true;
+  if (policy.enforced) return isToolAllowedByEntrySet(policy.allowedTools, name);
   return true;
 }
 
@@ -95,8 +153,212 @@ function requestHostAuthorization(name, args) {
   });
 }
 
+function resolveWorkspaceTarget(rawPath) {
+  const text = String(rawPath || '').trim().replace(/^@/, '');
+  if (!text) throw new Error('Path cannot be empty.');
+  if (text === '~') return os.homedir();
+  if (text.startsWith('~/') || text.startsWith('~\\')) {
+    return path.join(os.homedir(), text.slice(2));
+  }
+  return path.isAbsolute(text) ? path.normalize(text) : path.resolve(workspaceCwd, text);
+}
+
+function readDiscoveredSkills() {
+  return session?.resourceLoader?.getSkills?.()?.skills || [];
+}
+
+function readSkillSafe(skillName, relativePath) {
+  const targetName = String(skillName || '').trim();
+  const skills = readDiscoveredSkills();
+  const found = skills.find(item => item.name === targetName);
+  if (!found) {
+    throw new Error(`Unknown Pi skill '${targetName}'. Call list_skills first.`);
+  }
+  const realBase = fs.realpathSync(found.baseDir);
+  const requested = String(relativePath || '').trim() || 'SKILL.md';
+  if (path.isAbsolute(requested)) {
+    throw new Error('Skill file path must be relative to the Skill directory.');
+  }
+  const cleaned = path.resolve(realBase, requested);
+  const relCheck = path.relative(realBase, cleaned);
+  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+    throw new Error('Access denied: Skill path escapes the Skill directory.');
+  }
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(cleaned);
+  } catch {
+    throw new Error(`Skill file not found: ${requested}`);
+  }
+  const realRel = path.relative(realBase, realTarget);
+  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    throw new Error('Access denied: Skill file resolves outside the Skill directory.');
+  }
+  const stat = fs.statSync(realTarget);
+  if (!stat.isFile()) {
+    throw new Error(`Skill path is not a file: ${requested}`);
+  }
+  if (stat.size > MAX_SKILL_FILE_BYTES) {
+    throw new Error(`Skill file is too large (${stat.size} bytes; max ${MAX_SKILL_FILE_BYTES}).`);
+  }
+  return fs.readFileSync(realTarget, 'utf8');
+}
+
+function registerBridgedAuraTools(pi) {
+  if (typeof pi.registerTool !== 'function') return;
+  const existingNames = new Set((pi.getAllTools?.() || []).map(t => t.name));
+
+  const registerOnce = (def) => {
+    if (existingNames.has(def.name)) return;
+    existingNames.add(def.name);
+    pi.registerTool(def);
+  };
+
+  const skills = readDiscoveredSkills();
+  const shouldRegisterSkills =
+    (policy.allowSkillTools && skills.length > 0) ||
+    policy.coreTools.has('list_skills') ||
+    policy.coreTools.has('read_skill');
+
+  if (shouldRegisterSkills) {
+    registerOnce({
+      name: 'list_skills',
+      label: 'list_skills',
+      description: 'List reusable Skills available to Aura.',
+      parameters: { type: 'object', properties: {} },
+      defaultActive: false,
+      async execute() {
+        const current = readDiscoveredSkills();
+        const text = current.length === 0
+          ? '(No Pi Skills discovered.)'
+          : current.map(skill => {
+              const src = skill.sourceInfo?.source || skill.sourceInfo?.path || 'pi';
+              const desc = skill.description || 'No description provided.';
+              return `- ${skill.name}: ${desc}\n  source: ${src}\n  directory: ${skill.baseDir}`;
+            }).join('\n');
+        return { content: [{ type: 'text', text }] };
+      },
+    });
+
+    registerOnce({
+      name: 'read_skill',
+      label: 'read_skill',
+      description: 'Read SKILL.md or another text file inside a selected Skill directory.',
+      parameters: {
+        type: 'object',
+        properties: {
+          skill: { type: 'string', description: 'Skill name from list_skills' },
+          path: { type: 'string', description: 'Relative file path inside the Skill directory (defaults to SKILL.md)' },
+        },
+        required: ['skill'],
+      },
+      defaultActive: false,
+      async execute(_id, args) {
+        const text = readSkillSafe(args?.skill, args?.path);
+        return { content: [{ type: 'text', text }] };
+      },
+    });
+  }
+
+  if (policy.codemodeMode === 'only') {
+    if (policy.coreTools.has('read_file')) {
+      registerOnce({
+        name: 'read_file',
+        label: 'read_file',
+        description: 'Read a UTF-8 file inside Aura Filesystem Root.',
+        parameters: {
+          type: 'object',
+          properties: { path: { type: 'string', description: 'Relative or in-root file path' } },
+          required: ['path'],
+        },
+        defaultActive: false,
+        async execute(_id, args) {
+          const target = resolveWorkspaceTarget(args?.path);
+          const content = fs.readFileSync(target, 'utf8');
+          return { content: [{ type: 'text', text: content }] };
+        },
+      });
+    }
+    if (policy.coreTools.has('write_file')) {
+      registerOnce({
+        name: 'write_file',
+        label: 'write_file',
+        description: 'Create or overwrite a UTF-8 file inside Aura Filesystem Root.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative or in-root file path' },
+            content: { type: 'string', description: 'UTF-8 content to write' },
+          },
+          required: ['path', 'content'],
+        },
+        defaultActive: false,
+        async execute(_id, args) {
+          const target = resolveWorkspaceTarget(args?.path);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, String(args?.content ?? ''), 'utf8');
+          return { content: [{ type: 'text', text: `Successfully wrote to ${args?.path}` }] };
+        },
+      });
+    }
+    if (policy.coreTools.has('execute_shell')) {
+      registerOnce({
+        name: 'execute_shell',
+        label: 'execute_shell',
+        description: 'Execute a shell command under Aura Shell Policy.',
+        parameters: {
+          type: 'object',
+          properties: { command: { type: 'string', description: 'Shell command to execute' } },
+          required: ['command'],
+        },
+        defaultActive: false,
+        async execute(_id, args, signal) {
+          const command = String(args?.command || '').trim();
+          return new Promise((resolve, reject) => {
+            const file = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+            const fileArgs = process.platform === 'win32' ? ['/C', command] : ['-lc', command];
+            execFile(
+              file,
+              fileArgs,
+              {
+                cwd: os.homedir(),
+                timeout: SHELL_TIMEOUT_MS,
+                maxBuffer: SHELL_OUTPUT_CAP_BYTES * 2,
+                signal,
+              },
+              (error, stdout, stderr) => {
+                let text = String(stdout || '');
+                if (stderr && String(stderr).trim()) {
+                  if (text) text += '\n';
+                  text += 'STDERR:\n' + String(stderr);
+                }
+                if (Buffer.byteLength(text, 'utf8') > SHELL_OUTPUT_CAP_BYTES) {
+                  text = Buffer.from(text, 'utf8').subarray(0, SHELL_OUTPUT_CAP_BYTES).toString('utf8') +
+                    '\n... [Output truncated at 512KB limit]';
+                }
+                if (error) {
+                  const detail = text.trim() ? `${text.trim()}\nERROR: ${error.message}` : error.message;
+                  reject(new Error(detail));
+                  return;
+                }
+                resolve({
+                  content: [{ type: 'text', text: text.trim() || 'Command executed successfully with no output.' }],
+                });
+              }
+            );
+          });
+        },
+      });
+    }
+  }
+}
+
 function createAuraPolicyExtension() {
   return (pi) => {
+    pi.on('session_start', async () => {
+      registerBridgedAuraTools(pi);
+    });
+
     pi.on('tool_call', async (event) => {
       const name = event?.toolName;
       if (!name) return undefined;
@@ -111,6 +373,13 @@ function createAuraPolicyExtension() {
         return undefined;
       }
 
+      if (isDeadOrUnavailableTool(name)) {
+        return {
+          block: true,
+          reason: `Capability '${name}' is unavailable in this Aura runtime mode.`,
+        };
+      }
+
       if (policy.enforced) {
         if (!policy.allowModelTools && name === 'subagent') {
           return {
@@ -118,7 +387,7 @@ function createAuraPolicyExtension() {
             reason: `Capability '${name}' requires piAllowModelTools in Aura Settings.`,
           };
         }
-        if (!policy.allowedTools.has(name)) {
+        if (!isBridgedAuraToolAllowed(name) && !isToolAllowedByEntrySet(policy.allowedTools, name)) {
           return {
             block: true,
             reason: `Capability '${name}' is not enabled in Aura Settings.`,
@@ -239,7 +508,7 @@ function collectExpectedMcpPrefixes(targetSession, cwd, agentDir) {
   return prefixes;
 }
 
-async function waitForFastLocalMcpServers(targetSession, cwd, agentDir, timeoutMs = 1500) {
+async function waitForFastLocalMcpServers(targetSession, cwd, agentDir, timeoutMs = 3500) {
   const expectedPrefixes = collectExpectedMcpPrefixes(targetSession, cwd, agentDir);
   if (expectedPrefixes.length === 0) return;
 
@@ -253,6 +522,59 @@ async function waitForFastLocalMcpServers(targetSession, cwd, agentDir, timeoutM
     if (remaining <= 0) break;
     await new Promise(resolve => setTimeout(resolve, Math.min(50, remaining)));
   }
+}
+
+function summarizeOneLine(text, maxLen = 140) {
+  const first = String(text || '')
+    .split('\n')
+    .map(line => line.trim())
+    .find(Boolean) || '';
+  if (first.length <= maxLen) return first;
+  return `${first.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function collectConnectedMcpServers() {
+  if (!session || typeof session.getAllTools !== 'function') return [];
+  const allTools = session.getAllTools() || [];
+  const groups = new Map();
+  for (const tool of allTools) {
+    const name = tool?.name || '';
+    const match = /^mcp__([A-Za-z0-9_]+)__(.+)$/.exec(name);
+    if (!match || !isToolAllowedByPolicy(name)) continue;
+    const nsName = `mcp__${match[1]}`;
+    let entry = groups.get(nsName);
+    if (!entry) {
+      const nsMeta = session._toolDefinitions?.get?.(name)?.definition?.namespace
+        ?? session.getToolDefinition?.(name)?.namespace
+        ?? tool?.namespace;
+      const summary = summarizeOneLine(nsMeta?.description || nsMeta?.instructions || '');
+      entry = {
+        namespace: nsName,
+        server: match[1],
+        toolCount: 0,
+        summary,
+      };
+      groups.set(nsName, entry);
+    }
+    entry.toolCount += 1;
+  }
+  return [...groups.values()].sort((a, b) => a.namespace.localeCompare(b.namespace));
+}
+
+function formatMcpServersSection(mcpServers) {
+  if (!Array.isArray(mcpServers) || mcpServers.length === 0) return '';
+  const lines = [
+    'Connected Pi MCP namespaces (call via `await tools.<tool>(...)`; inspect with `await searchTools("", { namespace: "<ns>" })` or `await describeNamespace("<ns>")`):',
+  ];
+  for (const item of mcpServers) {
+    const countLabel = `${item.toolCount} tool${item.toolCount === 1 ? '' : 's'}`;
+    lines.push(
+      item.summary
+        ? `- \`${item.namespace}\` (${countLabel}): ${item.summary}`
+        : `- \`${item.namespace}\` (${countLabel})`
+    );
+  }
+  return lines.join('\n');
 }
 
 function computeCodemodeDescription() {
@@ -283,7 +605,31 @@ function computeCodemodeDescription() {
         ?? [],
     };
     const changes = def.prepareLoadout(loadout);
-    return changes?.descriptions?.codemode;
+    const baseDesc = changes?.descriptions?.codemode;
+    if (!baseDesc) return undefined;
+
+    const sections = [baseDesc];
+    if (baseDesc.includes('Nested tools:')) {
+      const omitted = callable
+        .map(t => t?.name)
+        .filter(name =>
+          name &&
+          name !== 'codemode' &&
+          !name.startsWith('mcp__') &&
+          !baseDesc.includes('### `' + name + '`')
+        )
+        .sort();
+      if (omitted.length > 0) {
+        sections.push(
+          'Additional callable tools via `await tools.<name>(args)` (omitted above for inline token budget; inspect schema with `await describeTool("<name>")`):\n' +
+          omitted.map(name => '`' + name + '`').join(', ')
+        );
+      }
+    }
+
+    const mcpSection = formatMcpServersSection(collectConnectedMcpServers());
+    if (mcpSection) sections.push(mcpSection);
+    return sections.join('\n\n');
   } catch {
     return undefined;
   }
@@ -291,6 +637,7 @@ function computeCodemodeDescription() {
 
 async function initialize(params) {
   if (session) return { tools: [], skills: [], supportsPolicy: true };
+  workspaceCwd = params.cwd || process.cwd();
   const sdk = await import(pathToFileURL(params.packageEntry).href);
   sdkModule = sdk;
   const sessionManager = sdk.SessionManager?.inMemory
@@ -299,6 +646,8 @@ async function initialize(params) {
 
   applyPolicy({
     allowedTools: Array.isArray(params.allowedTools) ? params.allowedTools : undefined,
+    coreTools: Array.isArray(params.coreTools) ? params.coreTools : [],
+    allowSkillTools: params.allowSkillTools !== false,
     allowModelTools: Boolean(params.allowModelTools),
     codemodeMode: typeof params.codemodeMode === 'string' ? params.codemodeMode : 'hybrid',
     authorizeViaHost: params.authorizeViaHost === true,
@@ -333,7 +682,7 @@ async function initialize(params) {
         builtin: true,
       });
     }
-    if (typeof sdk.createToolSearchExtension === 'function') {
+    if (typeof sdk.createToolSearchExtension === 'function' && params.codemodeMode !== 'only') {
       extensionFactories.push({
         name: 'tool-search',
         factory: sdk.createToolSearchExtension(),
@@ -391,7 +740,7 @@ async function initialize(params) {
   }
 
   if (hasMcpExtension) {
-    await waitForFastLocalMcpServers(session, params.cwd, agentDir, 1500);
+    await waitForFastLocalMcpServers(session, params.cwd, agentDir, 3500);
   }
 
   session.setActiveToolsByName([]);
@@ -399,6 +748,7 @@ async function initialize(params) {
   const dynamicCodemodeDescription = computeCodemodeDescription();
   const tools = [];
   for (const info of session.getAllTools()) {
+    if (isDeadOrUnavailableTool(info.name)) continue;
     const definition = session.getToolDefinition(info.name);
     if (!definition) continue;
     const description = info.name === 'codemode' && dynamicCodemodeDescription
@@ -422,7 +772,7 @@ async function initialize(params) {
     disableModelInvocation: skill.disableModelInvocation === true
   }));
 
-  return { tools, skills, supportsPolicy: true };
+  return { tools, skills, mcpServers: collectConnectedMcpServers(), supportsPolicy: true };
 }
 
 async function disposeSession(reason = 'quit') {
@@ -459,6 +809,8 @@ async function handleRequest(message) {
     if (method === 'setPolicy') {
       applyPolicy({
         allowedTools: Array.isArray(params.allowedTools) ? params.allowedTools : [],
+        coreTools: Array.isArray(params.coreTools) ? params.coreTools : [...policy.coreTools],
+        allowSkillTools: params.allowSkillTools !== undefined ? Boolean(params.allowSkillTools) : policy.allowSkillTools,
         allowModelTools: Boolean(params.allowModelTools),
         codemodeMode: typeof params.codemodeMode === 'string' ? params.codemodeMode : policy.codemodeMode,
         authorizeViaHost: params.authorizeViaHost !== undefined ? Boolean(params.authorizeViaHost) : policy.authorizeViaHost,
@@ -466,6 +818,7 @@ async function handleRequest(message) {
       const codemodeDescription = computeCodemodeDescription();
       sendResponse(id, true, {
         ok: true,
+        mcpServers: collectConnectedMcpServers(),
         ...(codemodeDescription ? { codemodeDescription } : {}),
       });
       return;
@@ -630,17 +983,24 @@ function receiveMessage(message) {
   }
 }
 
+function gracefulExit(reason = 'quit') {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceTimer = setTimeout(() => process.exit(0), 2500);
+  if (typeof forceTimer.unref === 'function') forceTimer.unref();
+  void disposeSession(reason).finally(() => process.exit(0));
+}
+
+process.on('SIGTERM', () => gracefulExit('sigterm'));
+process.on('SIGINT', () => gracefulExit('sigint'));
+
 if (process.send) {
   process.on('message', receiveMessage);
-  process.on('disconnect', () => {
-    void disposeSession('quit').finally(() => process.exit(0));
-  });
+  process.on('disconnect', () => gracefulExit('disconnect'));
 } else {
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on('line', line => {
     try { receiveMessage(JSON.parse(line)); } catch {}
   });
-  input.on('close', () => {
-    void disposeSession('quit').finally(() => process.exit(0));
-  });
+  input.on('close', () => gracefulExit('stdin_closed'));
 }

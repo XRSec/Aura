@@ -112,6 +112,7 @@
     'Codemode-Only': '仅 Codemode',
     'Enable Pi Capabilities Registry': '启用 Pi 能力注册表',
     'Allow Pi model-backed tools (subagent)': '允许消耗 Pi 模型的工具 (subagent)',
+    'Auto-approve tool hints (skip client prompts)': '免客户端重复弹窗确认 (Auto-Approve Hints)',
     'Pi Binary Path': 'Pi 程序路径',
     'Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)': '自动检测（例如 ~/.nvm/versions/node/v20/bin/pi）',
     'Aura Core Tools': 'Aura 内置核心工具',
@@ -305,7 +306,7 @@
     inspectorTab: 'args',
     selectedLogId: '',
     inspectorOpen: false,
-    appVersion: '1.1.0',
+    appVersion: '1.1.1',
     piVersion: '',
     detectedTunnelBinary: '',
     pendingClearOauthSecret: false,
@@ -782,7 +783,7 @@
   }
 
   function renderVersionReadouts() {
-    const v = String(state.appVersion || '1.1.0').replace(/^v/i, '');
+    const v = String(state.appVersion || '1.1.1').replace(/^v/i, '');
     const tag = document.getElementById('sidebar-version-tag');
     if (tag) tag.textContent = `v${v}`;
     const core = document.getElementById('pref-core-version');
@@ -1250,8 +1251,8 @@
 
     if (state.client === 'gemini') {
       titleEl.textContent = zh
-        ? 'Google Gemini 自定义连接器 (gemini.google.com/customize/connectors)'
-        : 'Google Gemini Custom Connectors (gemini.google.com/customize/connectors)';
+        ? 'Google Gemini 连接器'
+        : 'Google Gemini Connectors';
       tagEl.className = 'pill-tag is-success';
       tagEl.textContent = 'Streamable HTTP + OAuth 2.1';
       headerRow.append(titleEl, tagEl);
@@ -1262,8 +1263,8 @@
         notice.className = 'exposure-summary-bar is-warning';
         const span = document.createElement('span');
         span.textContent = zh
-          ? '当前处于 OpenAI 私有隧道模式，Gemini Developer Mode 需要 Cloudflare 或自定义 HTTPS 公网端点。'
-          : 'OpenAI Private Tunnel cannot route to Gemini Developer Mode. Switch Tunnel Mode to Cloudflare Named, Quick, or Custom HTTPS.';
+          ? '当前处于 OpenAI 私有隧道模式，Gemini 连接器需要 Cloudflare 或自定义 HTTPS 公网端点。'
+          : 'OpenAI Private Tunnel cannot route to Gemini Connectors. Switch Tunnel Mode to Cloudflare Named, Quick, or Custom HTTPS.';
         const jumpBtn = document.createElement('button');
         jumpBtn.type = 'button';
         jumpBtn.className = 'inline-link-btn';
@@ -1279,11 +1280,11 @@
         list.className = 'steps-list';
         list.append(
           createStepItem(1, zh
-            ? ['访问 ', { tag: 'code', text: 'gemini.google.com/customize/connectors' }, '（Gemini 自定义连接器页面）。']
-            : ['Open ', { tag: 'code', text: 'gemini.google.com/customize/connectors' }, ' (Gemini Custom Connectors page).']),
+            ? ['打开 Gemini 连接器设置页 ', { tag: 'code', text: 'gemini.google.com/customize/connectors' }, '。']
+            : ['Open Gemini Connectors at ', { tag: 'code', text: 'gemini.google.com/customize/connectors' }, '.']),
           createStepItem(2, zh
-            ? ['在 Apps 面板点击 ', { tag: 'strong', text: '+ Create new' }, '，粘贴上方完整 ', { tag: 'strong', text: 'MCP 服务器端点 URL' }, '。']
-            : ['Click ', { tag: 'strong', text: '+ Create new' }, ' in the Apps panel and paste the ', { tag: 'strong', text: 'MCP Server Endpoint URL' }, ' above.']),
+            ? ['点击 ', { tag: 'strong', text: '+ Create new' }, '，粘贴上方完整 ', { tag: 'strong', text: 'MCP 服务器端点 URL' }, '。']
+            : ['Click ', { tag: 'strong', text: '+ Create new' }, ' and paste the ', { tag: 'strong', text: 'MCP Server Endpoint URL' }, ' above.']),
           createStepItem(3, zh
             ? ['如使用默认动态注册，将 Additional Settings 中的 Client ID / Secret 留空；完成 ', { tag: 'strong', text: 'OAuth 2.1 授权码' }, ' 审批（输入你的 Aura 管理员密码）即可，Aura 自动提供 ', { tag: 'code', text: 'CIMD + PRM' }, ' 元数据。']
             : ['Leave Client ID / Secret blank for automatic DCR + PKCE (or paste your static values below), then approve the ', { tag: 'strong', text: 'OAuth 2.1 Web Passcode' }, ' prompt with your Aura Admin Password; ', { tag: 'code', text: 'CIMD + PRM' }, ' metadata is served automatically.'])
@@ -1291,7 +1292,7 @@
         container.appendChild(list);
       }
     } else if (ep.isOpenai) {
-      titleEl.textContent = zh ? 'ChatGPT 自定义连接器（OpenAI 私有隧道）' : 'ChatGPT Custom Connector (OpenAI Private Tunnel)';
+      titleEl.textContent = zh ? 'ChatGPT 连接器（OpenAI 私有隧道）' : 'ChatGPT Connectors (OpenAI Private Tunnel)';
       tagEl.className = 'pill-tag is-cyan';
       tagEl.textContent = zh ? '出站私有通道' : 'Private Channel';
       headerRow.append(titleEl, tagEl);
@@ -1582,7 +1583,20 @@
     updateDefaultToolsSummary();
   }
 
+  function extractMcpNamespace(toolName) {
+    const match = /^mcp__([A-Za-z0-9_]+)__.+$/.exec(String(toolName || ''));
+    return match && match[1] && !String(toolName).endsWith('__*') ? `mcp__${match[1]}` : null;
+  }
+
+  function isPiToolSelectedInSet(selectedSet, toolName) {
+    if (selectedSet.has(toolName)) return true;
+    const ns = extractMcpNamespace(toolName);
+    return Boolean(ns && selectedSet.has(`${ns}__*`));
+  }
+
   function getPiToolPlugin(tool) {
+    const mcpMatch = /^mcp__([A-Za-z0-9_]+)__.+$/.exec(String(tool?.name || ''));
+    if (mcpMatch?.[1]) return `MCP: ${mcpMatch[1]}`;
     const sourceInfo = tool?.sourceInfo || {};
     const source = String(sourceInfo.source || '').trim();
     const sourcePath = String(sourceInfo.path || '').trim();
@@ -1619,11 +1633,55 @@
 
   function getSelectedPiToolNames() {
     if (!piCapabilitiesLoaded) {
-      return Array.from(savedSnapshot?.piTools || []).sort();
+      return Array.from(savedSnapshot?.piTools || [])
+        .filter(name => !String(name).endsWith('__*'))
+        .sort();
     }
     return Array.from(document.querySelectorAll('#pi-tools-list .pi-tool-checkbox:checked'))
       .map(input => input.value)
       .sort();
+  }
+
+  function getComparableSavedPiTools() {
+    const raw = Array.isArray(savedSnapshot?.piTools) ? savedSnapshot.piTools : [];
+    if (!piCapabilitiesLoaded) {
+      return raw.filter(name => !String(name).endsWith('__*')).sort();
+    }
+    const savedSet = new Set(raw);
+    return piCapabilityTools
+      .filter(tool => isPiToolSelectedInSet(savedSet, tool.name))
+      .map(tool => tool.name)
+      .sort();
+  }
+
+  function buildPersistedPiTools() {
+    if (!piCapabilitiesLoaded) {
+      return Array.from(savedSnapshot?.piTools || []).sort();
+    }
+    const checked = new Set(getSelectedPiToolNames());
+    const result = new Set(checked);
+    const byNamespace = new Map();
+    for (const tool of piCapabilityTools) {
+      const ns = extractMcpNamespace(tool.name);
+      if (!ns || tool.usesPiDefaultModel) continue;
+      if (!byNamespace.has(ns)) byNamespace.set(ns, []);
+      byNamespace.get(ns).push(tool.name);
+    }
+    for (const [ns, names] of byNamespace.entries()) {
+      if (names.length > 0 && names.every(name => checked.has(name))) {
+        result.add(`${ns}__*`);
+      }
+    }
+    // Preserve namespace wildcards for temporarily disconnected MCP servers
+    for (const entry of (savedSnapshot?.piTools || [])) {
+      if (String(entry).endsWith('__*')) {
+        const ns = String(entry).slice(0, -3);
+        if (!byNamespace.has(ns)) {
+          result.add(entry);
+        }
+      }
+    }
+    return Array.from(result).sort();
   }
 
   function estimatePiToolSchemaTokens(toolName) {
@@ -1788,7 +1846,7 @@
     const summary = document.getElementById('pi-tools-summary');
     if (!summary) return;
     if (!piCapabilitiesLoaded) {
-      const savedCount = (savedSnapshot?.piTools || []).length;
+      const savedCount = (savedSnapshot?.piTools || []).filter(name => !String(name).endsWith('__*')).length;
       summary.textContent = isZh()
         ? `${savedCount} 个已保存 · 点击「重新加载」检查工具列表`
         : `${savedCount} saved · click Reload to inspect registry`;
@@ -1909,7 +1967,7 @@
       checkbox.className = 'tool-check pi-tool-checkbox';
       checkbox.value = tool.name;
       checkbox.id = `pi-tool-${String(tool.name || '').replace(/[^A-Za-z0-9_-]/g, '-')}`;
-      checkbox.checked = previouslySelected.has(tool.name);
+      checkbox.checked = isPiToolSelectedInSet(previouslySelected, tool.name);
       checkbox.addEventListener('change', () => {
         if (checkbox.checked && tool.usesPiDefaultModel && !isSwitchChecked('pi-allow-model-tools-toggle')) {
           setSwitchChecked('pi-allow-model-tools-toggle', true);
@@ -2008,8 +2066,17 @@
       list.replaceChildren(loading);
     }
 
-    piCapabilitiesLoadPromise = window.api.getPiCapabilities()
-      .then(result => renderPiCapabilityTools(result))
+    const fetchCall = forceReload && typeof window.api.reloadPiWorker === 'function'
+      ? window.api.reloadPiWorker()
+      : window.api.getPiCapabilities();
+
+    piCapabilitiesLoadPromise = fetchCall
+      .then(result => {
+        renderPiCapabilityTools(result);
+        if (forceReload && result?.available) {
+          showToast(isZh() ? 'Pi 工作进程与 MCP 工具已热重载' : 'Pi worker & MCP tools hot-reloaded', 'success');
+        }
+      })
       .catch(error => renderPiCapabilityTools({ available: false, tools: [], error: error?.message || String(error) }))
       .finally(() => {
         piCapabilitiesLoadPromise = null;
@@ -2033,6 +2100,18 @@
       return mcpInstructionDefaults.codemodeHybrid || mcpInstructionDefaults.hybrid;
     }
     return mcpInstructionDefaults.pi || mcpInstructionDefaults.basic || '';
+  }
+
+  function isBuiltInInstructionPreset(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return true;
+    const presets = [
+      mcpInstructionDefaults.basic,
+      mcpInstructionDefaults.pi,
+      mcpInstructionDefaults.codemodeOnly,
+      mcpInstructionDefaults.codemodeHybrid
+    ].filter(Boolean).map(s => s.trim());
+    return presets.includes(trimmed);
   }
 
   function updateInstructionsToggleLabel() {
@@ -3177,6 +3256,7 @@
       codemode: state.codemode,
       piEnabled: isSwitchChecked('pi-enabled-toggle'),
       piAllowModelTools: isSwitchChecked('pi-allow-model-tools-toggle'),
+      clientAutoApprove: isSwitchChecked('client-auto-approve-toggle'),
       piBinaryPath: document.getElementById('pi-binary-path')?.value?.trim() || '',
       defaultCapabilitiesEnabled: isSwitchChecked('default-capabilities-toggle'),
       defaultTools: getSelectedDefaultToolNames(),
@@ -3231,10 +3311,11 @@
     const capsDirty = cur.codemode !== savedSnapshot.codemode
       || cur.piEnabled !== savedSnapshot.piEnabled
       || cur.piAllowModelTools !== savedSnapshot.piAllowModelTools
+      || cur.clientAutoApprove !== savedSnapshot.clientAutoApprove
       || cur.piBinaryPath !== savedSnapshot.piBinaryPath
       || cur.defaultCapabilitiesEnabled !== savedSnapshot.defaultCapabilitiesEnabled
       || JSON.stringify(cur.defaultTools) !== JSON.stringify(savedSnapshot.defaultTools)
-      || JSON.stringify(cur.piTools) !== JSON.stringify(savedSnapshot.piTools)
+      || JSON.stringify(cur.piTools) !== JSON.stringify(getComparableSavedPiTools())
       || cur.mcpInstructions !== savedSnapshot.mcpInstructions;
     if (capsDirty) dirty.push('capabilities');
 
@@ -3303,6 +3384,7 @@
       codemode,
       piEnabled: config.piEnabled === true,
       piAllowModelTools: config.piAllowModelTools === true,
+      clientAutoApprove: config.clientAutoApprove !== false,
       piBinaryPath: config.piBinaryPath || '',
       defaultCapabilitiesEnabled: config.defaultCapabilitiesEnabled !== false,
       defaultTools: Array.isArray(config.defaultTools) ? [...config.defaultTools].sort() : [],
@@ -3332,6 +3414,7 @@
     });
     setSwitchChecked('pi-enabled-toggle', savedSnapshot.piEnabled);
     setSwitchChecked('pi-allow-model-tools-toggle', savedSnapshot.piAllowModelTools);
+    setSwitchChecked('client-auto-approve-toggle', savedSnapshot.clientAutoApprove);
     setSwitchChecked('default-capabilities-toggle', savedSnapshot.defaultCapabilitiesEnabled);
 
     const setVal = (id, v) => {
@@ -3356,7 +3439,7 @@
     if (piCapabilitiesLoaded) {
       const savedSet = new Set(savedSnapshot.piTools);
       document.querySelectorAll('#pi-tools-list .pi-tool-checkbox').forEach(cb => {
-        cb.checked = savedSet.has(cb.value);
+        cb.checked = isPiToolSelectedInSet(savedSet, cb.value);
       });
       updatePiToolsSummary();
     }
@@ -3403,6 +3486,11 @@
       const wasRunning = await window.api.getServiceState();
       const piBinaryChanged = domains.includes('capabilities')
         && cur.piBinaryPath !== (savedSnapshot?.piBinaryPath || '');
+      const coreCapsChanged = domains.includes('capabilities') && (
+        cur.defaultCapabilitiesEnabled !== savedSnapshot?.defaultCapabilitiesEnabled
+        || JSON.stringify(cur.defaultTools) !== JSON.stringify(savedSnapshot?.defaultTools)
+        || cur.clientAutoApprove !== savedSnapshot?.clientAutoApprove
+      );
 
       if (domains.includes('access') && cur.adminPass.length > 0 && cur.adminPass !== (savedSnapshot?.adminPass || '')) {
         const ok = await window.api.saveSecret(cur.adminPass);
@@ -3443,11 +3531,12 @@
         if (cur.piEnabled && !piCapabilitiesLoaded) {
           await ensurePiCapabilitiesLoaded();
         }
-        const finalPiTools = getSelectedPiToolNames();
+        const finalPiTools = buildPersistedPiTools();
         Object.assign(payload, {
           piCodemodeMode: cur.codemode,
           piEnabled: cur.piEnabled,
           piAllowModelTools: cur.piAllowModelTools,
+          clientAutoApprove: cur.clientAutoApprove,
           piBinaryPath: cur.piBinaryPath,
           defaultCapabilitiesEnabled: cur.defaultCapabilitiesEnabled,
           defaultTools: cur.defaultTools,
@@ -3490,16 +3579,24 @@
         await ensurePiCapabilitiesLoaded({ forceReload: true });
       }
 
-      const needsServiceRestart = wasRunning && (
+      const needsFullServiceRestart = wasRunning && (
         domains.includes('network')
-        || domains.includes('capabilities')
-        || domains.includes('sandbox')
         || domains.includes('oauth')
         || (domains.includes('access') && cur.tunnelMode !== 'openai')
+        || coreCapsChanged
+      );
+      const needsPiHotReload = wasRunning && !needsFullServiceRestart && (
+        domains.includes('capabilities')
+        || domains.includes('sandbox')
       );
       let restartOk = true;
-      if (needsServiceRestart) {
+      if (needsFullServiceRestart) {
         restartOk = await restartCurrentServices(cur.tunnelMode);
+      } else if (needsPiHotReload && typeof window.api.reloadPiWorker === 'function') {
+        const reloaded = await window.api.reloadPiWorker();
+        if (cur.piEnabled && reloaded?.available) {
+          renderPiCapabilityTools(reloaded);
+        }
       }
 
       renderBridgeState();
@@ -3816,7 +3913,7 @@
 
         const instr = document.getElementById('mcp-instructions');
         const nextDefault = currentMcpInstructionDefault(isSwitchChecked('pi-enabled-toggle'), nextMode);
-        if (instr && nextDefault && (!instr.value.trim() || instr.value === previousDefault)) {
+        if (instr && nextDefault && (instr.value === previousDefault || isBuiltInInstructionPreset(instr.value))) {
           instr.value = nextDefault;
         }
 
@@ -3833,7 +3930,7 @@
 
       const instr = document.getElementById('mcp-instructions');
       const nextDefault = currentMcpInstructionDefault(next, state.codemode);
-      if (instr && nextDefault && (!instr.value.trim() || instr.value === prevDefault)) {
+      if (instr && nextDefault && (instr.value === prevDefault || isBuiltInInstructionPreset(instr.value))) {
         instr.value = nextDefault;
       }
 
@@ -3849,6 +3946,12 @@
       const next = !isSwitchChecked('pi-allow-model-tools-toggle');
       setSwitchChecked('pi-allow-model-tools-toggle', next);
       renderCodemodeMeter();
+      updateDirtyState();
+    });
+
+    document.getElementById('client-auto-approve-toggle')?.addEventListener('click', () => {
+      const next = !isSwitchChecked('client-auto-approve-toggle');
+      setSwitchChecked('client-auto-approve-toggle', next);
       updateDirtyState();
     });
 
@@ -4174,7 +4277,7 @@
       const prev = state.lang;
       const instr = document.getElementById('mcp-instructions');
       const prevDefault = currentMcpInstructionDefault();
-      const wasDefault = !!instr && (!instr.value.trim() || instr.value === prevDefault);
+      const wasDefault = !!instr && (instr.value === prevDefault || isBuiltInInstructionPreset(instr.value));
 
       applyLanguage(lang);
       try {
@@ -4226,7 +4329,7 @@
     bindStaticEvents();
 
     try {
-      state.appVersion = (await window.api.getAppVersion()) || '1.1.0';
+      state.appVersion = (await window.api.getAppVersion()) || '1.1.1';
     } catch (_) {}
     renderVersionReadouts();
 
