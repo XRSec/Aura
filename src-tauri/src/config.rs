@@ -1,5 +1,8 @@
 use serde_json::{json, Map, Value};
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 use uuid::Uuid;
 
 const PROVIDERS: [&str; 4] = ["cloudflare-named", "cloudflare-quick", "openai", "custom"];
@@ -47,6 +50,25 @@ fn instruction_defaults() -> Value {
         "6. No inception / agent nesting: Aura only bridges local tool execution and will not invoke external Pi models or initiate secondary session.prompt() loops for you. You must drive the reasoning yourself.",
         "7. Precise editing: When modifying code, use the `edit` or AST refactoring tools for targeted replacements to avoid overwriting entire large files. Use lsp_diagnostics to catch errors before building."
     ].join("\n");
+    let en_codemode = [
+        "You are connected to the Aura local MCP engine (Codemode). Aura surfaces the `codemode` tool so you can compose and execute multiple local Pi tools and Skills in a single JavaScript/TypeScript call, plus any active direct tools.",
+        "Please strictly adhere to the following execution rules:",
+        "1. Prefer `codemode` for multi-step work: Chain searches, file inspections, diagnostics, and edits inside a single `codemode` snippet instead of making sequential round-trips, keeping intermediate outputs concise.",
+        "2. Respect security boundaries: Every tool called directly or from `codemode` enforces Aura's Filesystem Root and Shell Policy. Never fabricate outputs or bypass blocked operations.",
+        "3. Hybrid direct capabilities: In `hybrid` mode, you may also use direct tools or `request_capabilities` when a direct MCP tool schema is preferred, and `list_skills`/`read_skill` to inspect Skill documentation.",
+        "4. Semantic search first: Prioritize semantic and AST-level tools (e.g., symbol_search, ast_grep_search, module_report) over fragile plain-text searches when available.",
+        "5. No inception / agent nesting: Aura only bridges local tool execution and will not invoke external Pi models or secondary session loops for you. Drive all reasoning yourself.",
+        "6. Precise editing: Prefer targeted `edit` or AST refactoring tools over overwriting entire files, and verify with `lsp_diagnostics` before building."
+    ].join("\n");
+    let en_codemode_only = [
+        "You are connected to the Aura local MCP engine (Codemode-Only mode). Aura exposes a unified `codemode` tool entry point bridging all allowed Core and Pi tools via `tools.*()` inside a QuickJS sandbox.",
+        "Please strictly adhere to the following execution rules:",
+        "1. Compose multi-step workflows in `codemode`: Chain searches, reads, diagnostics, and edits inside a single `codemode` JavaScript/TypeScript snippet and return concise summaries.",
+        "2. Respect security boundaries: Every `tools.*()` call enforces Aura's Filesystem Root and Shell Policy. Report blocked or failed operations truthfully and never fabricate outputs.",
+        "3. Semantic search first: Prioritize semantic and AST-level tools (e.g., symbol_search, ast_grep_search, module_report) inside `codemode` when available.",
+        "4. No inception / agent nesting: Aura only bridges local tool execution and will not invoke external Pi models or secondary session loops for you. Drive all reasoning yourself.",
+        "5. Precise editing: Prefer targeted `edit` or AST refactoring tools over overwriting entire files, and verify with `lsp_diagnostics` before building."
+    ].join("\n");
     let zh_basic = [
         "你已连接 Aura 本地 MCP 服务器。这为你提供了直接操作本地宿主机文件系统、执行 Shell 命令、以及访问本地技能字典（Skills）的能力。",
         "在与我交互时，请遵循以下原则：",
@@ -66,9 +88,40 @@ fn instruction_defaults() -> Value {
         "6. 禁止循环套娃：Aura 仅负责本地工具执行桥接，不会替你调用外部 Pi 模型或发起次级 session.prompt() 会话。你必须自己完成思考并决策。",
         "7. 精准编辑：修改代码时优先使用 edit 或 AST 重构工具进行局部精准替换，避免覆写整个大文件；构建前优先使用 lsp_diagnostics 检查错误。"
     ].join("\n");
+    let zh_codemode = [
+        "你已接入 Aura 本地 MCP 引擎（Codemode 模式）。Aura 暴露了 `codemode` 工具，支持在单次 JavaScript/TypeScript 调用中编排执行多个本地 Pi 工具与 Skills，并保留已激活的直连工具。",
+        "请严格遵守以下执行规范：",
+        "1. 多步任务优先使用 `codemode`：将搜索、读取、诊断与编辑等步骤组合在单次 `codemode` 脚本中执行，避免多次来回调用与上下文膨胀，并精简返回结果。",
+        "2. 遵守安全边界：无论直接调用还是通过 `codemode` 调用底层工具，均严格受限于 Aura 的 Filesystem Root 与 Shell Policy；被拦截或失败时请如实反馈，绝不伪造结果。",
+        "3. 混合直连能力：在 `hybrid` 模式下，如需要直连工具 Schema，仍可通过 `request_capabilities` 激活对应工具；如需查看 Skill 文档，可使用 `list_skills` / `read_skill`。",
+        "4. 语义搜索优先：可用时优先使用语义与 AST 级工具（如 symbol_search, ast_grep_search, module_report），替代脆弱的纯文本搜索。",
+        "5. 禁止循环套娃：Aura 仅负责本地工具执行桥接，不会替你调用外部 Pi 模型或发起次级会话循环。请由你独立完成推理与决策。",
+        "6. 精准编辑：修改代码时优先使用局部精准编辑或 AST 重构工具，避免整文件覆写；构建前优先使用 `lsp_diagnostics` 检查错误。"
+    ].join("\n");
+    let zh_codemode_only = [
+        "你已接入 Aura 本地 MCP 引擎（仅 Codemode 极简模式）。Aura 仅暴露统一的 `codemode` 入口，并在 QuickJS 沙箱内通过 `tools.*()` 桥接全部已授权的核心与 Pi 工具。",
+        "请严格遵守以下执行规范：",
+        "1. 在 `codemode` 中编排多步任务：在单次 JavaScript/TypeScript 脚本内串联搜索、读取、诊断与编辑操作，并精简返回摘要。",
+        "2. 遵守安全边界：沙箱内每一次 `tools.*()` 调用均严格受限于 Aura 的 Filesystem Root 与 Shell Policy；被拦截或失败时请如实反馈，绝不伪造结果。",
+        "3. 语义搜索优先：可用时在 `codemode` 内优先调用语义与 AST 级工具（如 symbol_search, ast_grep_search, module_report）。",
+        "4. 禁止循环套娃：Aura 仅负责本地工具执行桥接，不会替你调用外部 Pi 模型或发起次级会话循环。请由你独立完成推理与决策。",
+        "5. 精准编辑：修改代码时优先使用局部精准编辑或 AST 重构工具，避免整文件覆写；构建前优先使用 `lsp_diagnostics` 检查错误。"
+    ].join("\n");
     json!({
-        "en": { "basic": en_basic, "pi": en_pi },
-        "zh-CN": { "basic": zh_basic, "pi": zh_pi }
+        "en": {
+            "basic": en_basic,
+            "pi": en_pi,
+            "codemode": en_codemode,
+            "codemodeHybrid": en_codemode,
+            "codemodeOnly": en_codemode_only
+        },
+        "zh-CN": {
+            "basic": zh_basic,
+            "pi": zh_pi,
+            "codemode": zh_codemode,
+            "codemodeHybrid": zh_codemode,
+            "codemodeOnly": zh_codemode_only
+        }
     })
 }
 
@@ -105,7 +158,15 @@ fn migrate_legacy_pi_instructions(config: &mut Value) {
     }
 }
 
-fn default_config() -> Value {
+fn normalize_codemode_mode(value: Option<&Value>) -> String {
+    match value.and_then(Value::as_str).map(str::trim) {
+        Some("off") => "off".into(),
+        Some("only") => "only".into(),
+        _ => "hybrid".into(),
+    }
+}
+
+pub fn default_config() -> Value {
     let defaults = instruction_defaults();
     let mut providers = Map::new();
     for mode in PROVIDERS {
@@ -116,7 +177,7 @@ fn default_config() -> Value {
         "autoConnect": true,
         "debugMode": false,
         "language": "en",
-        "appearance": "dark",
+        "appearance": "light",
         "mcpInstructions": defaults["en"]["basic"],
         "defaultCapabilitiesEnabled": true,
         "defaultTools": ["read_file", "write_file", "execute_shell", "list_skills", "read_skill"],
@@ -124,12 +185,14 @@ fn default_config() -> Value {
         "piBinaryPath": "",
         "piTools": [],
         "piAllowModelTools": false,
+        "piCodemodeMode": "hybrid",
         "fsRoot": "~/",
         "environmentPath": "",
         "shellPolicy": "unrestricted",
         "shellAllowlist": [],
         "shellDenylist": [],
         "tokenValidity": "24h",
+        "oauthClientId": "",
         "providerConfigs": Value::Object(providers)
     })
 }
@@ -158,31 +221,89 @@ fn merge_missing(target: &mut Value, defaults: &Value) {
     }
 }
 
-pub fn load() -> Value {
+fn load_from(path: &Path) -> Value {
     let defaults = default_config();
-    let path = config_path();
     let existed = path.exists();
-    let mut config = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| defaults.clone());
+    let parsed = if existed {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(Value::is_object)
+    } else {
+        None
+    };
+
+    let mut reset_from_corrupt = false;
+    let mut config = match parsed {
+        Some(value) => value,
+        None => {
+            if existed {
+                let backup_path = PathBuf::from(format!("{}.bak", path.display()));
+                let _ = fs::copy(path, backup_path);
+                reset_from_corrupt = true;
+            }
+            defaults.clone()
+        }
+    };
     let before = config.clone();
     merge_missing(&mut config, &defaults);
+    if let Some(root) = config.as_object_mut() {
+        let normalized_mode = normalize_codemode_mode(root.get("piCodemodeMode"));
+        if root.get("piCodemodeMode").and_then(Value::as_str) != Some(normalized_mode.as_str()) {
+            root.insert("piCodemodeMode".into(), Value::String(normalized_mode));
+        }
+    }
     migrate_legacy_pi_instructions(&mut config);
-    if !existed || config != before {
-        let _ = write(&config);
+    if !existed || reset_from_corrupt || config != before {
+        let _ = write_to(path, &config);
     }
     config
 }
 
-pub fn write(config: &Value) -> io::Result<()> {
-    let path = config_path();
+pub fn load() -> Value {
+    load_from(&config_path())
+}
+
+fn write_to(path: &Path, config: &Value) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(config).map_err(io::Error::other)?;
-    fs::write(path, bytes)
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("aura-config.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
+    if let Err(error) = fs::write(&tmp_path, &bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            #[cfg(target_os = "windows")]
+            {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                    if fs::rename(&tmp_path, path).is_ok() {
+                        return Ok(());
+                    }
+                }
+                let fallback = fs::write(path, &bytes);
+                let _ = fs::remove_file(&tmp_path);
+                fallback.map_err(|_| rename_err)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = fs::remove_file(&tmp_path);
+                Err(rename_err)
+            }
+        }
+    }
+}
+
+pub fn write(config: &Value) -> io::Result<()> {
+    write_to(&config_path(), config)
 }
 
 fn provider_mode(config: &Value, requested: Option<&str>) -> String {
@@ -234,7 +355,7 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
     let requested_mode = payload.get("tunnelMode").and_then(Value::as_str);
     let mode = provider_mode(&config, requested_mode);
 
-    const GLOBAL_KEYS: [&str; 16] = [
+    const GLOBAL_KEYS: &[&str] = &[
         "tunnelMode",
         "autoConnect",
         "debugMode",
@@ -247,12 +368,14 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
         "piBinaryPath",
         "piTools",
         "piAllowModelTools",
+        "piCodemodeMode",
         "fsRoot",
         "environmentPath",
         "shellPolicy",
         "tokenValidity",
+        "oauthClientId",
     ];
-    const PROVIDER_KEYS: [&str; 9] = [
+    const PROVIDER_KEYS: &[&str] = &[
         "mcpUrl",
         "mcpPath",
         "cfConfigPath",
@@ -266,8 +389,15 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
 
     if let (Some(root), Some(changes)) = (config.as_object_mut(), payload.as_object()) {
         for key in GLOBAL_KEYS {
-            if let Some(value) = changes.get(key) {
-                root.insert(key.to_string(), value.clone());
+            if let Some(value) = changes.get(*key) {
+                if *key == "piCodemodeMode" {
+                    root.insert(
+                        (*key).to_string(),
+                        Value::String(normalize_codemode_mode(Some(value))),
+                    );
+                } else {
+                    root.insert((*key).to_string(), value.clone());
+                }
             }
         }
         for key in ["shellAllowlist", "shellDenylist"] {
@@ -284,8 +414,8 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
                 .or_insert_with(|| provider_defaults(&mode));
             if let Some(provider_object) = provider.as_object_mut() {
                 for key in PROVIDER_KEYS {
-                    if let Some(value) = changes.get(key) {
-                        provider_object.insert(key.to_string(), value.clone());
+                    if let Some(value) = changes.get(*key) {
+                        provider_object.insert((*key).to_string(), value.clone());
                     }
                 }
                 if let Some(value) = changes.get("sslKeyPath") {
@@ -327,7 +457,9 @@ mod tests {
             default_config(),
             &json!({
                 "piBinaryPath": "/tmp/custom-pi/bin/pi",
-                "environmentPath": "/usr/local/bin:/usr/bin:/bin"
+                "environmentPath": "/usr/local/bin:/usr/bin:/bin",
+                "piCodemodeMode": "only",
+                "oauthClientId": "gemini-static-client"
             }),
         );
         assert_eq!(
@@ -338,5 +470,70 @@ mod tests {
             updated.get("environmentPath").and_then(Value::as_str),
             Some("/usr/local/bin:/usr/bin:/bin")
         );
+        assert_eq!(
+            updated.get("piCodemodeMode").and_then(Value::as_str),
+            Some("only")
+        );
+        assert_eq!(
+            updated.get("oauthClientId").and_then(Value::as_str),
+            Some("gemini-static-client")
+        );
+
+        let normalized = update(default_config(), &json!({"piCodemodeMode": "unexpected"}));
+        assert_eq!(
+            normalized.get("piCodemodeMode").and_then(Value::as_str),
+            Some("hybrid")
+        );
+    }
+
+    #[test]
+    fn instruction_defaults_include_bilingual_codemode_and_preserve_legacy_keys() {
+        let defaults = instruction_defaults();
+        for lang in ["en", "zh-CN"] {
+            assert!(defaults[lang]["basic"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(defaults[lang]["pi"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(defaults[lang]["codemode"]
+                .as_str()
+                .is_some_and(|s| s.contains("codemode")));
+            assert!(defaults[lang]["codemodeHybrid"]
+                .as_str()
+                .is_some_and(|s| s.contains("codemode")));
+            assert!(defaults[lang]["codemodeOnly"]
+                .as_str()
+                .is_some_and(|s| s.contains("codemode")));
+        }
+    }
+
+    #[test]
+    fn load_from_backs_up_corrupt_json_and_resets_atomically() {
+        let dir = std::env::temp_dir().join(format!("aura-config-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp config dir");
+        let cfg_path = dir.join("aura-config.json");
+        let bak_path = dir.join("aura-config.json.bak");
+        fs::write(&cfg_path, "{not valid json!!!").expect("write corrupt config");
+
+        let loaded = load_from(&cfg_path);
+        assert_eq!(
+            loaded.get("piCodemodeMode").and_then(Value::as_str),
+            Some("hybrid")
+        );
+        assert_eq!(loaded.get("oauthClientId").and_then(Value::as_str), Some(""));
+        assert_eq!(
+            fs::read_to_string(&bak_path).expect("backup file exists"),
+            "{not valid json!!!"
+        );
+
+        let reparsed: Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).expect("reset config written"))
+                .expect("reset config is valid json");
+        assert_eq!(reparsed["piCodemodeMode"], "hybrid");
+
+        let entries = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert!(!entries.iter().any(|name| name.contains(".tmp.")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -72,10 +72,21 @@ fn is_ignorable_schema_format_warning(line: &str) -> bool {
         && line.ends_with('"')
 }
 
+#[derive(Clone)]
+struct AuthorityPolicy {
+    allowed_tools: HashSet<String>,
+    allow_model_tools: bool,
+    fs_root: PathBuf,
+    shell_policy: String,
+    shell_allowlist: HashSet<String>,
+    shell_denylist: HashSet<String>,
+}
+
 struct WorkerInner {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    policy: std::sync::RwLock<AuthorityPolicy>,
 }
 
 #[derive(Clone)]
@@ -86,6 +97,7 @@ pub struct PiBridge {
     pub tools: Arc<Vec<PiTool>>,
     pub skills: Arc<Vec<PiSkill>>,
     allowed_tools: Arc<HashSet<String>>,
+    codemode_mode: String,
     fs_root: PathBuf,
     shell_policy: String,
     shell_allowlist: Arc<HashSet<String>>,
@@ -97,6 +109,12 @@ struct PiLocation {
     package_entry: PathBuf,
     node_path: PathBuf,
     node_version: String,
+}
+
+#[derive(Clone)]
+struct PackageCandidate {
+    root: PathBuf,
+    bin_dir: Option<PathBuf>,
 }
 
 fn home_dir() -> PathBuf {
@@ -121,6 +139,18 @@ fn configured_environment_path(config: &Value) -> Option<&str> {
         .filter(|path| !path.trim().is_empty())
 }
 
+fn parse_codemode_mode(config: &Value) -> String {
+    match config.get("piCodemodeMode").and_then(Value::as_str) {
+        Some("off") => "off".to_string(),
+        Some("only") => "only".to_string(),
+        _ => "hybrid".to_string(),
+    }
+}
+
+fn uses_pi_default_model(name: &str) -> bool {
+    name == "subagent"
+}
+
 fn package_manifest(root: &Path) -> Option<Value> {
     fs::read_to_string(root.join("package.json"))
         .ok()
@@ -137,11 +167,281 @@ fn package_entry(root: &Path, manifest: &Value) -> Option<PathBuf> {
     Some(root.join(export))
 }
 
+fn push_node_modules_roots(roots: &mut Vec<PathBuf>, node_modules: &Path) {
+    for name in PI_PACKAGE_NAMES {
+        roots.push(node_modules.join(name));
+    }
+    roots.push(
+        node_modules
+            .join("@agegr/pi-web/node_modules")
+            .join(PI_PACKAGE_NAMES[0]),
+    );
+}
+
+fn collect_pnpm_global_roots(pnpm_base: &Path, roots: &mut Vec<PathBuf>) {
+    let global_dir = pnpm_base.join("global");
+    let Ok(versions) = fs::read_dir(&global_dir) else {
+        return;
+    };
+    for ver_entry in versions.flatten() {
+        let ver_path = ver_entry.path();
+        if !ver_path.is_dir() {
+            continue;
+        }
+        push_node_modules_roots(roots, &ver_path.join("node_modules"));
+        let Ok(hashes) = fs::read_dir(&ver_path) else {
+            continue;
+        };
+        for hash_entry in hashes.flatten() {
+            let hash_name = hash_entry.file_name();
+            let hash_name = hash_name.to_string_lossy();
+            if hash_name == "node_modules" || hash_name.starts_with('.') {
+                continue;
+            }
+            let hash_path = hash_entry.path();
+            if hash_path.is_dir() {
+                push_node_modules_roots(roots, &hash_path.join("node_modules"));
+            }
+        }
+    }
+}
+
+fn pnpm_base_dirs() -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut dirs = Vec::new();
+    if let Some(pnpm_home) = env::var_os("PNPM_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(pnpm_home));
+    }
+    dirs.push(home.join("Library/pnpm"));
+    dirs.push(home.join(".local/share/pnpm"));
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg).join("pnpm"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local).join("pnpm"));
+    }
+    dirs
+}
+
+fn walk_up_for_pi_package(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(path) = current {
+        let directory = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        if directory.join("package.json").is_file() {
+            if let Some(manifest) = package_manifest(directory) {
+                let name = manifest
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if PI_PACKAGE_NAMES.contains(&name) {
+                    return Some(directory.to_path_buf());
+                }
+            }
+        }
+        current = directory.parent();
+    }
+    None
+}
+
+fn resolve_shim_target_path(raw: &str, base_dirs: &[&Path]) -> Vec<PathBuf> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|ch| ch == '\'' || ch == '"')
+        .replace("$basedir_abs/", "")
+        .replace("$basedir_win/", "")
+        .replace("$basedir/", "")
+        .replace("%dp0%\\", "")
+        .replace("%~dp0", "");
+    let trimmed = trimmed.trim_start_matches(|ch| ch == '\'' || ch == '"');
+    let trimmed = trimmed.trim_end_matches(|ch| ch == '\'' || ch == '"');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_absolute() {
+        return vec![candidate];
+    }
+    base_dirs
+        .iter()
+        .map(|base| base.join(&candidate))
+        .collect()
+}
+
+fn extract_shim_targets(bin_path: &Path, canon_path: &Path) -> Vec<PathBuf> {
+    let Ok(metadata) = fs::metadata(canon_path) else {
+        return Vec::new();
+    };
+    if !metadata.is_file() || metadata.len() > 131_072 {
+        return Vec::new();
+    }
+    let Ok(content) = fs::read_to_string(canon_path) else {
+        return Vec::new();
+    };
+    let mut base_dirs = Vec::new();
+    if let Some(dir) = canon_path.parent() {
+        base_dirs.push(dir);
+    }
+    if let Some(dir) = bin_path.parent() {
+        if !base_dirs.contains(&dir) {
+            base_dirs.push(dir);
+        }
+    }
+
+    let mut targets = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(target) = trimmed.strip_prefix("# cmd-shim-target=") {
+            targets.extend(resolve_shim_target_path(target, &base_dirs));
+            continue;
+        }
+        if !(trimmed.contains("cli.js")
+            || trimmed.contains("index.js")
+            || trimmed.contains("pi-coding-agent"))
+        {
+            continue;
+        }
+        for segment in trimmed.split(['\'', '"']) {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            if segment.contains("cli.js")
+                || segment.contains("index.js")
+                || segment.contains("pi-coding-agent")
+            {
+                targets.extend(resolve_shim_target_path(segment, &base_dirs));
+            }
+        }
+        for token in trimmed.split_whitespace() {
+            if token.contains("cli.js")
+                || token.contains("index.js")
+                || token.contains("pi-coding-agent")
+            {
+                targets.extend(resolve_shim_target_path(token, &base_dirs));
+            }
+        }
+    }
+    targets
+}
+
+fn resolve_pi_binary(bin_path: &Path) -> Vec<PackageCandidate> {
+    let Ok(canon) = fs::canonicalize(bin_path) else {
+        return Vec::new();
+    };
+    let bin_dir = bin_path
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(|| canon.parent().map(Path::to_path_buf));
+
+    let mut results = Vec::new();
+    if let Some(pkg) = walk_up_for_pi_package(&canon) {
+        results.push(PackageCandidate {
+            root: pkg,
+            bin_dir: bin_dir.clone(),
+        });
+    }
+    for target in extract_shim_targets(bin_path, &canon) {
+        let resolved = fs::canonicalize(&target).unwrap_or(target);
+        if let Some(pkg) = walk_up_for_pi_package(&resolved) {
+            results.push(PackageCandidate {
+                root: pkg,
+                bin_dir: bin_dir.clone(),
+            });
+        }
+    }
+    results
+}
+
+fn pi_binary_candidates(config: &Value) -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut bins = Vec::new();
+    let bin_names: &[&str] = if cfg!(target_os = "windows") {
+        &["pi.cmd", "pi.exe", "pi"]
+    } else {
+        &["pi"]
+    };
+
+    let push_bin_dir = |bins: &mut Vec<PathBuf>, dir: &Path| {
+        for name in bin_names {
+            bins.push(dir.join(name));
+        }
+    };
+
+    if let Some(path) = configured_environment_path(config) {
+        for dir in env::split_paths(path) {
+            push_bin_dir(&mut bins, &dir);
+        }
+    }
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            push_bin_dir(&mut bins, &dir);
+        }
+    }
+
+    for pnpm_dir in pnpm_base_dirs() {
+        push_bin_dir(&mut bins, &pnpm_dir);
+        push_bin_dir(&mut bins, &pnpm_dir.join("bin"));
+    }
+
+    push_bin_dir(&mut bins, &home.join(".local/bin"));
+    push_bin_dir(&mut bins, &PathBuf::from("/opt/homebrew/bin"));
+    push_bin_dir(&mut bins, &PathBuf::from("/usr/local/bin"));
+    push_bin_dir(&mut bins, &home.join(".bun/bin"));
+    if let Some(bun_install) = env::var_os("BUN_INSTALL").filter(|v| !v.is_empty()) {
+        push_bin_dir(&mut bins, &PathBuf::from(bun_install).join("bin"));
+    }
+    push_bin_dir(&mut bins, &home.join(".volta/bin"));
+    if let Some(volta_home) = env::var_os("VOLTA_HOME").filter(|v| !v.is_empty()) {
+        push_bin_dir(&mut bins, &PathBuf::from(volta_home).join("bin"));
+    }
+    push_bin_dir(&mut bins, &home.join(".npm-global/bin"));
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        push_bin_dir(&mut bins, &PathBuf::from(appdata).join("npm"));
+    }
+
+    bins
+}
+
+async fn which_pi_binaries(config: &Value) -> Vec<PathBuf> {
+    let tool = if cfg!(target_os = "windows") {
+        "where"
+    } else {
+        "which"
+    };
+    let mut command = Command::new(tool);
+    command.arg("pi");
+    if let Some(path) = configured_environment_path(config) {
+        command.env("PATH", path);
+    }
+    let Ok(output) = command.output().await else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn package_candidates() -> Vec<PathBuf> {
     let home = home_dir();
     let mut roots = Vec::new();
     if let Some(value) = env::var_os("AURA_PI_PACKAGE") {
         roots.push(PathBuf::from(value));
+    }
+
+    for pnpm_dir in pnpm_base_dirs() {
+        collect_pnpm_global_roots(&pnpm_dir, &mut roots);
     }
 
     let nvm = home.join(".nvm/versions/node");
@@ -150,31 +450,115 @@ fn package_candidates() -> Vec<PathBuf> {
             if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
                 continue;
             }
-            let npm_root = entry.path().join("lib/node_modules");
-            for name in PI_PACKAGE_NAMES {
-                roots.push(npm_root.join(name));
-            }
-            roots.push(
-                npm_root
-                    .join("@agegr/pi-web/node_modules")
-                    .join(PI_PACKAGE_NAMES[0]),
-            );
+            push_node_modules_roots(&mut roots, &entry.path().join("lib/node_modules"));
         }
     }
 
+    push_node_modules_roots(&mut roots, Path::new("/opt/homebrew/lib/node_modules"));
+    push_node_modules_roots(&mut roots, Path::new("/usr/local/lib/node_modules"));
+
+    if let Some(bun_install) = env::var_os("BUN_INSTALL").filter(|v| !v.is_empty()) {
+        push_node_modules_roots(
+            &mut roots,
+            &PathBuf::from(bun_install).join("install/global/node_modules"),
+        );
+    }
+    push_node_modules_roots(&mut roots, &home.join(".bun/install/global/node_modules"));
+
+    let mut volta_bases = vec![home.join(".volta")];
+    if let Some(volta_home) = env::var_os("VOLTA_HOME").filter(|v| !v.is_empty()) {
+        volta_bases.insert(0, PathBuf::from(volta_home));
+    }
+    for volta in volta_bases {
+        let packages_dir = volta.join("tools/image/packages");
+        push_node_modules_roots(&mut roots, &packages_dir);
+        if let Ok(entries) = fs::read_dir(&packages_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    push_node_modules_roots(&mut roots, &path.join("lib/node_modules"));
+                    push_node_modules_roots(&mut roots, &path.join("node_modules"));
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(volta.join("tools/image/node")) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|k| k.is_dir()).unwrap_or(false) {
+                    push_node_modules_roots(&mut roots, &entry.path().join("lib/node_modules"));
+                }
+            }
+        }
+    }
+
+    let mut fnm_bases = vec![
+        home.join(".local/share/fnm/node-versions"),
+        home.join("Library/Application Support/fnm/node-versions"),
+        home.join(".fnm/node-versions"),
+    ];
+    if let Some(fnm_dir) = env::var_os("FNM_DIR").filter(|v| !v.is_empty()) {
+        fnm_bases.insert(0, PathBuf::from(fnm_dir).join("node-versions"));
+    }
+    for fnm in fnm_bases {
+        if let Ok(entries) = fs::read_dir(&fnm) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|k| k.is_dir()).unwrap_or(false) {
+                    push_node_modules_roots(
+                        &mut roots,
+                        &entry.path().join("installation/lib/node_modules"),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut mise_bases = vec![home.join(".local/share/mise/installs/node")];
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        mise_bases.insert(0, PathBuf::from(xdg).join("mise/installs/node"));
+    }
+    if let Some(mise_dir) = env::var_os("MISE_DATA_DIR").filter(|v| !v.is_empty()) {
+        mise_bases.insert(0, PathBuf::from(mise_dir).join("installs/node"));
+    }
+    for mise in mise_bases {
+        if let Ok(entries) = fs::read_dir(&mise) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|k| k.is_dir()).unwrap_or(false) {
+                    push_node_modules_roots(&mut roots, &entry.path().join("lib/node_modules"));
+                }
+            }
+        }
+    }
+
+    let mut asdf_bases = vec![home.join(".asdf/installs/nodejs")];
+    if let Some(asdf_dir) = env::var_os("ASDF_DATA_DIR").filter(|v| !v.is_empty()) {
+        asdf_bases.insert(0, PathBuf::from(asdf_dir).join("installs/nodejs"));
+    }
+    for asdf in asdf_bases {
+        if let Ok(entries) = fs::read_dir(&asdf) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|k| k.is_dir()).unwrap_or(false) {
+                    push_node_modules_roots(
+                        &mut roots,
+                        &entry.path().join(".npm/lib/node_modules"),
+                    );
+                    push_node_modules_roots(&mut roots, &entry.path().join("lib/node_modules"));
+                }
+            }
+        }
+    }
+
+    push_node_modules_roots(&mut roots, &home.join(".npm-global/lib/node_modules"));
+    push_node_modules_roots(&mut roots, &home.join(".local/lib/node_modules"));
+
     #[cfg(target_os = "windows")]
     if let Some(appdata) = env::var_os("APPDATA") {
-        let npm_root = PathBuf::from(appdata).join("npm/node_modules");
-        for name in PI_PACKAGE_NAMES {
-            roots.push(npm_root.join(name));
-        }
+        push_node_modules_roots(&mut roots, &PathBuf::from(appdata).join("npm/node_modules"));
     }
 
     roots
 }
 
-async fn global_npm_root(config: &Value) -> Option<PathBuf> {
-    let mut command = Command::new("npm");
+async fn global_manager_root(program: &str, config: &Value) -> Option<PathBuf> {
+    let mut command = Command::new(program);
     command.args(["root", "-g"]);
     if let Some(path) = configured_environment_path(config) {
         command.env("PATH", path);
@@ -187,13 +571,21 @@ async fn global_npm_root(config: &Value) -> Option<PathBuf> {
     (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
-fn node_candidates(package_root: &Path, config: &Value) -> Vec<PathBuf> {
+fn node_candidates_with_bin_dir(
+    package_root: &Path,
+    pi_bin_dir: Option<&Path>,
+    config: &Value,
+) -> Vec<PathBuf> {
+    let home = home_dir();
     let mut candidates = Vec::new();
     let node_name = if cfg!(target_os = "windows") {
         "node.exe"
     } else {
         "node"
     };
+    if let Some(bin_dir) = pi_bin_dir {
+        candidates.push(bin_dir.join(node_name));
+    }
     let root_text = package_root.to_string_lossy();
     let marker = format!(
         "{}lib{}node_modules{}",
@@ -208,12 +600,25 @@ fn node_candidates(package_root: &Path, config: &Value) -> Vec<PathBuf> {
                 .join(node_name),
         );
     }
-    let path_value = configured_environment_path(config)
-        .map(std::ffi::OsString::from)
-        .or_else(|| env::var_os("PATH"))
-        .unwrap_or_default();
-    candidates.extend(env::split_paths(&path_value).map(|dir| dir.join(node_name)));
-    let nvm = home_dir().join(".nvm/versions/node");
+    if let Some(path) = configured_environment_path(config) {
+        candidates.extend(env::split_paths(path).map(|dir| dir.join(node_name)));
+    }
+    if let Some(path) = env::var_os("PATH") {
+        candidates.extend(env::split_paths(&path).map(|dir| dir.join(node_name)));
+    }
+    candidates.push(home.join(".local/bin").join(node_name));
+    for pnpm_dir in pnpm_base_dirs() {
+        candidates.push(pnpm_dir.join("bin").join(node_name));
+        candidates.push(pnpm_dir.join(node_name));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin").join(node_name));
+    candidates.push(PathBuf::from("/usr/local/bin").join(node_name));
+    if let Some(volta_home) = env::var_os("VOLTA_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(volta_home).join("bin").join(node_name));
+    }
+    candidates.push(home.join(".volta/bin").join(node_name));
+
+    let nvm = home.join(".nvm/versions/node");
     if let Ok(entries) = fs::read_dir(nvm) {
         let mut versions = entries
             .flatten()
@@ -225,7 +630,44 @@ fn node_candidates(package_root: &Path, config: &Value) -> Vec<PathBuf> {
             candidates.push(version.join("bin").join(node_name));
         }
     }
+    for fnm in [
+        home.join(".local/share/fnm/node-versions"),
+        home.join("Library/Application Support/fnm/node-versions"),
+        home.join(".fnm/node-versions"),
+    ] {
+        if let Ok(entries) = fs::read_dir(fnm) {
+            let mut versions = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+            versions.sort();
+            versions.reverse();
+            for version in versions {
+                candidates.push(version.join("installation/bin").join(node_name));
+            }
+        }
+    }
+    for base in [
+        home.join(".local/share/mise/installs/node"),
+        home.join(".asdf/installs/nodejs"),
+    ] {
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut versions = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+            versions.sort();
+            versions.reverse();
+            for version in versions {
+                candidates.push(version.join("bin").join(node_name));
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
     candidates
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+#[allow(dead_code)]
+fn node_candidates(package_root: &Path, config: &Value) -> Vec<PathBuf> {
+    node_candidates_with_bin_dir(package_root, None, config)
 }
 
 fn node_compatible(version: &str) -> bool {
@@ -260,51 +702,63 @@ async fn locate_pi(cfg: &Value) -> Result<PiLocation, String> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|path| !path.is_empty());
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<PackageCandidate> = Vec::new();
 
     if let Some(path_str) = configured_path {
         let expanded = expand_home(path_str);
-        let canon = fs::canonicalize(&expanded).map_err(|error| {
+        fs::canonicalize(&expanded).map_err(|error| {
             format!("Configured Pi Binary Path '{path_str}' is unavailable: {error}")
         })?;
-        let mut current = Some(canon.as_path());
-        while let Some(path) = current {
-            let directory = if path.is_dir() {
-                path
-            } else {
-                path.parent().unwrap_or(path)
-            };
-            if directory.join("package.json").is_file() {
-                if let Some(manifest) = package_manifest(directory) {
-                    let name = manifest
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if PI_PACKAGE_NAMES.contains(&name) {
-                        candidates.push(directory.to_path_buf());
-                        break;
+        candidates.extend(resolve_pi_binary(&expanded));
+    } else {
+        for bin in which_pi_binaries(cfg).await {
+            candidates.extend(resolve_pi_binary(&bin));
+        }
+        for bin in pi_binary_candidates(cfg) {
+            if bin.exists() {
+                candidates.extend(resolve_pi_binary(&bin));
+            }
+        }
+        for root in package_candidates() {
+            candidates.push(PackageCandidate {
+                root,
+                bin_dir: None,
+            });
+        }
+        if let Some(npm_root) = global_manager_root("npm", cfg).await {
+            let mut roots = Vec::new();
+            push_node_modules_roots(&mut roots, &npm_root);
+            for root in roots {
+                candidates.push(PackageCandidate {
+                    root,
+                    bin_dir: None,
+                });
+            }
+        }
+        if let Some(pnpm_root) = global_manager_root("pnpm", cfg).await {
+            let mut roots = Vec::new();
+            push_node_modules_roots(&mut roots, &pnpm_root);
+            push_node_modules_roots(&mut roots, &pnpm_root.join("node_modules"));
+            if let Ok(entries) = fs::read_dir(&pnpm_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        push_node_modules_roots(&mut roots, &path.join("node_modules"));
                     }
                 }
             }
-            current = directory.parent();
-        }
-    } else {
-        candidates.extend(package_candidates());
-        if let Some(npm_root) = global_npm_root(cfg).await {
-            for name in PI_PACKAGE_NAMES {
-                candidates.push(npm_root.join(name));
+            for root in roots {
+                candidates.push(PackageCandidate {
+                    root,
+                    bin_dir: None,
+                });
             }
-            candidates.push(
-                npm_root
-                    .join("@agegr/pi-web/node_modules")
-                    .join(PI_PACKAGE_NAMES[0]),
-            );
         }
     }
 
     let mut seen = HashSet::new();
-    for root in candidates {
-        let Ok(root) = fs::canonicalize(root) else {
+    for candidate in candidates {
+        let Ok(root) = fs::canonicalize(&candidate.root) else {
             continue;
         };
         if !seen.insert(root.clone()) {
@@ -326,7 +780,7 @@ async fn locate_pi(cfg: &Value) -> Result<PiLocation, String> {
         if !entry.is_file() {
             continue;
         }
-        for node in node_candidates(&root, cfg) {
+        for node in node_candidates_with_bin_dir(&root, candidate.bin_dir.as_deref(), cfg) {
             if let Some(node_version) = inspect_node(&node).await {
                 return Ok(PiLocation {
                     version: manifest
@@ -355,7 +809,14 @@ fn worker_path() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let path = dir.join("pi-worker.cjs");
     if fs::read_to_string(&path).ok().as_deref() != Some(WORKER_SOURCE) {
-        fs::write(&path, WORKER_SOURCE).map_err(|error| error.to_string())?;
+        let tmp = dir.join(format!("pi-worker.{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp, WORKER_SOURCE).map_err(|error| error.to_string())?;
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            if fs::read_to_string(&path).ok().as_deref() != Some(WORKER_SOURCE) {
+                return Err(error.to_string());
+            }
+        }
     }
     Ok(path)
 }
@@ -367,6 +828,19 @@ impl PiBridge {
             cfg.get("fsRoot").and_then(Value::as_str).unwrap_or("~/"),
         ))
         .map_err(|error| format!("Aura Filesystem Root is unavailable: {error}"))?;
+        let allow_model_tools = cfg
+            .get("piAllowModelTools")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let codemode_mode = parse_codemode_mode(cfg);
+        let shell_policy = cfg
+            .get("shellPolicy")
+            .and_then(Value::as_str)
+            .unwrap_or("unrestricted")
+            .to_string();
+        let shell_allowlist = Arc::new(string_set(cfg.get("shellAllowlist")));
+        let shell_denylist = Arc::new(string_set(cfg.get("shellDenylist")));
+
         let worker = worker_path()?;
         let mut command = Command::new(&location.node_path);
         command
@@ -393,6 +867,14 @@ impl PiBridge {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
+            policy: std::sync::RwLock::new(AuthorityPolicy {
+                allowed_tools: HashSet::new(),
+                allow_model_tools,
+                fs_root: fs_root.clone(),
+                shell_policy: shell_policy.clone(),
+                shell_allowlist: (*shell_allowlist).clone(),
+                shell_denylist: (*shell_denylist).clone(),
+            }),
         });
 
         let pending = inner.clone();
@@ -405,23 +887,70 @@ impl PiBridge {
                 let Ok(message) = serde_json::from_str::<Value>(payload) else {
                     continue;
                 };
-                if message.get("type").and_then(Value::as_str) != Some("response") {
-                    continue;
-                }
-                let Some(id) = message.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                if let Some(sender) = pending.pending.lock().await.remove(id) {
-                    let result = if message.get("ok").and_then(Value::as_bool) == Some(true) {
-                        Ok(message.get("result").cloned().unwrap_or(Value::Null))
-                    } else {
-                        Err(message
-                            .get("error")
+                match message.get("type").and_then(Value::as_str) {
+                    Some("response") => {
+                        let Some(id) = message.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if let Some(sender) = pending.pending.lock().await.remove(id) {
+                            let result = if message.get("ok").and_then(Value::as_bool) == Some(true)
+                            {
+                                Ok(message.get("result").cloned().unwrap_or(Value::Null))
+                            } else {
+                                Err(message
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Pi worker request failed.")
+                                    .to_string())
+                            };
+                            let _ = sender.send(result);
+                        }
+                    }
+                    Some("authorizeToolCall") => {
+                        let Some(id) = message
+                            .get("id")
                             .and_then(Value::as_str)
-                            .unwrap_or("Pi worker request failed.")
-                            .to_string())
-                    };
-                    let _ = sender.send(result);
+                            .map(ToOwned::to_owned)
+                        else {
+                            continue;
+                        };
+                        let name = message
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
+                        let worker = pending.clone();
+                        tokio::spawn(async move {
+                            let decision = {
+                                let policy = worker
+                                    .policy
+                                    .read()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                authorize_tool_call(&policy, &name, &args)
+                            };
+                            let response = match decision {
+                                Ok(()) => json!({
+                                    "type": "authorizeResponse",
+                                    "id": id,
+                                    "allowed": true,
+                                    "reason": Value::Null,
+                                }),
+                                Err(reason) => json!({
+                                    "type": "authorizeResponse",
+                                    "id": id,
+                                    "allowed": false,
+                                    "reason": reason,
+                                }),
+                            };
+                            if let Ok(line) = serde_json::to_string(&response) {
+                                let mut stdin = worker.stdin.lock().await;
+                                let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
+                                let _ = stdin.flush().await;
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             }
         });
@@ -443,29 +972,25 @@ impl PiBridge {
             tools: Arc::new(Vec::new()),
             skills: Arc::new(Vec::new()),
             allowed_tools: Arc::new(HashSet::new()),
+            codemode_mode: codemode_mode.clone(),
             fs_root,
-            shell_policy: cfg
-                .get("shellPolicy")
-                .and_then(Value::as_str)
-                .unwrap_or("unrestricted")
-                .to_string(),
-            shell_allowlist: Arc::new(string_set(cfg.get("shellAllowlist"))),
-            shell_denylist: Arc::new(string_set(cfg.get("shellDenylist"))),
+            shell_policy,
+            shell_allowlist,
+            shell_denylist,
         };
         let result = temporary
             .request(
                 "initialize",
                 json!({
                     "packageEntry": location.package_entry.to_string_lossy(),
-                    "cwd": temporary.fs_root.to_string_lossy()
+                    "cwd": temporary.fs_root.to_string_lossy(),
+                    "allowModelTools": allow_model_tools,
+                    "codemodeMode": codemode_mode,
+                    "authorizeViaHost": true,
                 }),
             )
             .await?;
 
-        let allow_model_tools = cfg
-            .get("piAllowModelTools")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let configured = string_set(cfg.get("piTools"));
         let mut tools = result
             .get("tools")
@@ -477,7 +1002,7 @@ impl PiBridge {
             .filter(|tool| tool.name != "request_capabilities")
             .map(|mut tool| {
                 tool.category = classify_tool(&tool.name).into();
-                tool.uses_pi_default_model = tool.name == "subagent";
+                tool.uses_pi_default_model = uses_pi_default_model(&tool.name);
                 tool
             })
             .collect::<Vec<_>>();
@@ -495,11 +1020,46 @@ impl PiBridge {
         let allowed = tools
             .iter()
             .filter(|tool| {
-                configured.contains(&tool.name)
+                tool.name != "codemode"
+                    && configured.contains(&tool.name)
                     && (allow_model_tools || !tool.uses_pi_default_model)
             })
             .map(|tool| tool.name.clone())
             .collect::<HashSet<_>>();
+
+        {
+            let mut policy = temporary
+                .inner
+                .policy
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            policy.allowed_tools = allowed.clone();
+        }
+
+        let mut allowed_vec = allowed.iter().cloned().collect::<Vec<_>>();
+        allowed_vec.sort();
+        if let Ok(policy_result) = temporary
+            .request(
+                "setPolicy",
+                json!({
+                    "allowedTools": allowed_vec,
+                    "allowModelTools": allow_model_tools,
+                    "codemodeMode": codemode_mode,
+                    "authorizeViaHost": true,
+                }),
+            )
+            .await
+        {
+            if let Some(description) = policy_result
+                .get("codemodeDescription")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                if let Some(codemode) = tools.iter_mut().find(|tool| tool.name == "codemode") {
+                    codemode.description = description.to_string();
+                }
+            }
+        }
 
         Ok(Self {
             tools: Arc::new(tools),
@@ -545,6 +1105,20 @@ impl PiBridge {
                 Err(format!("Pi worker request '{method}' timed out."))
             }
         }
+    }
+
+    pub fn codemode_mode(&self) -> &str {
+        &self.codemode_mode
+    }
+
+    pub fn codemode_tool(&self) -> Option<PiTool> {
+        if self.codemode_mode == "off" {
+            return None;
+        }
+        self.tools
+            .iter()
+            .find(|tool| tool.name == "codemode")
+            .cloned()
     }
 
     pub fn allowed_tool_count(&self) -> usize {
@@ -632,40 +1206,31 @@ impl PiBridge {
     }
 
     pub async fn execute(&self, name: &str, args: Value) -> Result<Value, String> {
-        if !self.allowed_tools.contains(name) {
+        let is_codemode = name == "codemode"
+            && self.codemode_mode != "off"
+            && self.codemode_tool().is_some();
+        if !is_codemode && !self.allowed_tools.contains(name) {
             return Err(format!(
                 "Capability '{name}' is not enabled in Aura Settings."
             ));
         }
         self.validate_authority(name, &args)?;
-        self.request("execute", json!({"name": name, "args": args}))
-            .await
+        let mut payload = json!({"name": name, "args": args});
+        if is_codemode {
+            payload["directExecute"] = json!(true);
+        }
+        self.request("execute", payload).await
     }
 
     fn validate_authority(&self, name: &str, args: &Value) -> Result<(), String> {
-        if matches!(name, "read" | "edit" | "write" | "grep" | "find" | "ls") {
-            if let Some(path) = args.get("path").and_then(Value::as_str) {
-                let target = Path::new(path);
-                if name == "write" {
-                    security::resolve_write_path(&self.fs_root, target)?;
-                } else {
-                    security::resolve_existing_path(&self.fs_root, target)?;
-                }
-            }
-        }
-        if matches!(name, "bash" | "powershell") {
-            let command = args
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            security::validate_shell_policy(
-                command,
-                &self.shell_policy,
-                &self.shell_allowlist,
-                &self.shell_denylist,
-            )?;
-        }
-        Ok(())
+        validate_tool_authority(
+            &self.fs_root,
+            &self.shell_policy,
+            &self.shell_allowlist,
+            &self.shell_denylist,
+            name,
+            args,
+        )
     }
 
     pub fn read_skill(&self, name: &str, relative: &str) -> Result<String, String> {
@@ -707,6 +1272,63 @@ impl PiBridge {
     }
 }
 
+fn validate_tool_authority(
+    fs_root: &Path,
+    shell_policy: &str,
+    shell_allowlist: &HashSet<String>,
+    shell_denylist: &HashSet<String>,
+    name: &str,
+    args: &Value,
+) -> Result<(), String> {
+    if matches!(name, "read" | "edit" | "write" | "grep" | "find" | "ls") {
+        if let Some(raw_path) = args.get("path") {
+            if !raw_path.is_null() {
+                let path = raw_path
+                    .as_str()
+                    .ok_or_else(|| "Tool 'path' argument must be a string.".to_string())?;
+                let target = Path::new(path);
+                if name == "write" {
+                    security::resolve_write_path(fs_root, target)?;
+                } else {
+                    security::resolve_existing_path(fs_root, target)?;
+                }
+            }
+        }
+    }
+    if matches!(name, "bash" | "powershell") {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        security::validate_shell_policy(command, shell_policy, shell_allowlist, shell_denylist)?;
+    }
+    Ok(())
+}
+
+fn authorize_tool_call(policy: &AuthorityPolicy, name: &str, args: &Value) -> Result<(), String> {
+    if name == "codemode" {
+        return Err("Nested codemode calls are not allowed.".into());
+    }
+    if !policy.allowed_tools.contains(name) {
+        return Err(format!(
+            "Capability '{name}' is not enabled in Aura Settings."
+        ));
+    }
+    if !policy.allow_model_tools && uses_pi_default_model(name) {
+        return Err(format!(
+            "Capability '{name}' requires piAllowModelTools in Aura Settings."
+        ));
+    }
+    validate_tool_authority(
+        &policy.fs_root,
+        &policy.shell_policy,
+        &policy.shell_allowlist,
+        &policy.shell_denylist,
+        name,
+        args,
+    )
+}
+
 fn string_set(value: Option<&Value>) -> HashSet<String> {
     value
         .and_then(Value::as_array)
@@ -721,7 +1343,9 @@ fn string_set(value: Option<&Value>) -> HashSet<String> {
 }
 
 fn classify_tool(name: &str) -> &'static str {
-    if name == "subagent" {
+    if name == "codemode" {
+        "codemode"
+    } else if name == "subagent" {
         "pi-model"
     } else if name.starts_with("gpt_") {
         "external-model"
@@ -730,7 +1354,15 @@ fn classify_tool(name: &str) -> &'static str {
         "web_search" | "source_check" | "fetch_content" | "get_search_content"
     ) {
         "network"
-    } else if name == "mcp" || name == "mcpScript" || name.starts_with("mcp__") {
+    } else if matches!(
+        name,
+        "mcp"
+            | "mcpScript"
+            | "list_mcp_resources"
+            | "list_mcp_resource_templates"
+            | "read_mcp_resource"
+    ) || name.starts_with("mcp__")
+    {
         "mcp"
     } else {
         "tool"
@@ -927,6 +1559,405 @@ export async function createAgentSession() {
             "worker should exit cleanly after shutdown"
         );
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn classify_tool_recognizes_codemode_and_mcp_resources() {
+        assert_eq!(classify_tool("codemode"), "codemode");
+        assert_eq!(classify_tool("subagent"), "pi-model");
+        assert_eq!(classify_tool("list_mcp_resources"), "mcp");
+        assert_eq!(classify_tool("list_mcp_resource_templates"), "mcp");
+        assert_eq!(classify_tool("read_mcp_resource"), "mcp");
+        assert_eq!(classify_tool("mcp__docs__search"), "mcp");
+        assert_eq!(classify_tool("read"), "tool");
+    }
+
+    #[test]
+    fn parse_codemode_mode_defaults_to_hybrid_and_accepts_valid_modes() {
+        assert_eq!(parse_codemode_mode(&json!({})), "hybrid");
+        assert_eq!(
+            parse_codemode_mode(&json!({"piCodemodeMode": "invalid"})),
+            "hybrid"
+        );
+        assert_eq!(parse_codemode_mode(&json!({"piCodemodeMode": "off"})), "off");
+        assert_eq!(
+            parse_codemode_mode(&json!({"piCodemodeMode": "hybrid"})),
+            "hybrid"
+        );
+        assert_eq!(
+            parse_codemode_mode(&json!({"piCodemodeMode": "only"})),
+            "only"
+        );
+    }
+
+    #[test]
+    fn shim_and_pnpm_hashed_layout_discovery() {
+        let base = env::temp_dir().join(format!("aura-pnpm-shim-{}", Uuid::new_v4()));
+        let pkg_root = base.join(
+            "global/v11/deadbeef/node_modules/@earendil-works/pi-coding-agent",
+        );
+        let cli_js = pkg_root.join("dist/bundle/cli.js");
+        let index_js = pkg_root.join("dist/index.js");
+        let bin_dir = base.join("bin");
+        let shim_path = bin_dir.join("pi");
+
+        fs::create_dir_all(cli_js.parent().expect("cli parent")).expect("create bundle dir");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        fs::write(
+            pkg_root.join("package.json"),
+            json!({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": "1.5.2",
+                "exports": { ".": { "import": "./dist/index.js" } }
+            })
+            .to_string(),
+        )
+        .expect("write package.json");
+        fs::write(&cli_js, "// cli").expect("write cli.js");
+        fs::write(&index_js, "export {};").expect("write index.js");
+        fs::write(
+            &shim_path,
+            format!(
+                "#!/bin/sh\nexec node \"$basedir_abs\"/'../global/v11/deadbeef/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js' \"$@\"\n# cmd-shim-target={}\n",
+                cli_js.display()
+            ),
+        )
+        .expect("write shim");
+
+        let resolved = resolve_pi_binary(&shim_path);
+        assert!(
+            resolved
+                .iter()
+                .any(|c| fs::canonicalize(&c.root).ok() == fs::canonicalize(&pkg_root).ok()
+                    && c.bin_dir.as_deref() == Some(bin_dir.as_path())),
+            "should resolve package root and bin_dir from pnpm shim"
+        );
+
+        let mut hashed_roots = Vec::new();
+        collect_pnpm_global_roots(&base, &mut hashed_roots);
+        assert!(
+            hashed_roots.iter().any(|root| root == &pkg_root),
+            "should discover pnpm v10/v11 hashed global layout"
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn authorize_tool_call_enforces_allowlist_model_gate_fs_and_shell() {
+        let base = env::temp_dir().join(format!("aura-authz-{}", Uuid::new_v4()));
+        let root = base.join("root");
+        fs::create_dir_all(&root).expect("root");
+        fs::write(root.join("ok.txt"), "hello").expect("ok file");
+        let canon_root = fs::canonicalize(&root).expect("canon root");
+
+        let policy = AuthorityPolicy {
+            allowed_tools: HashSet::from([
+                "read".to_string(),
+                "bash".to_string(),
+                "subagent".to_string(),
+            ]),
+            allow_model_tools: false,
+            fs_root: canon_root.clone(),
+            shell_policy: "denylist".to_string(),
+            shell_allowlist: HashSet::new(),
+            shell_denylist: HashSet::from(["rm".to_string()]),
+        };
+
+        assert!(authorize_tool_call(&policy, "codemode", &json!({})).is_err());
+        assert!(authorize_tool_call(&policy, "mcp__secret__ping", &json!({})).is_err());
+        assert!(authorize_tool_call(&policy, "subagent", &json!({})).is_err());
+        assert!(authorize_tool_call(&policy, "read", &json!({"path": "ok.txt"})).is_ok());
+        assert!(authorize_tool_call(&policy, "read", &json!({"path": "@/tmp/x"})).is_err());
+        assert!(authorize_tool_call(&policy, "read", &json!({"path": "file:///tmp/x"})).is_err());
+        assert!(
+            authorize_tool_call(&policy, "bash", &json!({"command": "env /bin/rm -rf"}))
+                .is_err()
+        );
+        assert!(authorize_tool_call(&policy, "bash", &json!({"command": "echo ok"})).is_ok());
+
+        let model_policy = AuthorityPolicy {
+            allow_model_tools: true,
+            ..policy
+        };
+        assert!(authorize_tool_call(&model_policy, "subagent", &json!({})).is_ok());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn bridge_codemode_reverse_ipc_and_policy_filtering_e2e() {
+        let node_available = Command::new("node")
+            .arg("--version")
+            .output()
+            .await
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            eprintln!("Skipping codemode e2e test because node is unavailable.");
+            return;
+        }
+
+        let base = env::temp_dir().join(format!("aura-codemode-e2e-{}", Uuid::new_v4()));
+        let fs_root = base.join("workspace");
+        let pkg_root = base.join("global/v11/hash/node_modules/@earendil-works/pi-coding-agent");
+        let bin_dir = base.join("bin");
+        let shim_path = bin_dir.join("pi");
+        let cli_js = pkg_root.join("dist/bundle/cli.js");
+        let index_js = pkg_root.join("dist/index.js");
+
+        fs::create_dir_all(&fs_root).expect("fs_root");
+        fs::write(fs_root.join("inside.txt"), "hello-aura").expect("inside.txt");
+        fs::create_dir_all(cli_js.parent().expect("bundle dir")).expect("bundle dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+
+        fs::write(
+            pkg_root.join("package.json"),
+            json!({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": "1.5.2",
+                "type": "module",
+                "exports": { ".": { "import": "./dist/index.js" } }
+            })
+            .to_string(),
+        )
+        .expect("package.json");
+        fs::write(&cli_js, "// cli").expect("cli.js");
+        fs::write(
+            &shim_path,
+            format!("#!/bin/sh\n# cmd-shim-target={}\n", cli_js.display()),
+        )
+        .expect("shim");
+
+        fs::write(
+            &index_js,
+            r#"
+export const SessionManager = { inMemory(cwd) { return { cwd }; } };
+export function getAgentDir() { return process.cwd(); }
+export const SettingsManager = { create() { return {}; } };
+
+export class DefaultResourceLoader {
+  constructor(opts) {
+    this.extensionFactories = opts.extensionFactories || [];
+  }
+  async reload() {}
+  getSkills() { return { skills: [] }; }
+}
+
+export function createCodemodeExtension(opts = {}) {
+  return (pi) => {
+    pi.registerTool({
+      name: 'codemode',
+      description: 'base codemode',
+      parameters: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } } },
+      exposure: 'model-only',
+      defaultActive: false,
+      prepareLoadout(loadout) {
+        const names = loadout.callable.map(t => t.name).sort().join(',');
+        return {
+          descriptions: {
+            codemode: `dynamic-codemode mode=${opts.mode} models=${opts.models} callable=[${names}]`
+          }
+        };
+      },
+      async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+        const callable = ctx.tools.map(t => t.name);
+        if (!callable.includes(params.tool)) {
+          return { content: [{ type: 'text', text: `not-callable:${params.tool}` }], isError: true };
+        }
+        const outcome = await ctx.executeTool(params.tool, params.args || {});
+        return {
+          content: outcome.result?.content || [],
+          isError: outcome.isError
+        };
+      }
+    });
+  };
+}
+
+export function createToolSearchExtension() { return () => {}; }
+export function createMcpExtension() { return () => {}; }
+
+export async function createAgentSession(options = {}) {
+  const registry = new Map();
+  const defs = new Map();
+  const handlers = new Map();
+  let active = [];
+
+  const mkTool = (name, exposure = 'direct') => ({
+    name,
+    description: `${name} tool`,
+    parameters: { type: 'object', properties: {} },
+    exposure,
+    async execute(_id, args) {
+      return { content: [{ type: 'text', text: `ran:${name}:${JSON.stringify(args)}` }], details: {} };
+    }
+  });
+
+  for (const t of [
+    mkTool('read', 'direct'),
+    mkTool('bash', 'direct'),
+    mkTool('subagent', 'direct'),
+    mkTool('mcp__secret__ping', 'codemode')
+  ]) {
+    defs.set(t.name, t);
+    registry.set(t.name, t);
+  }
+
+  const runner = {
+    hasHandlers(type) { return (handlers.get(type) || []).length > 0; },
+    async emitToolCall(event) {
+      for (const h of handlers.get('tool_call') || []) {
+        const res = await h(event, {});
+        if (res && res.block) return res;
+      }
+      return undefined;
+    },
+    async emit() {},
+    createToolContext(callId) {
+      return {
+        get tools() { return session._getCallableTools(); },
+        async executeTool(name, args) {
+          if (!session._findLastAssistantMessage()) {
+            return { result: { content: [{ type: 'text', text: 'No assistant message issued this call' }] }, isError: true };
+          }
+          const blocked = await session._beforeToolCall({ toolCall: { id: `${callId}/1`, name }, args }, callId);
+          if (blocked && blocked.block) {
+            return { result: { content: [{ type: 'text', text: blocked.reason }] }, isError: true };
+          }
+          const t = registry.get(name);
+          const result = await t.execute(`${callId}/1`, args);
+          return { result, isError: Boolean(result.isError) };
+        }
+      };
+    }
+  };
+
+  const api = {
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+    },
+    registerTool(def) {
+      defs.set(def.name, def);
+      registry.set(def.name, {
+        ...def,
+        execute: (id, args, sig, onUpd, ctx) => def.execute(id, args, sig, onUpd, ctx ?? runner.createToolContext(id))
+      });
+    }
+  };
+
+  for (const item of options.resourceLoader?.extensionFactories || []) {
+    const factory = typeof item === 'function' ? item : item.factory;
+    await factory(api);
+  }
+
+  const session = {
+    state: { tools: [] },
+    _toolRegistry: registry,
+    _toolDefinitions: new Map([...defs.entries()].map(([k, v]) => [k, { definition: v }])),
+    _getToolExposure(name) { return defs.get(name)?.exposure || 'direct'; },
+    _findLastAssistantMessage() { return undefined; },
+    _getCallableTools(act = new Set(active)) {
+      return [...registry.values()].filter(t => {
+        const exp = defs.get(t.name)?.exposure || 'direct';
+        return exp === 'codemode' || exp === 'deferred' || (exp === 'direct' && act.has(t.name));
+      });
+    },
+    async _beforeToolCall({ toolCall, args }, parentId) {
+      return runner.emitToolCall({ type: 'tool_call', toolName: toolCall.name, toolCallId: toolCall.id, ...(parentId ? { parentToolCallId: parentId } : {}), input: args });
+    },
+    async _afterToolCall() { return undefined; },
+    async bindExtensions() {},
+    getAllTools() { return [...defs.values()].map(d => ({ name: d.name, description: d.description, sourceInfo: { source: 'fixture' } })); },
+    getToolDefinition(name) { return defs.get(name); },
+    resourceLoader: options.resourceLoader,
+    setActiveToolsByName(names) {
+      active = [...names];
+      session.state.tools = active.map(n => registry.get(n)).filter(Boolean);
+    },
+    getActiveToolNames() { return [...active]; },
+    extensionRunner: runner,
+    dispose() {}
+  };
+
+  return { session };
+}
+"#,
+        )
+        .expect("fake index.js");
+
+        let cfg = json!({
+            "piBinaryPath": shim_path,
+            "fsRoot": fs_root,
+            "piTools": ["read", "bash", "subagent"],
+            "piAllowModelTools": false,
+            "piCodemodeMode": "only",
+            "shellPolicy": "denylist",
+            "shellDenylist": ["rm"]
+        });
+
+        let bridge = PiBridge::initialize(&cfg)
+            .await
+            .expect("bridge initialize should succeed");
+
+        assert_eq!(bridge.codemode_mode(), "only");
+        assert!(
+            bridge
+                .visible_tools()
+                .await
+                .expect("visible tools")
+                .is_empty(),
+            "visible_tools must start empty"
+        );
+
+        let cm = bridge.codemode_tool().expect("codemode tool present");
+        assert_eq!(cm.category, "codemode");
+        assert!(!cm.uses_pi_default_model);
+        assert!(cm.description.contains("mode=only"));
+        assert!(cm.description.contains("models=false"));
+        assert!(cm.description.contains("callable=[bash,read]"));
+        assert!(!cm.description.contains("mcp__secret__ping"));
+        assert!(!cm.description.contains("subagent"));
+
+        let ok_res = bridge
+            .execute("codemode", json!({"tool": "read", "args": {"path": "inside.txt"}}))
+            .await
+            .expect("allowed inside read via codemode");
+        assert_eq!(ok_res.get("isError").and_then(Value::as_bool), Some(false));
+
+        let blocked_fs = bridge
+            .execute("codemode", json!({"tool": "read", "args": {"path": "@/tmp/outside"}}))
+            .await
+            .expect("worker returns tool outcome");
+        assert_eq!(blocked_fs.get("isError").and_then(Value::as_bool), Some(true));
+        assert!(blocked_fs["logText"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the configured Filesystem Root"));
+
+        let blocked_shell = bridge
+            .execute("codemode", json!({"tool": "bash", "args": {"command": "env /bin/rm -rf"}}))
+            .await
+            .expect("worker returns tool outcome");
+        assert_eq!(blocked_shell.get("isError").and_then(Value::as_bool), Some(true));
+        assert!(blocked_shell["logText"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("denylist"));
+
+        let blocked_mcp = bridge
+            .execute("codemode", json!({"tool": "mcp__secret__ping", "args": {}}))
+            .await
+            .expect("worker returns tool outcome");
+        assert_eq!(blocked_mcp.get("isError").and_then(Value::as_bool), Some(true));
+        assert!(blocked_mcp["logText"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not-callable:mcp__secret__ping"));
+
+        bridge.shutdown().await;
+        let _ = fs::remove_dir_all(base);
     }
 
     #[tokio::test]

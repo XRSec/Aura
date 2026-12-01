@@ -1,100 +1,137 @@
 <!DOCTYPE html>
-<html>
+<html lang="en" data-theme="light">
 <head>
-  <meta charset="UTF-8">
-  <title>Aura - MCP Connector</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aura — Local MCP Bridge</title>
   <style>
-    :root {
+    /* =====================================================================
+       AURA OPEN-CLAUDE-UI (CDS) DESIGN TOKENS
+       Dark (Warm Editorial Charcoal) & Light (Warm Parchment)
+       Strict Clay (#C6613F / #D97757) vs UI Blue (#6DA7EC / #2A78D6) roles;
+       single-stroke border discipline (border: 0 on nested chips/pills).
+       ===================================================================== */
+    :root,
+    :root[data-theme="dark"] {
       color-scheme: dark;
-      --gray-0: #ffffff;
-      --gray-100: #ededed;
-      --gray-300: #afafaf;
-      --gray-500: #5d5d5d;
-      --gray-600: #414141;
-      --gray-700: #303030;
-      --gray-750: #282828;
-      --gray-800: #212121;
-      --gray-900: #181818;
-      --gray-1000: #0d0d0d;
-      --blue-300: #339cff;
-      --green-300: #40c977;
-      --orange-300: #ff8549;
-      --red-300: #ff6764;
-      --color-background-surface: var(--gray-900);
-      --color-background-elevated: var(--gray-750);
-      --color-background-control: rgb(255 255 255 / 3%);
-      --color-background-control-hover: rgb(255 255 255 / 7%);
-      --color-background-control-active: rgb(255 255 255 / 10%);
-      --color-background-button-secondary: rgb(255 255 255 / 6%);
-      --color-background-button-secondary-hover: rgb(255 255 255 / 10%);
-      --color-text-primary: var(--gray-0);
-      --color-text-secondary: rgb(255 255 255 / 70%);
-      --color-text-tertiary: rgb(255 255 255 / 50%);
-      --color-text-disabled: rgb(255 255 255 / 32%);
-      --color-text-success: var(--green-300);
-      --color-text-warning: var(--orange-300);
-      --color-text-error: var(--red-300);
-      --color-border: rgb(255 255 255 / 8%);
-      --color-border-heavy: rgb(255 255 255 / 16%);
-      --color-border-focus: rgb(51 156 255 / 70%);
-      --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-      --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
-      --radius-sm: 6px;
-      --radius-md: 10px;
-      --radius-lg: 14px;
-      --radius-round: 999px;
-      --color-background-titlebar: #181818c7;
-      --color-background-log: rgba(18, 18, 22, 0.6);
-      --color-background-code: #0d0d10;
-      --color-background-code-inner: #131317;
+      --bg-sidebar:       #0B0B0B;
+      --bg-canvas:        #151515;
+      --bg-surface:       #1A1A19;
+      --bg-surface-hover: #222220;
+      --bg-well:          #111111;
+      --bg-control:       rgba(255, 255, 255, 0.075);
+      --bg-control-hover: rgba(255, 255, 255, 0.125);
+      --bg-pill-track:    rgba(255, 255, 255, 0.065);
+      --bg-pill-thumb:    #2E2E2B;
+      --bg-sticky-bar:    rgba(32, 32, 30, 0.94);
+
+      --text-primary:     #F0EFEC;
+      --text-secondary:   #C3C2B7;
+      --text-tertiary:    #898781;
+      --text-disabled:    #5E5D58;
+
+      --border-subtle:    rgba(255, 255, 255, 0.085);
+      --border-strong:    rgba(255, 255, 255, 0.16);
+      --border-focus:     #2A78D6;
+
+      /* Clay for primary CTAs & Codemode; UI Blue for focus/links/controls */
+      --accent:           #6DA7EC;
+      --accent-solid:     #C6613F;
+      --accent-solid-hov: #D97757;
+      --accent-ink:       #6DA7EC;
+      --accent-tint:      rgba(109, 167, 236, 0.12);
+      --accent-border:    transparent;
+
+      --cyan:             #CC6B49;
+      --cyan-ink:         #F09978;
+      --cyan-tint:        rgba(217, 119, 87, 0.14);
+      --cyan-border:      transparent;
+
+      --success:          #34D399;
+      --success-solid:    #15803D;
+      --success-ink:      #6EE7B7;
+      --success-tint:     rgba(52, 211, 153, 0.12);
+      --success-border:   transparent;
+
+      --warning:          #FBBF24;
+      --warning-ink:      #FCD34D;
+      --warning-tint:     rgba(251, 191, 36, 0.12);
+      --warning-border:   transparent;
+
+      --danger:           #EF4444;
+      --danger-ink:       #FCA5A5;
+      --danger-tint:      rgba(239, 68, 68, 0.13);
+      --danger-border:    transparent;
+
+      --shadow-surface:   inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 3px rgba(0, 0, 0, 0.28);
+      --shadow-float:     0 10px 28px rgba(0, 0, 0, 0.48);
+      --focus-halo:       inset 0 0 0 1px #0B0B0B, 0 0 0 1px #2A78D6, 0 0 6px 1px rgba(24, 79, 149, 0.55);
     }
 
     :root[data-theme="light"] {
       color-scheme: light;
-      --color-background-surface: #f5f5f7;
-      --color-background-elevated: #ffffff;
-      --color-background-control: rgb(0 0 0 / 3%);
-      --color-background-control-hover: rgb(0 0 0 / 6%);
-      --color-background-control-active: rgb(0 0 0 / 9%);
-      --color-background-button-secondary: rgb(0 0 0 / 5%);
-      --color-background-button-secondary-hover: rgb(0 0 0 / 9%);
-      --color-text-primary: #1d1d1f;
-      --color-text-secondary: rgb(29 29 31 / 70%);
-      --color-text-tertiary: rgb(29 29 31 / 52%);
-      --color-text-disabled: rgb(29 29 31 / 32%);
-      --color-border: rgb(0 0 0 / 9%);
-      --color-border-heavy: rgb(0 0 0 / 16%);
-      --color-border-focus: rgb(0 113 227 / 65%);
-      --color-background-titlebar: rgb(248 248 250 / 92%);
-      --color-background-log: rgb(255 255 255 / 82%);
-      --color-background-code: #f0f0f2;
-      --color-background-code-inner: #f7f7f8;
+      --bg-sidebar:       #F6F6F4;
+      --bg-canvas:        #FCFCFB;
+      --bg-surface:       #FFFFFF;
+      --bg-surface-hover: #F5F4F0;
+      --bg-well:          #F3F3F0;
+      --bg-control:       rgba(11, 11, 11, 0.055);
+      --bg-control-hover: rgba(11, 11, 11, 0.095);
+      --bg-pill-track:    rgba(11, 11, 11, 0.06);
+      --bg-pill-thumb:    #FFFFFF;
+      --bg-sticky-bar:    rgba(255, 255, 255, 0.94);
+
+      --text-primary:     #0B0B0B;
+      --text-secondary:   #52514E;
+      --text-tertiary:    #6D6B67;
+      --text-disabled:    #9C9A93;
+
+      --border-subtle:    rgba(11, 11, 11, 0.09);
+      --border-strong:    rgba(11, 11, 11, 0.18);
+      --border-focus:     #2A78D6;
+
+      --accent:           #2A78D6;
+      --accent-solid:     #C6613F;
+      --accent-solid-hov: #C25124;
+      --accent-ink:       #184F95;
+      --accent-tint:      rgba(42, 120, 214, 0.10);
+      --accent-border:    transparent;
+
+      --cyan:             #C6613F;
+      --cyan-ink:         #993D19;
+      --cyan-tint:        #FBF3EF;
+      --cyan-border:      transparent;
+
+      --success:          #15803D;
+      --success-solid:    #15803D;
+      --success-ink:      #166534;
+      --success-tint:     rgba(21, 128, 61, 0.10);
+      --success-border:   transparent;
+
+      --warning:          #B45309;
+      --warning-ink:      #92400E;
+      --warning-tint:     rgba(180, 83, 9, 0.10);
+      --warning-border:   transparent;
+
+      --danger:           #DC2626;
+      --danger-ink:       #B91C1C;
+      --danger-tint:      rgba(220, 38, 38, 0.10);
+      --danger-border:    transparent;
+
+      --shadow-surface:   0 1px 2px rgba(11, 11, 11, 0.04), 0 2px 6px rgba(11, 11, 11, 0.03);
+      --shadow-float:     0 10px 28px rgba(11, 11, 11, 0.12);
+      --focus-halo:       inset 0 0 0 1px #FFFFFF, 0 0 0 1px #2A78D6, 0 0 6px 1px rgba(205, 226, 251, 0.9);
     }
 
-    :root[data-theme="light"] .titlebar-nav,
-    :root[data-theme="light"] .titlebar-tab-btn.is-active,
-    :root[data-theme="light"] .segmented-control,
-    :root[data-theme="light"] .duration-pill,
-    :root[data-theme="light"] .token-badge.is-duration,
-    :root[data-theme="light"] .detail-copy-btn,
-    :root[data-theme="light"] .copyable-badge {
-      background: rgb(0 0 0 / 4%);
-      border-color: var(--color-border);
-    }
-
-    :root[data-theme="light"] .guide-box {
-      background: linear-gradient(180deg, rgb(255 255 255 / 90%) 0%, rgb(248 248 250 / 92%) 100%);
-      border-color: var(--color-border);
-      box-shadow: 0 4px 14px rgb(0 0 0 / 7%);
-    }
-
-    :root[data-theme="light"] .activity-item {
-      border-bottom-color: var(--color-border);
-    }
-
-    :root[data-theme="light"] .activity-item summary:hover,
-    :root[data-theme="light"] .detail-copy-btn:hover {
-      background: rgb(0 0 0 / 4%);
+    :root {
+      --font-ui:   -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 12px;
+      --radius-pill: 999px;
+      --sidebar-w: 218px;
+      --ease-out:  cubic-bezier(0.22, 1, 0.36, 1);
     }
 
     * { box-sizing: border-box; }
@@ -103,134 +140,404 @@
       height: 100%;
       margin: 0;
       padding: 0;
-      background: var(--color-background-surface);
-      
-      color: var(--color-text-primary);
+      background: var(--bg-canvas);
+      color: var(--text-primary);
       font-family: var(--font-ui);
       font-size: 13px;
+      line-height: 1.5;
       -webkit-font-smoothing: antialiased;
-      user-select: none;
-      overflow-x: hidden;
-      overflow-y: auto;
-    }
-
-    /* Custom Titlebar */
-    .app-titlebar {
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 100%;
-      z-index: 100;
-      display: flex;
-      height: 48px;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 16px 0 80px; /* Space for macOS traffic lights */
-      background: var(--color-background-titlebar);
-      border-bottom: 1px solid var(--color-border);
-      -webkit-app-region: drag;
-    }
-    .titlebar-brand {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 500;
-      color: var(--color-text-primary);
-      -webkit-user-select: none;
+      overflow: hidden;
       user-select: none;
     }
-    .status-badge {
-      display: inline-flex;
-      height: 24px;
-      align-items: center;
-      gap: 6px;
-      padding: 0 10px;
-      border: 1px solid rgb(64 201 119 / 26%);
-      border-radius: var(--radius-round);
-      background: #40c9771a;
-      color: var(--green-300);
-      font-size: 11px;
-      font-weight: 600;
-      transition: all 0.2s ease;
-    }
-    .status-badge.is-stopped {
-      border-color: rgb(255 103 100 / 26%);
-      background: #ff676417;
-      color: var(--red-300);
-    }
-    .status-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-      box-shadow: 0 0 8px currentColor;
-      animation: pulse-dot 2s infinite ease-in-out;
-    }
-    @keyframes pulse-dot {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.5; transform: scale(0.85); }
-    }
-    .status-badge.is-stopped .status-dot {
-      animation: none;
-      box-shadow: none;
+
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
     }
 
-    /* Main Container */
-    .container {
+    :where(button, a, input, select, textarea):focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* =====================================================================
+       SHELL LAYOUT: Unified macOS Source-List Sidebar + Focused Workspace
+       ===================================================================== */
+    .app-shell {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
       width: 100%;
-      height: calc(100dvh - 48px);
-      margin: 48px 0 0 0;
-      padding: 0;
-      overflow: visible;
+      height: 100dvh;
     }
 
-    #surface-settings {
-      width: min(640px, calc(100% - 48px));
-      margin: 0 auto;
-      padding: 26px 0 40px;
-      contain: layout style;
-    }
-
-    .logs-container {
-      width: 95%;
-      max-width: none;
-      min-width: 0;
-      height: 100%;
-      margin: 0 auto;
-      padding: 8px 0 8px;
+    .sidebar {
       display: flex;
       flex-direction: column;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--border-subtle);
+      min-width: 0;
+      height: 100%;
       overflow: hidden;
     }
 
-    .surface-header {
-      margin-bottom: 8px;
+    /* Reserves top-left padding for native macOS traffic lights */
+    .sidebar-traffic-bar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      height: 40px;
+      padding: 0 14px 0 76px;
+      flex-shrink: 0;
+      -webkit-app-region: drag;
+    }
+
+    .version-tag {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      -webkit-app-region: no-drag;
+    }
+
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 2px 14px 12px;
+      flex-shrink: 0;
+      -webkit-app-region: drag;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #D97757 0%, #B8522E 100%);
+      color: #FFFFFF;
+      flex-shrink: 0;
+      box-shadow: 0 2px 8px rgba(198, 97, 63, 0.28);
+    }
+    .brand-copy {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .brand-name {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      line-height: 1.2;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-tertiary);
+      line-height: 1.3;
+    }
+
+    .bridge-card {
+      margin: 0 12px 14px;
+      padding: 11px 12px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--shadow-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
       flex-shrink: 0;
     }
-    .surface-header h1 {
-      margin: 0 0 8px;
-      font-size: 20px;
-      font-weight: 500;
-      letter-spacing: -0.015em;
+    .bridge-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
-    .surface-header p {
-      max-width: 520px;
-      margin: 0;
-      color: var(--color-text-secondary);
+    .bridge-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--success-ink);
+    }
+    .bridge-status-pill.is-stopped { color: var(--danger-ink); }
+    .bridge-status-pill.is-transition { color: var(--warning-ink); }
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--success);
+      flex-shrink: 0;
+    }
+    .bridge-status-pill.is-stopped .status-dot { background: var(--danger); }
+    .bridge-status-pill.is-transition .status-dot { background: var(--warning); }
+    .bridge-port {
+      font-family: var(--font-mono);
       font-size: 12px;
-      line-height: 1.5;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
     }
+    .bridge-meta {
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .bridge-toggle-btn {
+      position: relative;
+      width: 100%;
+      height: 30px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--danger-border);
+      background: var(--danger-tint);
+      color: var(--danger-ink);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 150ms ease, transform 90ms ease, border-color 150ms ease;
+    }
+    .bridge-toggle-btn:hover { background: rgba(239, 68, 68, 0.22); }
+    .bridge-toggle-btn.is-connect {
+      border-color: var(--success-border);
+      background: var(--success-tint);
+      color: var(--success-ink);
+    }
+    .bridge-toggle-btn.is-connect:hover { background: rgba(34, 197, 94, 0.22); }
+    .bridge-toggle-btn:active { transform: scale(0.985); }
+    .bridge-toggle-btn:disabled { opacity: 0.65; cursor: not-allowed; transform: none; }
+
+    .sidebar-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 0 10px;
+      flex: 1 1 auto;
+      overflow-y: auto;
+    }
+    .nav-item {
+      width: 100%;
+      min-height: 36px;
+      padding: 6px 10px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      cursor: pointer;
+      text-align: left;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .nav-item:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
+    }
+    .nav-item.is-active {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border-color: var(--border-subtle);
+      font-weight: 600;
+      box-shadow: var(--shadow-surface);
+    }
+    .nav-item svg {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      color: var(--text-tertiary);
+    }
+    .nav-item.is-active svg { color: var(--accent); }
+    .nav-label {
+      flex: 1 1 auto;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .nav-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-control);
+      color: var(--text-secondary);
+      border: 0;
+      flex-shrink: 0;
+    }
+    .nav-badge.is-cyan {
+      background: var(--cyan-tint);
+      color: var(--cyan-ink);
+      border-color: var(--cyan-border);
+    }
+    .nav-badge.is-danger {
+      background: var(--danger-tint);
+      color: var(--danger-ink);
+      border-color: var(--danger-border);
+    }
+
+    .sidebar-footer {
+      padding: 10px 10px 12px;
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .mini-switch {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-pill-track);
+      border: 1px solid var(--border-subtle);
+    }
+    .mini-switch-btn {
+      height: 26px;
+      padding: 0 8px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text-tertiary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      transition: background 140ms ease, color 140ms ease;
+    }
+    .mini-switch-btn svg { width: 14px; height: 14px; }
+    .mini-switch-btn:hover { color: var(--text-primary); }
+    .mini-switch-btn.is-active {
+      background: var(--bg-pill-thumb);
+      color: var(--text-primary);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+    }
+
+    /* =====================================================================
+       MAIN WORKSPACE CANVAS
+       ===================================================================== */
+    .main-area {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      height: 100%;
+      position: relative;
+      background: var(--bg-canvas);
+    }
+
+    .workspace-topbar {
+      height: 44px;
+      padding: 0 22px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+      -webkit-app-region: drag;
+    }
+    .workspace-title-group {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      min-width: 0;
+    }
+    .workspace-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+    .workspace-subtitle {
+      font-size: 12.5px;
+      color: var(--text-tertiary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 500;
+      border: 0;
+      background: var(--bg-control);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .status-chip.is-success {
+      background: var(--success-tint);
+      border-color: var(--success-border);
+      color: var(--success-ink);
+    }
+    .status-chip.is-cyan {
+      background: var(--cyan-tint);
+      border-color: var(--cyan-border);
+      color: var(--cyan-ink);
+    }
+    .status-chip.is-warning {
+      background: var(--warning-tint);
+      border-color: var(--warning-border);
+      color: var(--warning-ink);
+    }
+
+    .workspace-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px 22px 76px;
+    }
+    .workspace-scroll.is-diagnostics {
+      padding: 14px 20px 14px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
     .update-notice {
       display: none;
+      max-width: 760px;
+      margin: 0 auto 14px;
       align-items: center;
+      justify-content: space-between;
       gap: 12px;
-      margin: 0 0 18px;
-      padding: 11px 12px;
-      border: 1px solid rgb(51 156 255 / 24%);
+      padding: 10px 14px;
+      border: 1px solid var(--accent-border);
       border-radius: var(--radius-md);
-      background: rgb(51 156 255 / 7%);
+      background: var(--accent-tint);
     }
+    .update-notice.is-visible { display: flex; }
     .update-notice-copy {
       display: flex;
       min-width: 0;
@@ -239,407 +546,187 @@
       gap: 2px;
     }
     .update-notice-copy strong {
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 600;
+      color: var(--text-primary);
     }
     .update-notice-copy span {
-      color: var(--color-text-secondary);
-      font-size: 11px;
-      line-height: 1.4;
+      color: var(--text-secondary);
+      font-size: 12px;
     }
     .update-notice code {
-      color: var(--color-text-primary);
+      color: var(--text-primary);
       font-family: var(--font-mono);
-      font-size: 10.5px;
+      font-size: 12px;
     }
-    .section-heading {
+
+    .workspace-panel {
+      display: none;
+      max-width: 760px;
+      margin: 0 auto;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .workspace-panel.is-active { display: flex; }
+    .workspace-panel.is-full-height {
+      max-width: none;
+      width: 100%;
+      height: 100%;
+      gap: 12px;
+    }
+
+    .animate-in .workspace-panel.is-active > * {
+      animation: panelEnter 240ms var(--ease-out) both;
+    }
+    .animate-in .workspace-panel.is-active > *:nth-child(2) { animation-delay: 40ms; }
+    .animate-in .workspace-panel.is-active > *:nth-child(3) { animation-delay: 80ms; }
+    @keyframes panelEnter {
+      from { opacity: 0; transform: translateY(4px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    /* =====================================================================
+       SHARED COMPONENTS
+       ===================================================================== */
+    .section-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .section-head {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin: 0 0 8px;
+      justify-content: space-between;
+      gap: 12px;
       padding: 0 2px;
-      color: var(--color-text-tertiary);
-      font-size: 10px;
-      font-weight: 600;
-      letter-spacing: 0.08em;
-      line-height: 1.2;
-      text-transform: uppercase;
     }
-    .section-heading::after {
-      content: '';
-      height: 1px;
-      flex: 1;
-      background: var(--color-border);
+    .section-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .section-meta {
+      font-size: 12px;
+      color: var(--text-tertiary);
     }
 
-    /* Settings Card */
-    .settings-card {
-      background: var(--color-background-control);
-      border: 1px solid var(--color-border);
+    .surface-group {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
-      padding: 0 16px;
-      margin-bottom: 22px;
+      box-shadow: var(--shadow-surface);
       overflow: visible;
     }
+    .surface-pad { padding: 14px 16px; }
 
-    .setting-row {
+    .pref-row {
       display: grid;
-      grid-template-columns: 140px minmax(0, 1fr);
+      grid-template-columns: 168px minmax(0, 1fr);
       align-items: center;
       gap: 16px;
-      min-height: 52px;
-      padding: 10px 0;
-      border-bottom: 1px solid var(--color-border);
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+      position: relative;
     }
-    .setting-row:last-child {
-      border-bottom: none;
-    }
-    .setting-label {
+    .pref-row:last-child { border-bottom: 0; }
+    .pref-row.has-open-dropdown { z-index: 40; }
+    .pref-label {
       font-size: 13px;
       font-weight: 500;
-      color: var(--color-text-secondary);
+      color: var(--text-primary);
     }
-
-    .setting-row.is-dense {
-      min-height: 0;
-      padding-top: 7px;
-      padding-bottom: 7px;
-    }
-    .setting-row.is-hint-row {
-      min-height: 0;
-      padding-top: 5px;
-      padding-bottom: 7px;
-    }
-    .setting-row.is-action-row {
-      min-height: 0;
-      padding: 10px 0;
-      border-bottom: 0;
-      justify-content: end;
-    }
-    .setting-row.is-action-row > button {
-      justify-self: end;
-    }
-
-    .setting-label.is-hint-label {
-      color: var(--color-text-tertiary);
-      font-size: 10px;
-      letter-spacing: 0.03em;
-      text-transform: uppercase;
-    }
-
-    select {
-      width: 100%;
-      height: 32px;
-      padding: 0 28px 0 10px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-control) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='%23afafaf'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E") no-repeat right 8px center;
-      color: var(--color-text-primary);
-      font-family: var(--font-ui);
+    .pref-hint {
+      margin-top: 3px;
       font-size: 12px;
+      line-height: 1.45;
+      color: var(--text-secondary);
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .pref-hint.is-warning { color: var(--warning-ink); }
+    .pref-hint.is-error { color: var(--danger-ink); }
+    .pref-hint.is-success { color: var(--success-ink); }
+
+    .field-input,
+    .field-select,
+    .field-textarea {
+      width: 100%;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-well);
+      color: var(--text-primary);
+      font-size: 13px;
       outline: none;
+      transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .field-input.is-mono,
+    .field-select.is-mono,
+    .field-textarea.is-mono {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
+    .field-select {
+      font-family: var(--font-ui);
+      cursor: pointer;
+      padding-right: 30px;
       -webkit-appearance: none;
       appearance: none;
-      cursor: pointer;
-      transition: border-color 0.15s ease, background 0.15s ease;
-      -webkit-app-region: no-drag;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%238B95A8' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      user-select: none;
     }
-    input[type="text"], input[type="password"], input[type="number"] {
-      width: 100%;
-      height: 32px;
-      padding: 0 10px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      outline: none;
-      transition: border-color 0.15s ease, background 0.15s ease;
-      -webkit-app-region: no-drag;
-    }
-    input:focus, select:focus {
-      border-color: var(--color-border-focus);
-      background: var(--color-background-control-active);
-      box-shadow: 0 0 0 3px rgb(51 156 255 / 10%);
-    }
-    :where(button, a, input, select, textarea):focus-visible {
-      outline: 2px solid var(--blue-300);
-      outline-offset: 2px;
-    }
+    .field-input:focus,
+    .field-select:focus,
+    .field-textarea:focus,
     .is-focused {
-      outline: none;
-      border-color: var(--color-border-focus) !important;
-      background: var(--color-background-control-active) !important;
-      box-shadow: 0 0 0 3px rgb(51 156 255 / 10%) !important;
+      border-color: var(--border-focus);
+      box-shadow: var(--focus-halo);
     }
-    input::placeholder {
-      color: var(--color-text-disabled);
+    .field-input:read-only {
+      color: var(--text-secondary);
     }
-    input:read-only {
-      background: transparent;
-      color: var(--color-text-tertiary);
-    }
-    .input-combobox input:read-only {
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
-    }
-
-    .setting-row.is-stacked {
-      grid-template-columns: 1fr;
-      align-items: start;
-      gap: 8px;
-    }
-
-    .mcp-instructions-textarea {
-      width: 100%;
-      min-height: 150px;
+    .field-textarea {
+      height: auto;
+      min-height: 136px;
       padding: 10px 12px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
-      font-family: var(--font-mono);
-      font-size: 11px;
       line-height: 1.55;
       resize: vertical;
-      outline: none;
-      box-sizing: border-box;
-      -webkit-app-region: no-drag;
+      user-select: text;
     }
-
-    .mcp-instructions-textarea:focus {
-      border-color: var(--color-border-focus);
-      background: var(--color-background-control-active);
-      box-shadow: 0 0 0 3px rgb(51 156 255 / 10%);
-    }
-    .mcp-instructions-heading {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      width: 100%;
-    }
-    .mcp-instructions-heading .btn,
-    .pi-tools-toolbar .btn {
-      min-height: 24px;
-      height: 24px;
-      padding: 0 8px;
-      font-size: 10px;
-    }
-
-    .pi-capabilities-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      width: 100%;
-    }
-    .pi-capabilities-copy { min-width: 0; }
-    .pi-capabilities-copy .field-hint { margin-top: 4px; }
-    .pi-enabled-toggle, .pi-tool-checkbox, .default-tool-checkbox {
-      width: 16px;
-      height: 16px;
-      flex: 0 0 auto;
-      cursor: pointer;
-      accent-color: var(--blue-300);
-    }
-    .pi-tools-panel {
-      width: 100%;
-      margin-top: 2px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-md);
-      background: rgba(0, 0, 0, 0.08);
-      overflow: visible;
-    }
-    .pi-binary-row {
+    .field-inline {
       display: grid;
-      grid-template-columns: minmax(180px, 0.8fr) minmax(0, 1.2fr);
-      align-items: center;
-      gap: 16px;
-      padding: 12px;
-      border-bottom: 1px solid var(--color-border);
-      border-radius: var(--radius-md) var(--radius-md) 0 0;
-      background: var(--color-background-surface);
-    }
-    .pi-binary-copy {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-    }
-    .pi-binary-icon {
-      display: inline-flex;
-      width: 30px;
-      height: 30px;
-      flex: 0 0 auto;
-      align-items: center;
-      justify-content: center;
-      border: 1px solid var(--color-border);
-      border-radius: 8px;
-      background: var(--color-background-control);
-      color: var(--blue-300);
-    }
-    .pi-binary-icon svg {
-      width: 16px;
-      height: 16px;
-      fill: currentColor;
-    }
-    .pi-binary-text {
-      min-width: 0;
-    }
-    .pi-binary-text .field-hint {
-      margin-top: 3px;
-      font-size: 10px;
-      line-height: 1.35;
-    }
-    .pi-binary-field {
-      position: relative;
-      min-width: 0;
-    }
-    #pi-binary-path {
-      height: 34px;
-      padding: 0 12px;
-      border-radius: 8px;
-      background: var(--color-background-control);
-      font-size: 11px;
-      letter-spacing: -0.01em;
-    }
-    .pi-tools-toolbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      min-height: 34px;
-      padding: 0 10px;
-      border-bottom: 1px solid var(--color-border);
-      color: var(--color-text-tertiary);
-      font-size: 10px;
-    }
-    .pi-tools-toolbar-actions {
-      display: flex;
-      align-items: center;
+      grid-template-columns: minmax(0, 1fr) auto;
       gap: 8px;
-      flex: 0 0 auto;
-    }
-    .pi-tools-search-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 190px;
-      gap: 7px;
-      padding: 7px 10px;
-      border-bottom: 1px solid var(--color-border);
-    }
-    .pi-tools-search {
-      width: 100%;
-      height: 28px;
-      padding: 0 9px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
-      font-family: var(--font-mono);
-      font-size: 10px;
-      outline: none;
-      box-sizing: border-box;
-      -webkit-app-region: no-drag;
-    }
-    .pi-tools-search:focus {
-      border-color: var(--color-border-focus);
-      background: var(--color-background-control-active);
-      box-shadow: 0 0 0 3px rgb(51 156 255 / 10%);
-    }
-    .pi-tools-search::placeholder { color: var(--color-text-disabled); }
-    .pi-tools-plugin-combobox input {
-      height: 28px;
-      padding-left: 8px;
-      font-family: var(--font-ui);
-      font-size: 10px;
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
-    }
-    .pi-tools-plugin-combobox .combobox-arrow-btn {
-      right: 3px;
-      width: 22px;
-      height: 22px;
-    }
-    .pi-tool-list {
-      max-height: 500px;
-      min-height: 120px;
-      overflow-y: auto;
-      contain: content;
-      will-change: scroll-position;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-surface);
-    }
-    .pi-tool-item {
-      display: grid;
-      grid-template-columns: 18px minmax(0, 1fr);
-      gap: 10px;
-      align-items: start;
-      padding: 10px;
-      border-bottom: 1px solid var(--color-border);
-      cursor: pointer;
-    }
-    .pi-tool-item:last-child { border-bottom: 0; }
-    .pi-tool-item:hover { background: var(--color-background-control-hover); }
-    .pi-tool-name-row {
-      display: flex;
       align-items: center;
-      flex-wrap: wrap;
+    }
+    .field-inline-3 {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
       gap: 8px;
-      min-width: 0;
+      align-items: center;
     }
-    .pi-tool-name {
-      color: var(--color-text-primary);
-      font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 600;
-      overflow-wrap: anywhere;
-    }
-    .pi-tool-description {
-      margin-top: 4px;
-      color: var(--color-text-tertiary);
-      font-size: 10px;
-      line-height: 1.45;
-      overflow-wrap: anywhere;
-    }
-    .pi-tool-plugin-badge,
-    .pi-tool-token-warning {
-      flex: 0 0 auto;
-      padding: 2px 5px;
-      border: 1px solid var(--color-border-heavy);
-      border-radius: 999px;
-      font-size: 9px;
-      font-weight: 600;
-    }
-    .pi-tool-plugin-badge { color: var(--color-text-tertiary); }
-    .pi-tool-token-warning { color: var(--orange-300); }
-    .pi-tools-empty {
-      padding: 16px 10px;
-      color: var(--color-text-tertiary);
-      font-size: 11px;
-      line-height: 1.5;
-    }
-    #tunnel-mode-display,
-    #listen-host,
-    #shell-policy-display {
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
+    .field-pair {
+      display: grid;
+      grid-template-columns: minmax(0, 1.5fr) 112px;
+      gap: 8px;
     }
 
+    /* Accessible Combobox for Auto-Discovered Paths & Hostnames */
     .input-combobox {
       position: relative;
       display: flex;
       align-items: center;
       width: 100%;
     }
-    .input-combobox.compact-combobox {
-      width: min(100%, 430px);
-    }
     .input-combobox input {
       width: 100%;
-      padding-right: 28px;
+      padding-right: 30px;
     }
     .combobox-arrow-btn {
       position: absolute;
@@ -653,15 +740,15 @@
       justify-content: center;
       border: 0;
       background: transparent;
-      color: var(--color-text-tertiary);
+      color: var(--text-tertiary);
       border-radius: var(--radius-sm);
       cursor: pointer;
       z-index: 2;
       padding: 0;
     }
     .combobox-arrow-btn:hover {
-      background: var(--color-background-control-hover);
-      color: var(--color-text-primary);
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
     }
     .combobox-arrow-btn svg {
       width: 14px;
@@ -671,1247 +758,1761 @@
     .combobox-dropdown {
       position: absolute;
       top: calc(100% + 4px);
-      right: auto;
       left: 0;
       width: max-content;
       min-width: 100%;
-      max-width: min(480px, calc(100vw - 32px));
-      background: var(--color-background-elevated);
-      border: 1px solid var(--color-border-heavy);
+      max-width: min(500px, calc(100vw - 260px));
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
       border-radius: var(--radius-md);
-      box-shadow: 0 14px 36px rgba(0,0,0,0.6);
-      z-index: 1000;
+      box-shadow: var(--shadow-float);
+      z-index: 120;
       max-height: 220px;
       overflow-y: auto;
       display: none;
       padding: 4px;
     }
     .combobox-option {
-      padding: 8px 10px;
+      padding: 7px 10px;
       border-radius: var(--radius-sm);
       font-family: var(--font-mono);
       font-size: 12px;
-      color: var(--color-text-secondary);
+      color: var(--text-secondary);
       cursor: pointer;
       display: flex;
       align-items: center;
-      justify-content: flex-start;
+      justify-content: space-between;
       gap: 12px;
       text-align: left;
       white-space: nowrap;
     }
-    .combobox-option:hover {
-      background: var(--color-background-control-hover);
-      color: var(--color-text-primary);
+    .combobox-option:hover,
+    .combobox-option.is-active {
+      background: var(--bg-surface-hover);
+      color: var(--text-primary);
     }
     .combobox-option.is-active {
-      background: var(--color-background-control-active);
-      color: var(--color-text-primary);
-      outline: 1px solid var(--color-border-focus);
+      outline: 1px solid var(--border-focus);
       outline-offset: -1px;
     }
 
-    .field-with-action {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px;
-      align-items: center;
-    }
-
-    /* Buttons */
     .btn {
+      position: relative;
+      height: 32px;
+      padding: 0 13px;
+      border-radius: var(--radius-sm);
+      border: 0;
+      background: var(--bg-control);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
-      height: 32px;
-      padding: 0 14px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      font-family: var(--font-ui);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      background: var(--color-background-button-secondary);
-      color: var(--color-text-secondary);
-      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-      -webkit-app-region: no-drag;
-      position: relative;
-      overflow: hidden;
+      white-space: nowrap;
+      transition: background 140ms ease, transform 90ms ease, color 140ms ease;
     }
     .btn:hover {
-      background: var(--color-background-button-secondary-hover);
-      color: var(--color-text-primary);
-      border-color: var(--color-border-heavy);
-      transform: translateY(-1px);
+      background: var(--bg-control-hover);
     }
-    .btn:active {
-      transform: translateY(0);
-      background: var(--color-background-control-active);
+    .btn:active { transform: scale(0.985); }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      transform: none;
     }
-    .btn.is-loading {
-      color: transparent !important;
-      pointer-events: none;
-      border-color: var(--blue-300);
-      background: rgba(51, 156, 255, 0.22);
-    }
-    .btn.is-loading::after {
-      content: '';
-      width: 12px;
-      height: 12px;
-      border: 2px solid rgba(255, 255, 255, 0.32);
-      border-top-color: var(--blue-300);
-      border-radius: 50%;
-      animation: spin 0.7s linear infinite;
-      position: absolute;
-      transform: translateX(-50%);
-      left: 50%;
-      top: 50%;
-      margin-top: -6px;
-    }
-    @keyframes spin {
-      from { transform: translateX(-50%) rotate(0deg); }
-      to { transform: translateX(-50%) rotate(360deg); }
-    }
+    .btn svg { width: 15px; height: 15px; flex-shrink: 0; }
     .btn-primary {
-      background: rgba(51, 156, 255, 0.15);
-      color: var(--blue-300);
-      border-color: rgba(51, 156, 255, 0.35);
+      background: var(--accent-solid);
+      border-color: var(--accent-solid);
+      color: #FFFFFF;
+      font-weight: 600;
     }
     .btn-primary:hover {
-      background: rgba(51, 156, 255, 0.25);
-      border-color: var(--blue-300);
-      color: #fff;
+      background: var(--accent-solid-hov);
+      border-color: var(--accent-solid-hov);
     }
-    .btn-success {
-      background: rgba(64, 201, 119, 0.15) !important;
-      color: var(--green-300) !important;
-      border-color: rgba(64, 201, 119, 0.4) !important;
+    .btn-primary.is-copied,
+    .btn.is-success {
+      background: var(--success-solid);
+      border-color: var(--success-solid);
+      color: #FFFFFF;
     }
-    .btn-danger {
-      background: #fa423e1c;
-      color: var(--red-300);
-      border: 1px solid #fa423e38;
-      height: 24px;
+    .btn-sm {
+      height: 28px;
       padding: 0 10px;
-      font-size: 11px;
+      font-size: 12.5px;
     }
-    .btn-danger:hover {
-      background: #fa423e33;
-      color: #fff;
-      border-color: var(--red-300);
-    }
-
-    /* Token List */
-    .token-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 10px;
-      margin-bottom: 6px;
-      background: var(--color-background-control);
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      font-family: var(--font-mono);
-      font-size: 11px;
-      transition: border-color 0.15s ease, background 0.15s ease;
-    }
-    .token-item:hover {
-      border-color: var(--color-border-heavy);
-      background: var(--color-background-control-hover);
-    }
-    .token-item:last-child {
-      margin-bottom: 0;
-    }
-    .token-empty-state {
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      padding: 9px 10px;
-      border: 1px dashed var(--color-border-heavy);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-control);
-      color: var(--color-text-tertiary);
-      font-size: 11px;
-      line-height: 1.4;
-    }
-    .token-empty-state strong {
-      color: var(--color-text-secondary);
-      font-family: var(--font-ui);
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .token-empty-state span {
-      font-family: var(--font-ui);
-    }
-    .token-meta {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-      margin-top: 2px;
-    }
-    .token-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 1px 7px;
-      border-radius: var(--radius-round);
-      font-family: var(--font-ui);
-      font-size: 9px;
-      font-weight: 600;
-      line-height: 1.5;
-      border: 1px solid transparent;
-    }
-    .token-badge.is-valid {
-      color: var(--green-300);
-      border-color: rgba(64, 201, 119, 0.35);
-      background: rgba(64, 201, 119, 0.13);
-    }
-    .token-badge.is-duration {
-      color: var(--color-text-tertiary);
-      border-color: var(--color-border);
-      background: rgb(255 255 255 / 4%);
-    }
-
-    @media (max-width: 520px) {
-      .token-item {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 8px;
-      }
-      .token-item > div:first-child {
-        width: 100%;
-        padding-right: 0 !important;
-        overflow-wrap: anywhere;
-      }
-      .token-item .btn-danger {
-        width: 100%;
-      }
-    }
-
-    /* Terminal Activity Log */
-    .activity-log {
-      width: 100%;
-      height: 110px;
-      padding: 8px 10px;
-      background: var(--color-background-code);
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      color: var(--color-text-secondary);
-      font-family: var(--font-mono);
-      font-size: 11px;
-      line-height: 1.45;
-      resize: none;
-      outline: none;
-      box-sizing: border-box;
-      caret-color: var(--blue-300);
-      tab-size: 2;
-    }
-    .activity-log:focus {
-      border-color: var(--color-border-focus);
-      box-shadow: 0 0 0 3px rgb(51 156 255 / 10%);
-    }
-
-    .guide-box {
-      margin-top: 10px;
-      padding: 12px 14px;
-      background: linear-gradient(180deg, rgba(255, 255, 255, 0.04) 0%, rgba(255, 255, 255, 0.01) 100%);
-      border: 1px solid var(--color-border-heavy);
-      border-radius: var(--radius-md);
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
-      font-size: 11px;
-      line-height: 1.6;
-    }
-    .guide-box-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 8px;
-      padding-bottom: 6px;
-      border-bottom: 1px solid var(--color-border);
-    }
-    .guide-box strong {
-      color: var(--color-text-primary);
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .guide-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-top: 6px;
-    }
-    .guide-row span:first-child {
-      color: var(--color-text-tertiary);
-    }
-    .copyable-badge {
-      min-width: 0;
-      max-width: 100%;
-      overflow-wrap: anywhere;
-      cursor: pointer;
-      user-select: none;
-      transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 3px 8px;
-      border-radius: 4px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.06);
-    }
-    .copyable-badge:hover {
-      background: rgba(51, 156, 255, 0.15);
-      border-color: rgba(51, 156, 255, 0.35);
-      color: var(--blue-300);
-      transform: translateY(-1px);
-    }
-    .copyable-badge:active {
-      transform: translateY(0);
-    }
-    .copyable-badge.copying {
-      color: var(--green-300);
-      border-color: rgba(64, 201, 119, 0.5);
-      background: rgba(64, 201, 119, 0.16);
-    }
-    /* Titlebar Navigation Tabs */
-    .titlebar-nav {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      padding: 3px;
-      border-radius: var(--radius-md);
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid var(--color-border);
-      -webkit-app-region: no-drag !important;
-      pointer-events: auto;
-    }
-    .titlebar-tab-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      height: 24px;
+    .btn-danger-ghost {
+      height: 28px;
       padding: 0 10px;
-      border-radius: var(--radius-sm);
-      border: 0;
-      background: transparent;
-      color: var(--color-text-secondary);
-      font-family: var(--font-ui);
-      font-size: 11px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: all 0.15s ease;
-      -webkit-app-region: no-drag !important;
-      pointer-events: auto;
+      font-size: 12.5px;
+      background: var(--danger-tint);
+      border-color: var(--danger-border);
+      color: var(--danger-ink);
     }
-    .titlebar-tab-btn * {
+    .btn-danger-ghost:hover { background: rgba(239, 68, 68, 0.24); }
+
+    .btn.is-loading,
+    .bridge-toggle-btn.is-loading {
+      color: transparent !important;
       pointer-events: none;
-      -webkit-app-region: no-drag !important;
     }
-    .titlebar-tab-btn:hover {
-      color: var(--color-text-primary);
-      background: var(--color-background-control-hover);
-    }
-    .titlebar-tab-btn.is-active {
-      color: var(--color-text-primary);
-      background: rgba(255, 255, 255, 0.12);
-      font-weight: 600;
-      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
-    }
-    .titlebar-tab-btn svg {
+    .btn.is-loading::after,
+    .bridge-toggle-btn.is-loading::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
       width: 13px;
       height: 13px;
-      fill: currentColor;
+      margin: -6.5px 0 0 -6.5px;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.28);
+      border-top-color: currentColor;
+      color: var(--accent-ink);
+      animation: spin 0.7s linear infinite;
+    }
+    .btn-primary.is-loading::after {
+      color: #FFFFFF;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
     }
 
-    /* Tab Page Surfaces */
-    .tab-surface {
-      display: none;
+    .switch-btn {
+      position: relative;
+      width: 38px;
+      height: 22px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-pill-track);
+      padding: 0;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 180ms var(--ease-out), border-color 180ms ease;
     }
-    .tab-surface.is-active {
-      display: flex;
-      flex-direction: column;
-      animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    .switch-btn::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+      transition: transform 180ms var(--ease-out);
     }
+    .switch-btn[aria-checked="true"] {
+      background: #2A78D6;
+      border-color: #2A78D6;
+    }
+    .switch-btn[aria-checked="true"]::after { transform: translateX(16px); }
 
-    #surface-logs {
-      height: 100%;
-      min-height: 0;
-      overflow: hidden;
+    .segmented {
+      position: relative;
+      display: inline-grid;
+      grid-auto-flow: column;
+      grid-auto-columns: 1fr;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--bg-pill-track);
+      border: 1px solid var(--border-subtle);
+      isolation: isolate;
     }
-
-    .log-subtab-view {
-      width: 100%;
-      flex: 1 1 auto;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
+    .segmented-slider {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      height: calc(100% - 6px);
+      border-radius: 6px;
+      background: var(--bg-pill-thumb);
+      border: 1px solid var(--border-subtle);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+      transition: transform 220ms var(--ease-out), width 220ms var(--ease-out);
+      z-index: 0;
+      pointer-events: none;
     }
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(4px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    /* Activity & Log Styles */
-    .tunnel-level-badge {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 700;
-      padding: 2px 6px;
-      border-radius: 4px;
-      text-transform: uppercase;
-      letter-spacing: 0.02em;
-    }
-    .tunnel-level-info { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.25); }
-    .tunnel-level-warn { background: rgba(251, 191, 36, 0.16); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.25); }
-    .tunnel-level-error { background: rgba(248, 113, 113, 0.2); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.3); }
-    .tunnel-level-debug { background: rgba(255, 255, 255, 0.06); color: var(--color-text-tertiary); border: 1px solid rgba(255, 255, 255, 0.1); }
-
-    .http-method-badge {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 700;
-      padding: 2px 6px;
-      border-radius: 4px;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-    }
-    .http-method-GET { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.25); }
-    .http-method-POST { background: rgba(52, 211, 153, 0.15); color: #34d399; border: 1px solid rgba(52, 211, 153, 0.25); }
-    .http-method-OPTIONS { background: rgba(192, 132, 252, 0.15); color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.25); }
-    .http-method-DELETE { background: rgba(248, 113, 113, 0.18); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.3); }
-    .http-method-PUT { background: rgba(251, 191, 36, 0.16); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.25); }
-
-    .http-status-badge {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 600;
-      padding: 2px 6px;
-      border-radius: 4px;
-    }
-    .http-status-2xx { background: rgba(52, 211, 153, 0.15); color: #34d399; }
-    .http-status-3xx { background: rgba(56, 189, 248, 0.15); color: #38bdf8; }
-    .http-status-4xx { background: rgba(251, 191, 36, 0.18); color: #fbbf24; }
-    .http-status-5xx { background: rgba(248, 113, 113, 0.2); color: #f87171; }
-
-    .mcp-protocol-badge {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 700;
-      padding: 2px 6px;
-      border-radius: 4px;
-      letter-spacing: 0.04em;
-      color: var(--color-text-secondary);
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-    }
-
-    .log-search {
-      flex: 1;
-      min-width: 180px;
+    .segmented-tab {
+      position: relative;
+      z-index: 1;
       height: 28px;
-      padding: 0 11px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: var(--color-background-control);
-      color: var(--color-text-primary);
-      font-size: 11px;
-      outline: none;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      padding: 0 12px;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: color 150ms ease;
     }
-    .log-search:focus {
-      border-color: var(--color-border-focus);
-      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.15);
+    .segmented-tab:hover { color: var(--text-primary); }
+    .segmented-tab.is-active { color: var(--text-primary); font-weight: 600; }
+    .tab-pill-note {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: var(--radius-pill);
+      background: var(--accent-tint);
+      color: var(--accent-ink);
     }
 
-    .log-toolbar {
-      width: 100%;
+    /* =====================================================================
+       WORKSPACE 1: CONNECT
+       ===================================================================== */
+    .hero-endpoint {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .hero-endpoint-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      margin-bottom: 10px;
       flex-wrap: wrap;
     }
-    .segmented-control {
-      display: inline-flex;
-      padding: 2px;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm);
-      background: rgba(255, 255, 255, 0.03);
+    .hero-endpoint-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
     }
-    .segmented-btn {
-      height: 26px;
+    .hero-url-bar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      gap: 8px;
+      align-items: center;
+    }
+    .url-display {
+      height: 36px;
       padding: 0 12px;
-      border: 0;
-      border-radius: calc(var(--radius-sm) - 2px);
-      background: transparent;
-      color: var(--color-text-tertiary);
-      font-family: var(--font-ui);
-      font-size: 11px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: all 0.15s ease;
-    }
-    .segmented-btn:hover {
-      color: var(--color-text-primary);
-    }
-    .segmented-btn.is-active {
-      background: var(--color-background-control-active);
-      color: var(--color-text-primary);
-      font-weight: 600;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
-    }
-
-    .activity-table {
-      flex: 1 1 auto;
-      min-height: 0;
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-md);
-      background: var(--color-background-log);
-      backdrop-filter: blur(12px);
-      overflow-x: hidden;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      contain: content;
-      will-change: scroll-position;
-    }
-    .activity-item {
-      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-      transition: background 0.15s ease;
-    }
-    .activity-item:last-child {
-      border-bottom: none;
-    }
-    .activity-item summary {
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-well);
       display: flex;
       align-items: center;
-      gap: 12px;
-      padding: 10px 16px;
-      cursor: pointer;
-      list-style: none;
-      transition: background 0.15s ease;
-    }
-    .activity-item summary::-webkit-details-marker {
-      display: none;
-    }
-    .activity-item summary:hover {
-      background: rgba(255, 255, 255, 0.03);
-    }
-    .activity-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      flex-shrink: 0;
-    }
-    .activity-dot.is-success { background: #34d399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.45); }
-    .activity-dot.is-error { background: #f87171; box-shadow: 0 0 8px rgba(248, 113, 113, 0.45); }
-    .activity-dot.is-info { background: #38bdf8; }
-    .activity-dot.is-warn { background: #fbbf24; }
-
-    .activity-lead {
-      flex: 0 0 auto;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .activity-body {
-      flex: 1 1 auto;
       min-width: 0;
-      display: flex;
-      align-items: center;
-      overflow: hidden;
     }
-    .activity-trail {
-      flex: 0 0 auto;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin-left: auto;
+    .url-display.is-warning {
+      border-color: var(--warning-border);
     }
-
-    .tool-badge {
+    .url-display code {
+      width: 100%;
       font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 600;
-      color: #38bdf8;
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.24);
-      padding: 1px 7px;
-      border-radius: 4px;
-      letter-spacing: -0.01em;
+      font-size: 12.5px;
+      color: var(--text-primary);
       white-space: nowrap;
-    }
-    .tool-badge.tool-read { color: #38bdf8; background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.24); }
-    .tool-badge.tool-write { color: #fbbf24; background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.24); }
-    .tool-badge.tool-shell { color: #c084fc; background: rgba(192, 132, 252, 0.14); border-color: rgba(192, 132, 252, 0.26); }
-    .tool-badge.tool-skill { color: #34d399; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.24); }
-
-    .duration-pill {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      color: var(--color-text-tertiary);
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      padding: 1px 6px;
-      border-radius: 10px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-
-    .activity-summary-text {
-      color: var(--color-text-secondary);
-      font-size: 12px;
       overflow: hidden;
       text-overflow: ellipsis;
-      white-space: nowrap;
-      width: 100%;
+      user-select: text;
+      -webkit-user-select: text;
     }
-    .activity-time {
-      color: var(--color-text-tertiary);
-      font-size: 11px;
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
+    .url-display.is-warning code {
+      color: var(--warning-ink);
     }
-    .activity-chevron {
-      color: var(--color-text-tertiary);
-      font-size: 11px;
-      transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+
+    .endpoint-warning {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--warning-border);
+      background: var(--warning-tint);
+      color: var(--warning-ink);
+      font-size: 12.5px;
+      line-height: 1.45;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .endpoint-warning.is-visible { display: flex; }
+
+    .param-strip {
       display: flex;
-      justify-content: center;
-      width: 12px;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+      padding-top: 8px;
+      border-top: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+      color: var(--text-secondary);
     }
-    .activity-item[open] .activity-chevron {
-      transform: rotate(90deg);
-      color: var(--color-text-primary);
-    }
-    .activity-details-panel {
-      padding: 14px 18px;
-      background: var(--color-background-code);
-      border-top: 1px solid var(--color-border);
+    .param-item { display: inline-flex; align-items: center; gap: 6px; }
+    .param-item strong { font-weight: 600; color: var(--text-primary); }
+
+    .guide-body {
+      padding: 14px 16px 16px;
       display: flex;
       flex-direction: column;
       gap: 12px;
     }
-
-    .detail-section-header {
+    .guide-header-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      margin-bottom: 6px;
+      gap: 12px;
+      flex-wrap: wrap;
     }
-    .detail-section-title {
-      font-size: 10.5px;
-      font-weight: 700;
-      color: var(--color-text-tertiary);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
+    .steps-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
     }
-    .detail-copy-btn {
-      height: 20px;
-      padding: 0 7px;
-      font-size: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 4px;
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--color-text-secondary);
-      cursor: pointer;
-      transition: all 0.15s ease;
+    .step-item {
+      display: grid;
+      grid-template-columns: 24px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
     }
-    .detail-copy-btn:hover {
-      background: rgba(255, 255, 255, 0.08);
-      color: var(--color-text-primary);
-    }
-    .detail-copy-btn.is-copied {
-      background: rgba(52, 211, 153, 0.18);
-      color: #34d399;
-      border-color: rgba(52, 211, 153, 0.35);
-    }
-
-    .activity-code-block {
-      background: var(--color-background-code-inner);
-      border: 1px solid var(--color-border);
-      border-radius: 6px;
-      padding: 10px 12px;
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--bg-control);
+      border: 0;
+      color: var(--text-primary);
       font-family: var(--font-mono);
-      font-size: 11px;
-      line-height: 1.5;
-      color: var(--color-text-secondary);
-      white-space: pre-wrap;
-      word-break: break-all;
-      max-height: 260px;
-      overflow-y: auto;
-      user-select: text !important;
-      -webkit-user-select: text !important;
-      cursor: text;
-    }
-    .activity-code-block.is-error {
-      background: rgba(248, 113, 113, 0.06);
-      border-color: rgba(248, 113, 113, 0.28);
-      color: #fca5a5;
-    }
-    .activity-empty {
-      padding: 36px 16px;
-      text-align: center;
-      color: var(--color-text-tertiary);
       font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
     }
-
-    .runtime-section-heading {
-      flex: 0 0 auto;
-      margin-bottom: 6px;
+    .step-text {
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      user-select: text;
+      -webkit-user-select: text;
     }
-
-    .runtime-log-stream {
-      width: 100%;
-      flex: 1 1 auto;
-      height: auto;
-      min-height: 0;
-      max-height: none;
-      padding: 10px 12px;
-      background: var(--color-background-code);
-      border: 1px solid var(--color-border);
-      border-radius: var(--radius-md);
-      color: var(--color-text-secondary);
+    .step-text strong { color: var(--text-primary); font-weight: 600; }
+    .step-text code {
       font-family: var(--font-mono);
-      font-size: 11px;
-      line-height: 1.5;
-      overflow-y: auto;
-      box-sizing: border-box;
-      white-space: pre-wrap;
-      word-break: break-all;
-      user-select: text !important;
-      -webkit-user-select: text !important;
-      cursor: text;
-    }
-    .runtime-log-stream * {
-      user-select: text !important;
-      -webkit-user-select: text !important;
-    }
-    .log-line {
-      margin-bottom: 4px;
-    }
-    .runtime-detail-toggle {
-      margin-left: 8px;
-      height: 18px;
-      padding: 0 6px;
-      border: 1px solid var(--color-border);
+      font-size: 12px;
+      padding: 1px 6px;
       border-radius: 4px;
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .exposure-summary-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .exposure-summary-bar.is-warning {
+      border-color: var(--warning-border);
+      background: var(--warning-tint);
+      color: var(--warning-ink);
+    }
+    .inline-link-btn {
+      border: 0;
       background: transparent;
-      color: var(--color-text-tertiary);
-      font-size: 10px;
+      color: var(--accent-ink);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .inline-link-btn:hover { text-decoration: underline; }
+
+    .token-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border-subtle);
+      transition: background 140ms ease;
+    }
+    .token-row:last-child { border-bottom: 0; }
+    .token-row:hover { background: var(--bg-surface-hover); }
+    .token-client {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .token-sub {
+      margin-top: 3px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      flex-wrap: wrap;
+    }
+    .pill-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 8px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 500;
+      border: 0;
+      background: var(--bg-control);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .pill-tag.is-success {
+      background: var(--success-tint);
+      border-color: var(--success-border);
+      color: var(--success-ink);
+    }
+    .pill-tag.is-warning {
+      background: var(--warning-tint);
+      border-color: var(--warning-border);
+      color: var(--warning-ink);
+    }
+    .pill-tag.is-cyan {
+      background: var(--cyan-tint);
+      border-color: var(--cyan-border);
+      color: var(--cyan-ink);
+    }
+
+    /* =====================================================================
+       WORKSPACE 2: CAPABILITIES & PI 1.5.2 CODEMODE
+       ===================================================================== */
+    .codemode-hero {
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .codemode-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .codemode-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-width: 58ch;
+    }
+    .codemode-title-wrap strong {
+      font-size: 14px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .codemode-title-wrap span {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .surface-meter {
+      padding: 10px 13px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .meter-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12.5px;
+      flex-wrap: wrap;
+    }
+    .meter-head strong { color: var(--text-primary); }
+    .meter-stats {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--cyan-ink);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .meter-track {
+      width: 100%;
+      height: 7px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-pill-track);
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      border-radius: var(--radius-pill);
+      background: linear-gradient(90deg, #C6613F 0%, #E08A68 100%);
+      transition: width 260ms var(--ease-out);
+    }
+    .meter-caption {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      max-width: 68ch;
+    }
+    .meter-caption code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-primary);
+    }
+
+    .codemode-suboptions {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+      gap: 14px;
+      padding-top: 9px;
+      border-top: 1px solid var(--border-subtle);
+      align-items: center;
+    }
+    .inline-check-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    .core-tools-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      overflow: hidden;
+    }
+    .core-tool-cell {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 14px;
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+    .core-tool-cell:hover { background: var(--bg-surface-hover); }
+    .core-tool-cell:nth-child(odd):not(:last-child) {
+      border-right: 1px solid var(--border-subtle);
+    }
+    .core-tool-cell:nth-child(n+3) {
+      border-top: 1px solid var(--border-subtle);
+    }
+    .core-tool-cell:last-child:nth-child(odd) {
+      grid-column: span 2;
+    }
+
+    .tool-check {
+      width: 16px;
+      height: 16px;
+      margin-top: 2px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .tool-name {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .tool-desc-1line {
+      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .pi-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-wrap: wrap;
+    }
+    .pi-toolbar .field-input { flex: 1 1 160px; height: 30px; }
+    .pi-toolbar .field-select { width: 165px; height: 30px; }
+    .pi-tools-list { max-height: 300px; overflow-y: auto; }
+    .pi-tool-row {
+      display: grid;
+      grid-template-columns: 18px minmax(0, 1fr);
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      align-items: start;
+      transition: background 120ms ease;
+    }
+    .pi-tool-row:last-child { border-bottom: 0; }
+    .pi-tool-row:hover { background: var(--bg-surface-hover); }
+    .pi-tool-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pi-tool-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pi-tool-label {
+      display: block;
       cursor: pointer;
     }
-    .runtime-detail-toggle:hover {
-      color: var(--color-text-primary);
-      background: var(--color-background-control-hover);
+    .pi-tool-desc {
+      margin-top: 4px;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      max-width: 66ch;
+      overflow-wrap: anywhere;
     }
-    .runtime-detail-panel {
-      margin: 6px 0 6px 18px;
-      padding: 8px;
-      max-height: 240px;
-      overflow: auto;
-      border: 1px solid var(--color-border);
-      border-radius: 6px;
-      background: var(--color-background-code-inner);
-      color: var(--color-text-tertiary);
-      font-size: 10px;
-      white-space: pre-wrap;
-      word-break: break-word;
+    .pi-tool-row.is-expanded .pi-tool-desc {
+      display: block;
+      overflow: visible;
     }
-    .log-line.is-error { color: var(--red-300); }
-    .log-line.is-warn { color: var(--orange-300); }
-    .log-line.is-debug { color: var(--color-text-tertiary); }
-    .log-tag {
-      display: inline-block;
-      padding: 0 4px;
-      border-radius: 3px;
-      font-size: 10px;
-      margin-right: 6px;
+    .expand-link {
+      border: 0;
+      background: transparent;
+      color: var(--accent-ink);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 3px 0 0;
+      cursor: pointer;
+    }
+    .expand-link:hover { text-decoration: underline; }
+    .pi-tools-empty {
+      padding: 18px 16px;
+      color: var(--text-tertiary);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
+
+    .disclosure-head {
+      width: 100%;
+      padding: 12px 16px;
+      border: 0;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      text-align: left;
+      border-radius: var(--radius-lg);
+    }
+    .disclosure-head:hover { background: var(--bg-surface-hover); }
+    .disclosure-body {
+      padding: 12px 16px 14px;
+      border-top: 1px solid var(--border-subtle);
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .disclosure-body.is-open { display: flex; }
+
+    /* =====================================================================
+       WORKSPACE 4: DIAGNOSTICS
+       ===================================================================== */
+    .diag-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+    }
+    .diag-toolbar .field-input {
+      flex: 1 1 130px;
+      min-width: 120px;
+      height: 32px;
+    }
+    #log-stream-segmented .segmented-tab { padding: 0 9px; }
+
+    .telemetry-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 12px;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .telemetry-filters {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .metric-filter-btn {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-well);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .metric-filter-btn:hover { color: var(--text-primary); border-color: var(--border-strong); }
+    .metric-filter-btn.is-active {
+      background: var(--accent-tint);
+      border-color: var(--accent-border);
+      color: var(--accent-ink);
       font-weight: 600;
     }
-    .log-tag.tag-system { background: var(--color-background-control-active); color: var(--color-text-secondary); }
-    .log-tag.tag-tunnel { background: rgba(51, 156, 255, 0.18); color: var(--blue-300); }
-    .log-tag.tag-auth { background: rgba(64, 201, 119, 0.18); color: var(--green-300); }
-    .log-tag.tag-mcp { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
-    .log-tag.tag-http { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
-    .field-hint {
-      margin-top: 6px;
-      font-size: 10px;
-      line-height: 1.35;
-      color: var(--color-text-tertiary);
-      min-height: 14px;
+    .metric-filter-btn.is-ok.is-active {
+      background: var(--success-tint);
+      border-color: var(--success-border);
+      color: var(--success-ink);
     }
-    .field-hint.is-error {
-      color: var(--color-text-error);
+    .metric-filter-btn.is-err.is-active {
+      background: var(--danger-tint);
+      border-color: var(--danger-border);
+      color: var(--danger-ink);
     }
-    .field-hint.is-fading {
+    .metric-filter-btn.is-code.is-active {
+      background: var(--cyan-tint);
+      border-color: var(--cyan-border);
+      color: var(--cyan-ink);
+    }
+
+    .health-bar-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+    }
+    .health-bar {
+      width: 92px;
+      height: 6px;
+      border-radius: var(--radius-pill);
+      background: var(--danger-tint);
+      overflow: hidden;
+      display: flex;
+    }
+    .health-bar-ok { background: var(--success); height: 100%; transition: width 200ms var(--ease-out); }
+
+    .diag-split {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .stream-box {
+      flex: 1 1 54%;
+      min-height: 150px;
+      overflow-y: auto;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      contain: content;
+    }
+    .stream-row {
+      width: 100%;
+      display: grid;
+      grid-template-columns: 8px auto auto minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 12px;
+      border: 0;
+      border-bottom: 1px solid var(--border-subtle);
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+    .stream-row:last-child { border-bottom: 0; }
+    .stream-row:hover { background: var(--bg-surface-hover); }
+    .stream-row.is-selected { background: var(--accent-tint); }
+    .stream-summary {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .stream-time,
+    .stream-ms {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .badge-mono {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+    .badge-post  { background: var(--success-tint); color: var(--success-ink); }
+    .badge-get   { background: var(--accent-tint); color: var(--accent-ink); }
+    .badge-2xx   { background: var(--success-tint); color: var(--success-ink); }
+    .badge-4xx   { background: var(--warning-tint); color: var(--warning-ink); }
+    .badge-5xx   { background: var(--danger-tint); color: var(--danger-ink); }
+    .badge-code  { background: var(--cyan-tint); color: var(--cyan-ink); border: 1px solid var(--cyan-border); }
+    .badge-tool  { background: var(--accent-tint); color: var(--accent-ink); }
+    .badge-warn  { background: var(--warning-tint); color: var(--warning-ink); }
+    .badge-muted { background: var(--bg-well); color: var(--text-tertiary); border: 1px solid var(--border-subtle); }
+
+    .diag-resizer {
+      flex: 0 0 10px;
+      margin: -4px 0;
+      cursor: row-resize;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      z-index: 4;
+      user-select: none;
+    }
+    .diag-resizer.is-hidden { display: none; }
+    .diag-resizer::after {
+      content: "";
+      width: 40px;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--border-strong);
+      opacity: 0.55;
+      transition: opacity 140ms ease, background 140ms ease, width 140ms ease;
+    }
+    .diag-resizer:hover::after,
+    .diag-resizer.is-dragging::after {
+      opacity: 1;
+      width: 64px;
+      background: var(--accent-solid);
+    }
+
+    .inspector-box {
+      flex: 0 0 44%;
+      min-height: 120px;
+      display: flex;
+      flex-direction: column;
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      overflow: hidden;
+      animation: slideUp 180ms var(--ease-out);
+    }
+    .inspector-box.is-hidden { display: none; }
+    @keyframes slideUp {
+      from { opacity: 0; transform: translateY(8px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    .inspector-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-well);
+      flex-wrap: wrap;
+    }
+    .inspector-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-primary);
+      flex-wrap: wrap;
+    }
+    .inspector-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .inspector-pre {
+      flex: 1 1 auto;
+      min-height: 0;
+      margin: 0;
+      padding: 12px 14px;
+      overflow: auto;
+      background: var(--bg-well);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+      -webkit-user-select: text;
+      cursor: text;
+    }
+    .inspector-pre.is-error {
+      color: var(--danger-ink);
+    }
+
+    /* =====================================================================
+       TOAST, FLOATING SAVE BAR & ERROR DIALOG
+       ===================================================================== */
+    .aura-toast {
+      position: absolute;
+      top: 54px;
+      right: 22px;
+      z-index: 60;
+      max-width: 420px;
+      padding: 9px 13px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-sticky-bar);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-float);
+      backdrop-filter: blur(10px);
+      font-size: 12.5px;
+      line-height: 1.4;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transform: translateY(-8px);
       opacity: 0;
-      transition: opacity 0.3s ease;
+      pointer-events: none;
+      transition: transform 160ms var(--ease-out), opacity 160ms ease;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+    .aura-toast.is-visible {
+      transform: translateY(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .aura-toast.is-success { border-color: var(--success-border); color: var(--success-ink); }
+    .aura-toast.is-warning { border-color: var(--warning-border); color: var(--warning-ink); }
+    .aura-toast.is-error   { border-color: var(--danger-border); color: var(--danger-ink); }
+
+    .save-bar {
+      position: absolute;
+      left: 22px;
+      right: 22px;
+      bottom: 14px;
+      z-index: 30;
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-sticky-bar);
+      border: 1px solid var(--accent-border);
+      box-shadow: var(--shadow-float);
+      backdrop-filter: blur(10px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transform: translateY(16px);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 200ms var(--ease-out), opacity 180ms ease;
+    }
+    .save-bar.is-visible {
+      transform: translateY(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .save-bar-msg {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+    .save-bar-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+    .save-bar-actions { display: flex; align-items: center; gap: 8px; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(0, 0, 0, 0.58);
+      backdrop-filter: blur(3px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-card {
+      width: min(430px, 100%);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-float);
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .modal-message {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      user-select: text;
+      -webkit-user-select: text;
+      word-break: break-word;
+    }
+    .modal-links {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+    }
+    .modal-links a {
+      color: var(--accent-ink);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .modal-links a:hover { text-decoration: underline; }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    @media (max-width: 810px) {
+      :root { --sidebar-w: 206px; }
+      .nav-item { padding: 6px 8px; gap: 7px; }
+      .pref-row { grid-template-columns: 145px minmax(0, 1fr); }
+      .core-tools-grid { grid-template-columns: 1fr; }
+      .core-tool-cell:nth-child(odd):not(:last-child) { border-right: 0; }
+      .core-tool-cell:nth-child(n+2) { border-top: 1px solid var(--border-subtle); }
+      .core-tool-cell:last-child:nth-child(odd) { grid-column: auto; }
+      .codemode-suboptions { grid-template-columns: 1fr; }
+      .hero-url-bar { grid-template-columns: 1fr; }
+      .diag-toolbar { flex-wrap: wrap; }
     }
 
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         animation-duration: 0.01ms !important;
-        animation-iteration-count: 1 !important;
-        scroll-behavior: auto !important;
         transition-duration: 0.01ms !important;
       }
     }
-
-    .btn:disabled {
-      opacity: 0.5;
-      cursor: not-allowed;
-      filter: grayscale(0.1);
-    }
-    .btn.btn-primary {
-      font-weight: 600;
-    }
   </style>
 </head>
-<body>
-  <!-- Drag Bar / Header -->
-  <div class="app-titlebar" data-tauri-drag-region id="titlebar">
-    <div class="titlebar-brand" data-tauri-drag-region>
-      <strong data-tauri-drag-region>Aura</strong>
-      <span data-tauri-drag-region style="color: var(--color-text-tertiary); font-size: 11px;">MCP Server</span>
-    </div>
-    <div style="display: flex; align-items: center; gap: 12px; position: relative; z-index: 10; -webkit-app-region: no-drag;">
-      <!-- Navigation Tabs: Settings & Logs -->
-      <div class="titlebar-nav" role="tablist">
-        <button type="button" class="titlebar-tab-btn is-active" id="tab-btn-settings" role="tab" aria-selected="true" aria-controls="surface-settings">
-          <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg>
-          Settings
+<body class="animate-in">
+  <div class="app-shell">
+    <!-- ================= LEFT SIDEBAR ================= -->
+    <aside class="sidebar" aria-label="Workspace navigation">
+      <div class="sidebar-traffic-bar" data-tauri-drag-region>
+        <span class="version-tag" id="sidebar-version-tag">v1.1.0</span>
+      </div>
+
+      <div class="sidebar-brand" data-tauri-drag-region>
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a9 9 0 1 0 9 9" />
+            <circle cx="18.5" cy="5.5" r="2.2" fill="currentColor" stroke="none" />
+            <path d="M9.5 14.5l2.5-2.5-2.5-2.5M13.5 14.5H16" />
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <span class="brand-name">Aura</span>
+          <span class="brand-sub" data-i18n="Local MCP Bridge">Local MCP Bridge</span>
+        </div>
+      </div>
+
+      <div class="bridge-card">
+        <div class="bridge-card-top">
+          <span class="bridge-status-pill is-stopped" id="status-indicator">
+            <span class="status-dot"></span>
+            <span id="status-text" data-i18n="Stopped">Stopped</span>
+          </span>
+          <span class="bridge-port" id="sidebar-port">:3000</span>
+        </div>
+        <div class="bridge-meta" id="sidebar-tunnel-meta">Cloudflare Named · TLS</div>
+        <button type="button" class="bridge-toggle-btn is-connect" id="power-btn" data-i18n="Connect">Connect</button>
+      </div>
+
+      <nav class="sidebar-nav" role="tablist" aria-orientation="vertical">
+        <button type="button" class="nav-item is-active" id="nav-connect" data-workspace="connect" role="tab" aria-selected="true" aria-controls="panel-connect">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6.5 9.5l3-3M5 7.5L3.6 8.9a2.5 2.5 0 0 0 3.5 3.5L8.5 11M11 8.5l1.4-1.4a2.5 2.5 0 0 0-3.5-3.5L7.5 5"/>
+          </svg>
+          <span class="nav-label" data-i18n="Connect">Connect</span>
         </button>
-        <button type="button" class="titlebar-tab-btn" id="tab-btn-logs" role="tab" aria-selected="false" aria-controls="surface-logs">
-          <svg viewBox="0 0 24 24"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-5 14H7v-2h7v2zm3-4H7v-2h10v2zm0-4H7V7h10v2z"/></svg>
-          Logs
+
+        <button type="button" class="nav-item" id="nav-capabilities" data-workspace="capabilities" role="tab" aria-selected="false" aria-controls="panel-capabilities">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5M8.8 3l-1.6 10"/>
+          </svg>
+          <span class="nav-label" data-i18n="Capabilities">Capabilities</span>
+          <span class="nav-badge is-cyan" id="sidebar-codemode-badge">Hybrid</span>
         </button>
-      </div>
 
-      <div class="status-badge is-stopped" id="status-indicator">
-        <span class="status-dot"></span>
-        <span id="status-text">Stopped</span>
-      </div>
-      <button class="btn btn-secondary" id="power-btn" style="height: 26px; font-size: 11px; padding: 0 10px; color: var(--green-300); border: 1px solid rgb(64 201 119 / 26%);">Connect</button>
-    </div>
-  </div>
+        <button type="button" class="nav-item" id="nav-tunnel" data-workspace="tunnel" role="tab" aria-selected="false" aria-controls="panel-tunnel">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 1.8l5 2v4.1c0 3.1-2.1 5.4-5 6.3-2.9-.9-5-3.2-5-6.3V3.8l5-2z"/>
+          </svg>
+          <span class="nav-label" data-i18n="Tunnel & Sandbox">Tunnel &amp; Sandbox</span>
+        </button>
 
-  <div class="container">
-    <!-- SURFACE 1: Settings Page -->
-    <div class="tab-surface is-active" id="surface-settings">
-      <div class="surface-header">
-        <h1>Connector Configuration</h1>
-        <p>Configure local tools, network tunnels, and authorization credentials for AI assistants.</p>
-      </div>
+        <button type="button" class="nav-item" id="nav-diagnostics" data-workspace="diagnostics" role="tab" aria-selected="false" aria-controls="panel-diagnostics">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M1.5 8h2.6l1.7-4.2L8.4 12l1.8-4h4.3"/>
+          </svg>
+          <span class="nav-label" data-i18n="Diagnostics">Diagnostics</span>
+          <span class="nav-badge is-danger" id="sidebar-err-badge" style="display:none;">0</span>
+        </button>
 
-      <div class="update-notice" id="update-notice" role="status" aria-live="polite">
-        <div class="update-notice-copy">
-          <strong>Update available</strong>
-          <span><span>Current version:</span> <code id="update-current-version"></code> · <span>Latest release:</span> <code id="update-latest-version"></code></span>
+        <button type="button" class="nav-item" id="nav-preferences" data-workspace="preferences" role="tab" aria-selected="false" aria-controls="panel-preferences">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.3"/>
+            <path d="M8 1.8v1.4M8 12.8v1.4M3.6 3.6l1 1M11.4 11.4l1 1M1.8 8h1.4M12.8 8h1.4M3.6 12.4l1-1M11.4 4.6l1-1"/>
+          </svg>
+          <span class="nav-label" data-i18n="Preferences">Preferences</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="mini-switch" role="group" aria-label="Theme">
+          <button type="button" class="mini-switch-btn is-active" data-theme-btn="dark" title="Dark theme" aria-label="Dark theme">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.5 5.5 0 1 0 7.1 7.1z"/>
+            </svg>
+          </button>
+          <button type="button" class="mini-switch-btn" data-theme-btn="light" title="Light theme" aria-label="Light theme">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.8"/>
+              <path d="M8 1.5v1.3M8 13.2v1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M1.5 8h1.3M13.2 8h1.3M3.4 12.6l.9-.9M11.7 4.3l.9-.9"/>
+            </svg>
+          </button>
         </div>
-        <button type="button" class="btn btn-secondary" id="update-release-btn">View release</button>
+        <div class="mini-switch" role="group" aria-label="Language">
+          <button type="button" class="mini-switch-btn is-active" data-lang-btn="en">EN</button>
+          <button type="button" class="mini-switch-btn" data-lang-btn="zh-CN">中文</button>
+        </div>
       </div>
+    </aside>
 
-      <!-- Section 1: General -->
-      <div class="section-heading">General</div>
-      <div class="settings-card">
-        <div class="setting-row">
-          <div class="setting-label">Auto Connect</div>
-          <div style="display: flex; align-items: center; justify-content: space-between;">
-            <span style="color: var(--color-text-secondary); font-size: 12px;">Automatically start server & tunnel on app launch</span>
-            <input type="checkbox" id="auto-connect-toggle" style="width: 16px; height: 16px; cursor: pointer; accent-color: var(--blue-300);">
+    <!-- ================= MAIN WORKSPACE ================= -->
+    <main class="main-area">
+      <header class="workspace-topbar" data-tauri-drag-region>
+        <div class="workspace-title-group">
+          <h1 class="workspace-title" id="topbar-title" data-i18n="Connect AI Clients">Connect AI Clients</h1>
+          <span class="workspace-subtitle" id="topbar-subtitle" data-i18n="Gemini Developer Mode & MCP endpoints">Gemini Developer Mode &amp; MCP endpoints</span>
+        </div>
+        <div class="topbar-right">
+          <span class="status-chip is-warning" id="topbar-protocol-chip">Bridge Paused</span>
+        </div>
+      </header>
+
+      <div class="aura-toast" id="aura-toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+      <div class="workspace-scroll" id="workspace-scroll">
+        <div class="update-notice" id="update-notice" role="status" aria-live="polite">
+          <div class="update-notice-copy">
+            <strong data-i18n="Update available">Update available</strong>
+            <span>
+              <span data-i18n="Current version:">Current version:</span> <code id="update-current-version"></code> ·
+              <span data-i18n="Latest release:">Latest release:</span> <code id="update-latest-version"></code>
+            </span>
+          </div>
+          <div style="display:flex; align-items:center; gap:6px;">
+            <button type="button" class="btn btn-primary btn-sm" id="update-release-btn" data-i18n="View release">View release</button>
+            <button type="button" class="btn btn-sm" id="update-dismiss-btn" aria-label="Dismiss update notice">×</button>
           </div>
         </div>
 
-        <div class="setting-row">
-          <div class="setting-label">Debug Mode</div>
-          <div style="display: flex; align-items: center; justify-content: space-between;">
-            <span style="color: var(--color-text-secondary); font-size: 12px;">Enable verbose logging and diagnostic protocol output</span>
-            <input type="checkbox" id="debug-mode-toggle" style="width: 16px; height: 16px; cursor: pointer; accent-color: var(--blue-300);">
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-label">Language</div>
-          <div class="input-combobox compact-combobox" id="language-combobox-wrapper">
-            <input type="text" id="language-display" value="" readonly spellcheck="false" style="cursor: pointer;" role="combobox" aria-haspopup="listbox" aria-controls="language-dropdown-menu" aria-expanded="false" aria-label="Language">
-            <button type="button" class="combobox-arrow-btn" id="language-arrow" title="Select Language" aria-label="Select language" aria-controls="language-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-            </button>
-            <div class="combobox-dropdown" id="language-dropdown-menu" role="listbox" aria-label="Languages">
-              <div class="combobox-option" role="option" tabindex="-1" data-value="en"><span>English</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="zh-CN"><span>中文</span></div>
+        <!-- PANEL 1: CONNECT -->
+        <section class="workspace-panel is-active" id="panel-connect" role="tabpanel" aria-labelledby="nav-connect">
+          <div class="surface-group hero-endpoint">
+            <div class="hero-endpoint-head">
+              <span class="hero-endpoint-title" id="endpoint-hero-label" data-i18n="MCP Server Endpoint URL">MCP Server Endpoint URL</span>
+              <div style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm" id="rotate-endpoint-btn" title="Generate a new random MCP path">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/>
+                    <path d="M13.5 2.8v2.8h-2.8"/>
+                  </svg>
+                  <span data-i18n="Rotate URL">Rotate URL</span>
+                </button>
+                <span class="pill-tag is-cyan" id="hero-codemode-pill">Aura Core Only</span>
+              </div>
             </div>
-          </div>
-        </div>
 
-        <div class="setting-row">
-          <div class="setting-label">Appearance</div>
-          <div class="input-combobox compact-combobox" id="appearance-combobox-wrapper">
-            <input type="text" id="appearance-display" value="" readonly spellcheck="false" style="cursor: pointer;" role="combobox" aria-haspopup="listbox" aria-controls="appearance-dropdown-menu" aria-expanded="false" aria-label="Appearance">
-            <button type="button" class="combobox-arrow-btn" id="appearance-arrow" title="Select Appearance" aria-label="Select appearance" aria-controls="appearance-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-            </button>
-            <div class="combobox-dropdown" id="appearance-dropdown-menu" role="listbox" aria-label="Appearance modes">
-              <div class="combobox-option" role="option" tabindex="-1" data-value="dark"><span>Dark</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="light"><span>Light</span></div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Section 2: Ingress & Network -->
-      <div class="section-heading">Network & Tunnel</div>
-      <div class="settings-card">
-        <div class="setting-row">
-          <div class="setting-label">Tunnel Mode</div>
-          <div class="input-combobox" id="tunnel-mode-combobox-wrapper">
-            <input type="text" id="tunnel-mode-display" value="" readonly spellcheck="false" style="cursor: pointer;" role="combobox" aria-haspopup="listbox" aria-controls="tunnel-mode-dropdown-menu" aria-expanded="false" aria-label="Tunnel mode">
-            <button type="button" class="combobox-arrow-btn" id="tunnel-mode-arrow" title="Select Tunnel Mode" aria-label="Select tunnel mode" aria-controls="tunnel-mode-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-            </button>
-            <div class="combobox-dropdown" id="tunnel-mode-dropdown-menu" role="listbox" aria-label="Tunnel modes">
-              <div class="combobox-option" role="option" tabindex="-1" data-value="cloudflare-named"><span>Cloudflare Named Tunnel</span><span style="color: var(--color-text-tertiary); font-size: 10px;">Recommended</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="cloudflare-quick"><span>Cloudflare Quick Tunnel</span><span style="color: var(--color-text-tertiary); font-size: 10px;">Random URL</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="openai"><span>OpenAI Secure MCP Tunnel</span><span style="color: var(--color-text-tertiary); font-size: 10px;">Private Ingress</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="custom"><span>Custom / Bring Your Own Tunnel</span><span style="color: var(--color-text-tertiary); font-size: 10px;">BYO Proxy</span></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-label">MCP Listen Address</div>
-          <div class="input-combobox" id="listen-address-combobox-wrapper">
-            <input type="text" id="listen-host" value="" readonly spellcheck="false" style="cursor: pointer;" role="combobox" aria-haspopup="listbox" aria-controls="listen-address-dropdown-menu" aria-expanded="false" aria-label="MCP listen address">
-            <button type="button" class="combobox-arrow-btn" id="listen-address-arrow" title="Select MCP listen address" aria-label="Select MCP listen address" aria-controls="listen-address-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-            </button>
-            <div class="combobox-dropdown" id="listen-address-dropdown-menu" role="listbox" aria-label="MCP listen addresses"></div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-label">MCP Listen Port</div>
-          <input type="number" id="listen-port" min="1" max="65535" step="1" inputmode="numeric" aria-label="MCP listen port">
-        </div>
-
-        <div class="setting-row is-dense" id="openai-binary-row" style="display: none;">
-          <div class="setting-label">Binary File Path</div>
-          <div class="input-combobox" id="openai-binary-combobox-wrapper">
-            <input type="text" id="openai-binary-path" placeholder="Auto detect" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="openai-binary-dropdown-menu" aria-expanded="false" aria-label="Tunnel binary file path">
-            <button type="button" class="combobox-arrow-btn" id="openai-binary-arrow" title="Choose binary file path" aria-label="Choose tunnel binary file path" aria-controls="openai-binary-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-            </button>
-            <div class="combobox-dropdown" id="openai-binary-dropdown-menu" style="display: none;" role="listbox" aria-label="Tunnel binary file paths"></div>
-          </div>
-        </div>
-
-        <div class="setting-row is-dense" id="openai-tunnel-id-row" style="display: none;">
-          <div class="setting-label">Tunnel ID</div>
-          <input type="text" id="openai-tunnel-id" placeholder="tunnel_0123456789abcdef..." spellcheck="false" aria-label="OpenAI Tunnel ID">
-        </div>
-
-        <div class="setting-row is-dense" id="openai-api-key-row" style="display: none;">
-          <div class="setting-label">Tunnel API Key</div>
-          <div class="field-with-action">
-            <input type="password" id="openai-api-key" placeholder="sk-proj-... / Restricted Tunnel Key" spellcheck="false" autocomplete="off" aria-label="OpenAI Tunnel API Key">
-            <button type="button" class="btn btn-secondary" id="openai-api-key-toggle-btn" style="height: 28px; padding: 0 8px; font-size: 11px;" title="Show/Hide API Key">Show</button>
-          </div>
-        </div>
-
-        <div class="setting-row is-dense" id="cf-config-row">
-          <div class="setting-label">Config File</div>
-          <div class="input-combobox" id="cf-config-combobox-wrapper">
-            <input type="text" id="cf-config-path" placeholder="~/.cloudflared/config.yml" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-config-dropdown-menu" aria-expanded="false" aria-label="Cloudflare config file path">
-            <button type="button" class="combobox-arrow-btn" id="cf-config-arrow" title="Choose from detected cloudflared config files" aria-label="Choose detected Cloudflare config file" aria-controls="cf-config-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-            </button>
-            <div class="combobox-dropdown" id="cf-config-dropdown-menu" style="display: none;" role="listbox" aria-label="Detected Cloudflare config files"></div>
-          </div>
-        </div>
-
-        <div class="setting-row is-dense" id="custom-ssl-cert-row" style="display: none;">
-          <div class="setting-label">SSL Certificate</div>
-          <div class="field-with-action">
-            <div class="input-combobox" id="custom-ssl-cert-combobox-wrapper">
-              <input type="text" id="custom-ssl-cert-path" placeholder="~/.acme.sh/domain_ecc/fullchain.cer" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false" aria-label="SSL Certificate path">
-              <button type="button" class="combobox-arrow-btn" id="custom-ssl-cert-arrow" title="Choose from detected acme.sh certificates" aria-label="Choose detected SSL certificate" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false">
-                <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+            <div class="hero-url-bar">
+              <div class="url-display" id="hero-url-box">
+                <code id="hero-endpoint-url">https://mcp.yourdomain.com/mcp</code>
+              </div>
+              <button type="button" class="btn btn-primary" id="copy-endpoint-btn">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+                  <path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7"/>
+                </svg>
+                <span data-i18n="Copy Server URL">Copy Server URL</span>
               </button>
-              <div class="combobox-dropdown" id="custom-ssl-cert-dropdown-menu" style="display: none;" role="listbox" aria-label="Detected SSL certificates"></div>
+              <button type="button" class="btn" id="open-gemini-devmode-btn">
+                <span data-i18n="Open Gemini Connectors ↗">Open Gemini Connectors ↗</span>
+              </button>
             </div>
-            <button type="button" class="btn btn-secondary" id="custom-ssl-cert-browse-btn" style="height: 28px; padding: 0 10px; font-size: 11px;">Browse…</button>
-          </div>
-        </div>
 
-        <div class="setting-row is-dense" id="custom-ssl-key-row" style="display: none;">
-          <div class="setting-label">SSL Private Key</div>
-          <div class="field-with-action">
-            <input type="text" id="custom-ssl-key-path" placeholder="~/.acme.sh/domain_ecc/domain.key" spellcheck="false" aria-label="SSL Private Key path">
-            <button type="button" class="btn btn-secondary" id="custom-ssl-key-browse-btn" style="height: 28px; padding: 0 10px; font-size: 11px;">Browse…</button>
-          </div>
-        </div>
+            <div class="endpoint-warning" id="connect-endpoint-warning" role="status" aria-live="polite">
+              <span id="connect-warning-text"></span>
+              <button type="button" class="inline-link-btn" id="connect-warning-action"></button>
+            </div>
 
-        <div class="setting-row is-dense" id="mcp-url-row">
-          <div class="setting-label">MCP Endpoint URL</div>
-          <div class="input-combobox" id="mcp-combobox-wrapper">
-            <input type="text" id="mcp-url" value="https://mcp.yourdomain.com" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-dropdown-menu" aria-expanded="false" aria-label="MCP endpoint URL">
-            <button type="button" class="combobox-arrow-btn" id="cf-hostname-arrow" title="Choose from detected cloudflared hostnames" aria-label="Choose detected Cloudflare hostname" aria-controls="cf-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+            <div class="param-strip">
+              <span class="param-item"><span data-i18n="Transport:">Transport:</span> <strong id="hero-transport-val">Streamable HTTP</strong></span>
+              <span class="param-item"><span data-i18n="Auth:">Auth:</span> <strong id="hero-auth-val">OAuth 2.1 (Web Passcode)</strong></span>
+              <span class="param-item"><span data-i18n="Discovery:">Discovery:</span> <strong id="hero-discovery-val">CIMD + PRM Enabled</strong></span>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Client Setup Guide">Client Setup Guide</h2>
+              <div class="segmented" id="client-segmented" role="tablist">
+                <span class="segmented-slider" aria-hidden="true"></span>
+                <button type="button" class="segmented-tab is-active" id="guide-client-gemini" data-client="gemini" role="tab" aria-selected="true">
+                  <span>Gemini DevMode</span>
+                  <span class="tab-pill-note" data-i18n="Primary">Primary</span>
+                </button>
+                <button type="button" class="segmented-tab" id="guide-client-chatgpt" data-client="chatgpt" role="tab" aria-selected="false">
+                  <span data-i18n="ChatGPT / Claude">ChatGPT / Claude</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="surface-group guide-body" id="endpoint-guide-container"></div>
+          </div>
+
+          <div class="surface-group">
+            <button type="button" class="disclosure-head" id="oauth-client-disclosure-btn" aria-expanded="false" aria-controls="oauth-client-disclosure-body">
+              <div>
+                <div class="pref-label" data-i18n="Static OAuth Client (Optional)">Static OAuth Client (Optional)</div>
+                <div class="pref-hint" data-i18n="Leave blank to use automatic OAuth 2.1 DCR + PKCE + CIMD (recommended).">Leave blank to use automatic OAuth 2.1 DCR + PKCE + CIMD (recommended).</div>
+              </div>
+              <span class="pill-tag" id="oauth-mode-pill" data-i18n="Auto: DCR + PKCE">Auto: DCR + PKCE</span>
             </button>
-            <div class="combobox-dropdown" id="cf-dropdown-menu" role="listbox" aria-label="Detected Cloudflare hostnames"></div>
-          </div>
-        </div>
-
-        <div class="setting-row is-hint-row">
-          <div class="setting-label is-hint-label">Tunnel Setup</div>
-          <div class="field-hint" id="tunnel-install-hint" role="status" aria-live="polite">Requires Cloudflare config in Named/Quick tunnel mode. <a id="tunnel-doc-link" href="#" style="color: var(--blue-300); text-decoration: none;">Open setup docs</a>.</div>
-        </div>
-
-        <div class="setting-row is-action-row">
-          <div></div>
-          <button type="button" class="btn btn-secondary" id="save-network-btn">Save</button>
-        </div>
-      </div>
-
-      <!-- Section 2: Connection Guide -->
-      <div class="section-heading">Connection Guide</div>
-      <div class="settings-card" style="padding: 12px 16px;">
-        <div id="endpoint-guide-container" style="width: 100%;"></div>
-      </div>
-
-      <!-- Section 3: Security & Credentials -->
-      <div class="section-heading">Access & Authorization</div>
-      <div class="settings-card">
-        <div class="setting-row">
-          <div class="setting-label">Admin Password</div>
-          <div style="display: flex; flex-direction: column; gap: 6px; width: 100%;">
-            <input type="password" id="admin-pass" placeholder="Set a secure password for OAuth approvals" autocomplete="off">
-            <div class="field-hint">Set once, used for all OAuth approval screens.</div>
-          </div>
-        </div>
-
-        <div class="setting-row is-action-row">
-          <div></div>
-          <button type="button" class="btn btn-secondary" id="save-access-btn">Save</button>
-        </div>
-      </div>
-
-      <!-- Section 4: Active Connections -->
-      <div class="section-heading">Active Connections</div>
-      <div class="settings-card" style="padding: 14px 16px;">
-        <div id="openai-connections-notice" style="display: none; padding: 4px 0 8px;">
-          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
-            <span class="status-dot" style="background: var(--blue-300); width: 6px; height: 6px; border-radius: 50%; display: inline-block;"></span>
-            <strong style="font-size: 12px; color: var(--color-text-primary);">OpenAI Secure Ingress Managed</strong>
-          </div>
-          <div style="color: var(--color-text-secondary); font-size: 11px; line-height: 1.5;">
-            Traffic is securely routed outbound using the configured Tunnel ID and API Key. OAuth 2.1 passcode authorization and Access Token management are not required in this mode.
-          </div>
-        </div>
-
-        <div id="tokens-container">
-          <div id="tokens-list">
-            <div style="color: var(--color-text-tertiary); font-size: 12px;">No active connections.</div>
-          </div>
-
-          <div class="setting-row is-action-row" id="tokens-action-row" style="margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--color-border);">
-            <div></div>
-            <button class="btn btn-secondary" id="refresh-tokens-btn">Refresh Tokens</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Section 5: MCP Instructions & Capabilities -->
-      <div class="section-heading">MCP Instructions & Capabilities</div>
-      <div class="settings-card" id="mcp-capabilities-card">
-        <div class="setting-row is-stacked">
-          <div class="mcp-instructions-heading">
-            <div class="setting-label">MCP Instructions</div>
-            <button type="button" class="btn btn-secondary" id="reset-mcp-instructions-btn">Reset</button>
-          </div>
-          <textarea id="mcp-instructions" class="mcp-instructions-textarea" spellcheck="false" aria-label="MCP server instructions"></textarea>
-          <div class="field-hint">Automatically sent to the MCP client during session initialization. Reset uses the standard Aura prompt for the current Pi and language settings.</div>
-        </div>
-
-        <div class="setting-row is-stacked">
-          <div class="pi-capabilities-header">
-            <div class="pi-capabilities-copy">
-              <div class="setting-label">Use Aura Core Capabilities</div>
-              <div class="field-hint">Expose Aura's built-in MCP tools such as read_file, write_file, and execute_shell.</div>
-            </div>
-            <input type="checkbox" id="default-capabilities-toggle" class="pi-enabled-toggle" aria-label="Use default Aura capabilities">
-          </div>
-
-          <div class="pi-tools-panel" id="default-tools-panel">
-            <div class="pi-tools-toolbar">
-              <span id="default-tools-summary">Loading default tools...</span>
-              <span>Aura</span>
-            </div>
-            <div class="pi-tool-list" id="default-tools-list" style="max-height: 160px;">
-              <div class="pi-tools-empty">Loading default Aura capabilities...</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="setting-row is-stacked">
-          <div class="pi-capabilities-header">
-            <div class="pi-capabilities-copy">
-              <div class="setting-label">Use Pi Capabilities</div>
-              <div class="field-hint">Selected Pi tools form the requestable allowlist. They start inactive and are enabled on demand with request_capabilities; active tools remain available for the current Pi session.</div>
-            </div>
-            <input type="checkbox" id="pi-enabled-toggle" class="pi-enabled-toggle" aria-label="Use Pi capabilities">
-          </div>
-
-          <div class="pi-tools-panel" id="pi-tools-panel" style="display: none;">
-            <div class="pi-binary-row">
-              <div class="pi-binary-copy">
-                <span class="pi-binary-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm1.4 4.1 2.5 2.5-2.5 2.5 1.2 1.2 3.7-3.7-3.7-3.7-1.2 1.2zM11 15h5v-1.7h-5V15z"/></svg>
-                </span>
-                <div class="pi-binary-text">
-                  <div class="setting-label">Pi Binary Path</div>
-                  <div class="field-hint">Leave empty to let Aura locate Pi automatically.</div>
+            <div class="disclosure-body" id="oauth-client-disclosure-body" style="padding:0;">
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="OAuth Client ID">OAuth Client ID</div>
+                  <div class="pref-hint" data-i18n="Optional pre-registered client_id for static OAuth mode.">Optional pre-registered client_id for static OAuth mode.</div>
+                </div>
+                <div class="field-inline">
+                  <input type="text" class="field-input is-mono" id="oauth-client-id" placeholder="Optional (blank = auto DCR)" spellcheck="false" autocomplete="off" />
+                  <button type="button" class="btn btn-sm" id="copy-oauth-client-id-btn" data-i18n="Copy">Copy</button>
                 </div>
               </div>
-              <div class="pi-binary-field">
-                <input type="text" id="pi-binary-path" placeholder="Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)" spellcheck="false" aria-label="Pi binary file path">
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="OAuth Client Secret">OAuth Client Secret</div>
+                  <div class="pref-hint" id="oauth-secret-status" data-i18n="No static secret stored (PKCE public client).">No static secret stored (PKCE public client).</div>
+                </div>
+                <div class="field-inline-3">
+                  <input type="password" class="field-input is-mono" id="oauth-client-secret" placeholder="Optional client secret" spellcheck="false" autocomplete="off" />
+                  <button type="button" class="btn btn-sm" id="toggle-oauth-secret-btn" data-i18n="Show">Show</button>
+                  <button type="button" class="btn btn-danger-ghost" id="clear-oauth-secret-btn" data-i18n="Clear Secret" disabled>Clear Secret</button>
+                </div>
               </div>
-            </div>
-            <div class="pi-tools-toolbar">
-              <span id="pi-tools-summary">Loading Pi tools...</span>
-              <div class="pi-tools-toolbar-actions">
-                <span id="pi-version-label"></span>
-                <button type="button" class="btn btn-secondary" id="pi-tools-select-visible-btn">Select visible</button>
-                <button type="button" class="btn btn-secondary" id="pi-tools-clear-visible-btn">Clear visible</button>
-              </div>
-            </div>
-            <div class="pi-tools-search-row">
-              <input type="search" id="pi-tools-search" class="pi-tools-search" placeholder="Search tools..." autocomplete="off" spellcheck="false" aria-label="Search Pi tools">
-              <div class="input-combobox pi-tools-plugin-combobox" id="pi-tools-plugin-combobox-wrapper">
-                <input type="text" id="pi-tools-plugin-display" value="All plugins" readonly spellcheck="false" style="cursor: pointer;" role="combobox" aria-haspopup="listbox" aria-controls="pi-tools-plugin-dropdown-menu" aria-expanded="false" aria-label="Filter Pi tools by plugin">
-                <button type="button" class="combobox-arrow-btn" id="pi-tools-plugin-arrow" title="Filter Pi tools by plugin" aria-label="Filter Pi tools by plugin" aria-controls="pi-tools-plugin-dropdown-menu" aria-expanded="false">
-                  <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-                </button>
-                <div class="combobox-dropdown" id="pi-tools-plugin-dropdown-menu" role="listbox" aria-label="Pi tool plugins"></div>
-              </div>
-            </div>
-            <div class="pi-tool-list" id="pi-tools-list">
-              <div class="pi-tools-empty">Enable Pi capabilities to load the available tool registry.</div>
             </div>
           </div>
-        </div>
 
-        <div class="setting-row is-action-row">
-          <div></div>
-          <button type="button" class="btn btn-secondary" id="save-mcp-capabilities-btn">Save</button>
-        </div>
-      </div>
-
-      <!-- Section 6: Tool Sandbox & Permissions -->
-      <div class="section-heading">Local Tool Sandbox</div>
-      <div class="settings-card">
-        <div class="setting-row">
-          <div class="setting-label">Filesystem Root</div>
-          <input type="text" id="fs-root" value="~/" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false">
-        </div>
-
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Environment PATH</div>
-            <div class="field-hint">Leave empty to detect PATH from the user shell when Aura starts; the detected value is saved automatically.</div>
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" id="tokens-heading">Active Authorizations (0)</h2>
+              <button type="button" class="btn btn-sm" id="refresh-tokens-btn" data-i18n="Refresh">Refresh</button>
+            </div>
+            <div class="surface-group">
+              <div id="openai-connections-notice" class="surface-pad" style="display:none; color: var(--text-secondary); font-size: 13px;">
+                <strong style="color:var(--text-primary);" data-i18n="OpenAI Secure Ingress Managed">OpenAI Secure Ingress Managed</strong> —
+                <span data-i18n="Traffic routes outbound via configured Tunnel ID and API Key; OAuth tokens are not required.">Traffic routes outbound via configured Tunnel ID and API Key; OAuth tokens are not required.</span>
+              </div>
+              <div id="tokens-container">
+                <div id="tokens-list"></div>
+              </div>
+            </div>
           </div>
-          <input type="text" id="environment-path" placeholder="Auto detect from user shell" spellcheck="false">
-        </div>
+        </section>
 
-        <div class="setting-row">
-          <div class="setting-label">Shell Policy</div>
-          <div class="input-combobox compact-combobox" id="shell-policy-combobox-wrapper">
-            <input type="text" id="shell-policy-display" value="" readonly spellcheck="false" style="cursor: pointer;" role="combobox" aria-haspopup="listbox" aria-controls="shell-policy-dropdown-menu" aria-expanded="false" aria-label="Shell policy">
-            <button type="button" class="combobox-arrow-btn" id="shell-policy-arrow" title="Select Shell Policy" aria-label="Select shell policy" aria-controls="shell-policy-dropdown-menu" aria-expanded="false">
-              <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+        <!-- PANEL 2: CAPABILITIES & PI CODEMODE -->
+        <section class="workspace-panel" id="panel-capabilities" role="tabpanel" aria-labelledby="nav-capabilities">
+          <div class="surface-group codemode-hero">
+            <div class="codemode-top">
+              <div class="codemode-title-wrap">
+                <strong>
+                  <span data-i18n="Pi Native Codemode">Pi Native Codemode</span>
+                  <span class="pill-tag is-cyan" id="pi-version-label">Pi</span>
+                </strong>
+                <span data-i18n="Run multi-step tool chains in a QuickJS WASM sandbox.">Run multi-step tool chains in a QuickJS WASM sandbox.</span>
+              </div>
+
+              <div class="segmented" id="codemode-segmented" role="radiogroup" aria-label="Codemode exposure mode">
+                <span class="segmented-slider" aria-hidden="true"></span>
+                <button type="button" class="segmented-tab" data-codemode="off" role="radio" aria-checked="false" data-i18n="Off (Direct)">Off (Direct)</button>
+                <button type="button" class="segmented-tab is-active" data-codemode="hybrid" role="radio" aria-checked="true" data-i18n="Hybrid">Hybrid</button>
+                <button type="button" class="segmented-tab" data-codemode="only" role="radio" aria-checked="false" data-i18n="Codemode-Only">Codemode-Only</button>
+              </div>
+            </div>
+
+            <div class="surface-meter" id="codemode-surface-meter">
+              <div class="meter-head">
+                <strong id="meter-title">Hybrid Exposure (Codemode + Core Tools)</strong>
+                <span class="meter-stats" id="meter-stats">~0 tokens</span>
+              </div>
+              <div class="meter-track" aria-hidden="true">
+                <div class="meter-fill" id="meter-fill" style="width: 45%;"></div>
+              </div>
+              <div class="meter-caption" id="meter-caption"></div>
+            </div>
+
+            <div class="codemode-suboptions">
+              <label class="inline-check-label">
+                <span data-i18n="Enable Pi Capabilities Registry">Enable Pi Capabilities Registry</span>
+                <button type="button" class="switch-btn" id="pi-enabled-toggle" role="switch" aria-checked="false" aria-label="Use Pi capabilities"></button>
+              </label>
+              <label class="inline-check-label">
+                <span data-i18n="Allow Pi model-backed tools (subagent)">Allow Pi model-backed tools (subagent)</span>
+                <button type="button" class="switch-btn" id="pi-allow-model-tools-toggle" role="switch" aria-checked="false" aria-label="Allow Pi model-backed tools"></button>
+              </label>
+            </div>
+
+            <div class="pref-row" style="padding: 10px 0 0; border-top: 1px solid var(--border-subtle); border-bottom: 0;">
+              <div class="pref-label" style="font-size:12.5px;" data-i18n="Pi Binary Path">Pi Binary Path</div>
+              <input type="text" class="field-input is-mono" id="pi-binary-path" placeholder="Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)" spellcheck="false" aria-label="Pi binary file path" />
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div style="display:flex; align-items:center; gap:10px;">
+                <h2 class="section-title" data-i18n="Aura Core Tools">Aura Core Tools</h2>
+                <span class="section-meta" id="default-tools-summary">Loading default tools...</span>
+              </div>
+              <button type="button" class="switch-btn" id="default-capabilities-toggle" role="switch" aria-checked="true" aria-label="Use default Aura capabilities"></button>
+            </div>
+            <div class="surface-group core-tools-grid" id="default-tools-panel">
+              <div id="default-tools-list" style="display:contents;"></div>
+            </div>
+          </div>
+
+          <div class="section-block" id="pi-tools-panel">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Pi Extensions & Tool Allowlist">Pi Extensions &amp; Tool Allowlist</h2>
+              <span class="section-meta" id="pi-tools-summary">Loading Pi tools...</span>
+            </div>
+            <div class="surface-group">
+              <div class="pi-toolbar">
+                <input type="search" class="field-input is-mono" id="pi-tools-search" placeholder="Search tools or plugins..." autocomplete="off" spellcheck="false" aria-label="Search Pi tools" />
+                <select class="field-select" id="pi-tools-plugin-select" aria-label="Filter Pi tools by plugin">
+                  <option value="all">All plugins</option>
+                </select>
+                <button type="button" class="btn btn-sm" id="pi-tools-reload-btn" data-i18n="Reload">Reload</button>
+                <button type="button" class="btn btn-sm" id="pi-tools-select-visible-btn" data-i18n="Select visible">Select visible</button>
+                <button type="button" class="btn btn-sm" id="pi-tools-clear-visible-btn" data-i18n="Clear visible">Clear visible</button>
+              </div>
+              <div class="pi-tools-list" id="pi-tools-list"></div>
+            </div>
+          </div>
+
+          <div class="surface-group">
+            <button type="button" class="disclosure-head" id="instructions-disclosure-btn" aria-expanded="false" aria-controls="instructions-disclosure-body">
+              <div>
+                <div class="pref-label" data-i18n="MCP Initialization Instructions">MCP Initialization Instructions</div>
+                <div class="pref-hint" style="margin-top:2px;" data-i18n="Sent to Gemini / ChatGPT on session handshake.">Sent to Gemini / ChatGPT on session handshake.</div>
+              </div>
+              <span class="pill-tag" id="instructions-toggle-label" data-i18n="Expand">Expand</span>
             </button>
-            <div class="combobox-dropdown" id="shell-policy-dropdown-menu" role="listbox" aria-label="Shell policies">
-              <div class="combobox-option" role="option" tabindex="-1" data-value="unrestricted"><span>Unrestricted</span><span style="color: var(--color-text-tertiary); font-size: 10px;">Allow all</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="allowlist"><span>Allowlist only</span><span style="color: var(--color-text-tertiary); font-size: 10px;">Strict allowlist</span></div>
-              <div class="combobox-option" role="option" tabindex="-1" data-value="denylist"><span>Denylist enforced</span><span style="color: var(--color-text-tertiary); font-size: 10px;">Block denylist</span></div>
+            <div class="disclosure-body" id="instructions-disclosure-body">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <span class="section-meta" id="instructions-preset-label" data-i18n="Automatically follows active Pi / Codemode preset unless customized.">Automatically follows active Pi / Codemode preset unless customized.</span>
+                <button type="button" class="btn btn-sm" id="reset-mcp-instructions-btn" data-i18n="Reset to Default">Reset to Default</button>
+              </div>
+              <textarea id="mcp-instructions" class="field-textarea is-mono" spellcheck="false" aria-label="MCP server instructions"></textarea>
             </div>
           </div>
-        </div>
+        </section>
 
-        <div class="setting-row" id="shell-allow-row">
-          <div class="setting-label">Shell Allowlist</div>
-          <input type="text" id="shell-allow" placeholder="e.g. ls, git, npm" spellcheck="false">
-        </div>
+        <!-- PANEL 3: TUNNEL & SANDBOX -->
+        <section class="workspace-panel" id="panel-tunnel" role="tabpanel" aria-labelledby="nav-tunnel">
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Network & Ingress Tunnel">Network &amp; Ingress Tunnel</h2>
+              <span class="section-meta" data-i18n="HTTPS endpoint routing">HTTPS endpoint routing</span>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Tunnel Mode">Tunnel Mode</div>
+                <select class="field-select" id="tunnel-mode-select" aria-label="Tunnel mode">
+                  <option value="cloudflare-named" data-i18n="Cloudflare Named Tunnel (Recommended)">Cloudflare Named Tunnel (Recommended)</option>
+                  <option value="cloudflare-quick" data-i18n="Cloudflare Quick Tunnel (Random URL)">Cloudflare Quick Tunnel (Random URL)</option>
+                  <option value="openai" data-i18n="OpenAI Secure MCP Tunnel (Private Ingress)">OpenAI Secure MCP Tunnel (Private Ingress)</option>
+                  <option value="custom" data-i18n="Custom / Bring Your Own Tunnel">Custom / Bring Your Own Tunnel</option>
+                </select>
+              </div>
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="MCP Bind & Port">MCP Bind &amp; Port</div>
+                <div class="field-pair">
+                  <select class="field-select is-mono" id="listen-host" aria-label="MCP listen address">
+                    <option value="127.0.0.1">127.0.0.1 · Loopback only</option>
+                  </select>
+                  <input type="number" class="field-input is-mono" id="listen-port" min="1" max="65535" step="1" inputmode="numeric" aria-label="MCP listen port" />
+                </div>
+              </div>
+              <div class="pref-row" id="row-tunnel-binary">
+                <div class="pref-label" data-i18n="Tunnel Binary">Tunnel Binary</div>
+                <div class="input-combobox" id="openai-binary-combobox-wrapper">
+                  <input type="text" class="field-input is-mono" id="openai-binary-path" data-dynamic-placeholder="true" placeholder="Auto detect" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="openai-binary-dropdown-menu" aria-expanded="false" aria-label="Tunnel binary file path" />
+                  <button type="button" class="combobox-arrow-btn" id="openai-binary-arrow" title="Choose binary file path" aria-label="Choose tunnel binary file path" aria-controls="openai-binary-dropdown-menu" aria-expanded="false">
+                    <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+                  </button>
+                  <div class="combobox-dropdown" id="openai-binary-dropdown-menu" role="listbox" aria-label="Tunnel binary file paths"></div>
+                </div>
+              </div>
+              <div class="pref-row" id="row-cf-config">
+                <div class="pref-label" data-i18n="Cloudflare Config">Cloudflare Config</div>
+                <div class="field-inline">
+                  <div class="input-combobox" id="cf-config-combobox-wrapper">
+                    <input type="text" class="field-input is-mono" id="cf-config-path" placeholder="~/.cloudflared/config.yml" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-config-dropdown-menu" aria-expanded="false" aria-label="Cloudflare config file path" />
+                    <button type="button" class="combobox-arrow-btn" id="cf-config-arrow" title="Choose from detected cloudflared config files" aria-label="Choose detected Cloudflare config file" aria-controls="cf-config-dropdown-menu" aria-expanded="false">
+                      <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+                    </button>
+                    <div class="combobox-dropdown" id="cf-config-dropdown-menu" role="listbox" aria-label="Detected Cloudflare config files"></div>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="cf-config-browse-btn" data-i18n="Browse…">Browse…</button>
+                </div>
+              </div>
+              <div class="pref-row" id="row-openai-id" style="display:none;">
+                <div class="pref-label" data-i18n="OpenAI Tunnel ID">OpenAI Tunnel ID</div>
+                <input type="text" class="field-input is-mono" id="openai-tunnel-id" placeholder="tunnel_0123456789abcdef..." spellcheck="false" aria-label="OpenAI Tunnel ID" />
+              </div>
+              <div class="pref-row" id="row-openai-key" style="display:none;">
+                <div class="pref-label" data-i18n="Tunnel API Key">Tunnel API Key</div>
+                <div class="field-inline">
+                  <input type="password" class="field-input is-mono" id="openai-api-key" placeholder="sk-proj-... / Restricted Tunnel Key" spellcheck="false" autocomplete="off" aria-label="OpenAI Tunnel API Key" />
+                  <button type="button" class="btn btn-sm" id="toggle-api-key-btn" data-i18n="Show">Show</button>
+                </div>
+              </div>
+              <div class="pref-row" id="row-ssl-cert" style="display:none;">
+                <div class="pref-label" data-i18n="SSL Certificate">SSL Certificate</div>
+                <div class="field-inline">
+                  <div class="input-combobox" id="custom-ssl-cert-combobox-wrapper">
+                    <input type="text" class="field-input is-mono" id="custom-ssl-cert-path" placeholder="~/.acme.sh/domain_ecc/fullchain.cer" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false" aria-label="SSL Certificate path" />
+                    <button type="button" class="combobox-arrow-btn" id="custom-ssl-cert-arrow" title="Choose from detected acme.sh certificates" aria-label="Choose detected SSL certificate" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false">
+                      <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+                    </button>
+                    <div class="combobox-dropdown" id="custom-ssl-cert-dropdown-menu" role="listbox" aria-label="Detected SSL certificates"></div>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="custom-ssl-cert-browse-btn" data-i18n="Browse…">Browse…</button>
+                </div>
+              </div>
+              <div class="pref-row" id="row-ssl-key" style="display:none;">
+                <div class="pref-label" data-i18n="SSL Private Key">SSL Private Key</div>
+                <div>
+                  <div class="field-inline">
+                    <input type="text" class="field-input is-mono" id="custom-ssl-key-path" placeholder="~/.acme.sh/domain_ecc/domain.key" spellcheck="false" aria-label="SSL Private Key path" />
+                    <button type="button" class="btn btn-sm" id="custom-ssl-key-browse-btn" data-i18n="Browse…">Browse…</button>
+                  </div>
+                  <div class="pref-hint" id="ssl-validation-status"></div>
+                </div>
+              </div>
+              <div class="pref-row" id="row-mcp-url">
+                <div class="pref-label" data-i18n="Public Endpoint">Public Endpoint</div>
+                <div class="input-combobox" id="mcp-combobox-wrapper">
+                  <input type="text" class="field-input is-mono" id="mcp-url" data-dynamic-placeholder="true" placeholder="https://mcp.yourdomain.com" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-dropdown-menu" aria-expanded="false" aria-label="MCP endpoint URL" />
+                  <button type="button" class="combobox-arrow-btn" id="cf-hostname-arrow" title="Choose from detected cloudflared hostnames" aria-label="Choose detected Cloudflare hostname" aria-controls="cf-dropdown-menu" aria-expanded="false">
+                    <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+                  </button>
+                  <div class="combobox-dropdown" id="cf-dropdown-menu" role="listbox" aria-label="Detected Cloudflare hostnames"></div>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div class="pref-label" style="color:var(--text-tertiary);" data-i18n="Tunnel Setup">Tunnel Setup</div>
+                <div class="pref-hint" id="tunnel-install-hint" role="status" aria-live="polite" style="margin-top:0;"></div>
+              </div>
+            </div>
 
-        <div class="setting-row" id="shell-deny-row">
-          <div class="setting-label">Shell Denylist</div>
-          <div>
-            <input type="text" id="shell-deny" placeholder="e.g. rm, mkfs" spellcheck="false">
-            <div style="margin-top: 6px;">
-              <small id="shell-status" style="color: var(--orange-300); font-weight: 500;">Status: Unrestricted (All commands allowed)</small>
+            <!-- Collapsible Cloudflare Named Tunnel Step-by-Step Guide -->
+            <div class="surface-group" id="cf-named-guide-card" style="margin-top:10px;">
+              <button type="button" class="disclosure-head" id="cf-named-guide-btn" aria-expanded="false" aria-controls="cf-named-guide-body">
+                <div>
+                  <div class="section-title" data-i18n="Cloudflare Named Tunnel Setup Guide">Cloudflare Named Tunnel Setup Guide</div>
+                  <div class="section-meta" data-i18n="How to create a tunnel, write config.yml (Tunnel ID + credentials JSON), and bind DNS">How to create a tunnel, write config.yml (Tunnel ID + credentials JSON), and bind DNS</div>
+                </div>
+                <span class="pill-tag" id="cf-named-guide-toggle-label" data-i18n="Expand">Expand</span>
+              </button>
+              <div class="disclosure-body" id="cf-named-guide-body"></div>
             </div>
           </div>
-        </div>
 
-        <div class="setting-row is-action-row">
-          <div></div>
-          <button type="button" class="btn btn-secondary" id="save-sandbox-btn">Save</button>
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Access & OAuth Passcode">Access &amp; OAuth Passcode</h2>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Admin Password">Admin Password</div>
+                  <div class="pref-hint" id="admin-pass-hint" data-i18n="Used for Gemini / ChatGPT OAuth 2.1 web approvals.">Used for Gemini / ChatGPT OAuth 2.1 web approvals.</div>
+                </div>
+                <div class="field-inline">
+                  <input type="password" class="field-input is-mono" id="admin-pass" data-dynamic-placeholder="true" placeholder="Set a secure password for OAuth approvals" autocomplete="off" />
+                  <button type="button" class="btn btn-sm" id="toggle-pass-btn" data-i18n="Show">Show</button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Token Validity">Token Validity</div>
+                  <div class="pref-hint" data-i18n="Lifetime of issued OAuth 2.1 access tokens.">Lifetime of issued OAuth 2.1 access tokens.</div>
+                </div>
+                <select class="field-select is-mono" id="token-validity-select" aria-label="Token validity duration">
+                  <option value="1h">1h (1 Hour)</option>
+                  <option value="12h">12h (12 Hours)</option>
+                  <option value="24h">24h (24 Hours · Default)</option>
+                  <option value="7d">7d (7 Days)</option>
+                  <option value="30d">30d (30 Days)</option>
+                  <option value="90d">90d (90 Days)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Local Tool Sandbox">Local Tool Sandbox</h2>
+              <span class="pill-tag is-warning" id="shell-status">Unrestricted</span>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
+                <input type="text" class="field-input is-mono" id="fs-root" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Environment PATH">Environment PATH</div>
+                  <div class="pref-hint" data-i18n="Auto-detected from user shell when empty.">Auto-detected from user shell when empty.</div>
+                </div>
+                <input type="text" class="field-input is-mono" id="environment-path" placeholder="Auto detect from user shell" spellcheck="false" />
+              </div>
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Shell Policy">Shell Policy</div>
+                <div class="segmented" id="shell-segmented" role="radiogroup" aria-label="Shell Policy">
+                  <span class="segmented-slider" aria-hidden="true"></span>
+                  <button type="button" class="segmented-tab is-active" data-policy="unrestricted" role="radio" aria-checked="true" data-i18n="Unrestricted">Unrestricted</button>
+                  <button type="button" class="segmented-tab" data-policy="allowlist" role="radio" aria-checked="false" data-i18n="Allowlist">Allowlist</button>
+                  <button type="button" class="segmented-tab" data-policy="denylist" role="radio" aria-checked="false" data-i18n="Denylist">Denylist</button>
+                </div>
+              </div>
+              <div class="pref-row" id="row-shell-allow" style="display:none;">
+                <div class="pref-label" data-i18n="Allowed Commands">Allowed Commands</div>
+                <input type="text" class="field-input is-mono" id="shell-allow" placeholder="e.g. ls, git, npm" spellcheck="false" />
+              </div>
+              <div class="pref-row" id="row-shell-deny" style="display:none;">
+                <div class="pref-label" data-i18n="Blocked Commands">Blocked Commands</div>
+                <input type="text" class="field-input is-mono" id="shell-deny" placeholder="e.g. rm, mkfs" spellcheck="false" />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 4: DIAGNOSTICS -->
+        <section class="workspace-panel is-full-height" id="panel-diagnostics" role="tabpanel" aria-labelledby="nav-diagnostics">
+          <div class="diag-toolbar">
+            <div class="segmented" id="log-stream-segmented" role="tablist">
+              <span class="segmented-slider" aria-hidden="true"></span>
+              <button type="button" class="segmented-tab is-active" id="log-subtab-mcp" data-stream="mcp" role="tab" aria-selected="true" data-i18n="MCP Requests">MCP Requests</button>
+              <button type="button" class="segmented-tab" id="log-subtab-tunnel" data-stream="tunnel" role="tab" aria-selected="false" data-i18n="Tunnel">Tunnel</button>
+              <button type="button" class="segmented-tab" id="log-subtab-runtime" data-stream="runtime" role="tab" aria-selected="false" data-i18n="App Runtime">App Runtime</button>
+            </div>
+            <input type="search" class="field-input is-mono" id="log-search-input" placeholder="Filter tool, path, status, script..." autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn btn-sm" id="export-safe-log-btn" data-i18n="Safe Copy">Safe Copy</button>
+            <button type="button" class="btn btn-sm" id="clear-all-logs-btn" data-i18n="Clear">Clear</button>
+          </div>
+
+          <div class="telemetry-strip">
+            <div class="telemetry-filters">
+              <button type="button" class="metric-filter-btn is-active" id="diag-filter-all" data-diag-filter="all">All 0</button>
+              <button type="button" class="metric-filter-btn is-ok" id="diag-filter-ok" data-diag-filter="ok">Success 0</button>
+              <button type="button" class="metric-filter-btn is-err" id="diag-filter-errors" data-diag-filter="error">Errors 0</button>
+              <button type="button" class="metric-filter-btn is-code" id="diag-filter-codemode" data-diag-filter="codemode">Codemode 0</button>
+              <button type="button" class="metric-filter-btn" id="diag-filter-oauth" data-diag-filter="oauth">OAuth 0</button>
+            </div>
+            <div class="health-bar-wrap">
+              <div class="health-bar" aria-label="Success rate">
+                <div class="health-bar-ok" id="health-bar-ok" style="width: 100%;"></div>
+              </div>
+              <span id="health-bar-summary">0 events</span>
+            </div>
+          </div>
+
+          <div class="diag-split" id="diag-split">
+            <div class="stream-box" id="activity-table-container" role="list"></div>
+            <div class="stream-box" id="tunnel-table-container" role="list" style="display:none;"></div>
+            <div class="stream-box" id="runtime-table-container" role="list" style="display:none;"></div>
+
+            <div class="diag-resizer is-hidden" id="diag-resizer" role="separator" aria-orientation="horizontal" title="Drag to resize inspector (double-click to reset)"></div>
+            <div class="inspector-box is-hidden" id="diag-inspector">
+              <div class="inspector-bar">
+                <div class="inspector-meta" id="inspector-meta"></div>
+                <div class="inspector-actions">
+                  <div class="segmented" id="inspector-tabs" role="tablist">
+                    <span class="segmented-slider" aria-hidden="true"></span>
+                    <button type="button" class="segmented-tab is-active" data-inspector-tab="args" role="tab" aria-selected="true" data-i18n="Arguments">Arguments</button>
+                    <button type="button" class="segmented-tab" data-inspector-tab="output" role="tab" aria-selected="false" data-i18n="Response">Response</button>
+                    <button type="button" class="segmented-tab" data-inspector-tab="http" role="tab" aria-selected="false" data-i18n="HTTP Context">HTTP Context</button>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="inspector-copy-btn" data-i18n="Copy">Copy</button>
+                  <button type="button" class="btn btn-sm" id="diag-inspector-close" title="Close inspector" aria-label="Close inspector">×</button>
+                </div>
+              </div>
+              <pre class="inspector-pre" id="inspector-pre"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 5: PREFERENCES -->
+        <section class="workspace-panel" id="panel-preferences" role="tabpanel" aria-labelledby="nav-preferences">
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Startup & Diagnostics">Startup &amp; Diagnostics</h2>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Auto Connect">Auto Connect</div>
+                  <div class="pref-hint" data-i18n="Start MCP server and tunnel automatically when Aura opens.">Start MCP server and tunnel automatically when Aura opens.</div>
+                </div>
+                <div style="display:flex; justify-content:flex-end;">
+                  <button type="button" class="switch-btn" id="auto-connect-toggle" role="switch" aria-checked="true" aria-label="Auto Connect"></button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Debug Mode">Debug Mode</div>
+                  <div class="pref-hint" data-i18n="Record full JSON-RPC payloads and HTTP headers in Diagnostics.">Record full JSON-RPC payloads and HTTP headers in Diagnostics.</div>
+                </div>
+                <div style="display:flex; justify-content:flex-end;">
+                  <button type="button" class="switch-btn" id="debug-mode-toggle" role="switch" aria-checked="false" aria-label="Debug Mode"></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Interface & Localization">Interface &amp; Localization</h2>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Appearance">Appearance</div>
+                <select class="field-select" id="pref-appearance-select" aria-label="Appearance">
+                  <option value="dark" data-i18n="Dark (Obsidian Slate)">Dark (Obsidian Slate)</option>
+                  <option value="light" data-i18n="Light (Studio Alabaster)">Light (Studio Alabaster)</option>
+                </select>
+              </div>
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Language">Language</div>
+                <select class="field-select" id="pref-language-select" aria-label="Language">
+                  <option value="en">English</option>
+                  <option value="zh-CN">简体中文</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Runtime & Build">Runtime &amp; Build</h2>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Aura Core">Aura Core</div>
+                <div class="field-inline">
+                  <span id="pref-core-version" style="font-family:var(--font-mono); font-size:12.5px;">v1.1.0 · Tauri 2 + Rust MCP Runtime</span>
+                  <button type="button" class="btn btn-sm" id="check-update-btn" data-i18n="Check Updates">Check Updates</button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Pi Engine">Pi Engine</div>
+                <span id="pref-pi-engine" style="font-family:var(--font-mono); font-size:12.5px; color:var(--text-secondary);">@earendil-works/pi-coding-agent (QuickJS Codemode)</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="save-bar" id="save-bar" role="region" aria-live="polite">
+        <div class="save-bar-msg">
+          <span class="save-bar-dot"></span>
+          <span id="save-bar-text" data-i18n="Unsaved configuration changes">Unsaved configuration changes</span>
+        </div>
+        <div class="save-bar-actions">
+          <button type="button" class="btn btn-sm" id="discard-changes-btn" data-i18n="Discard">Discard</button>
+          <button type="button" class="btn btn-primary btn-sm" id="apply-changes-btn" data-i18n="Save & Apply">Save &amp; Apply</button>
         </div>
       </div>
-    </div>
-
-    <!-- SURFACE 2: Logs & Audit Page -->
-    <div class="tab-surface" id="surface-logs">
-      <div class="logs-container">
-      <div class="surface-header">
-        <h1>Activity & Diagnostic Logs</h1>
-        <p>Monitor real-time MCP tool invocations, protocol payloads, and system tunnel diagnostics.</p>
-      </div>
-
-      <!-- Log Type Switcher -->
-      <div class="log-toolbar">
-        <div class="segmented-control" role="tablist">
-          <button class="segmented-btn is-active" id="log-subtab-mcp" type="button">MCP Requests</button>
-          <button class="segmented-btn" id="log-subtab-tunnel" type="button">Tunnel</button>
-          <button class="segmented-btn" id="log-subtab-runtime" type="button">App Runtime</button>
-        </div>
-
-        <input id="log-search-input" class="log-search" type="search" placeholder="Search logs, tools, messages..." autocomplete="off">
-
-        <div style="display: flex; align-items: center; gap: 6px;">
-          <button type="button" class="btn btn-secondary" id="export-safe-log-btn" style="height: 26px; font-size: 11px; padding: 0 10px;">Copy</button>
-          <button type="button" class="btn btn-secondary" id="clear-all-logs-btn" style="height: 26px; font-size: 11px; padding: 0 10px;">Clear</button>
-        </div>
-      </div>
-
-      <!-- View 1: MCP Requests List (HTTP + Tool Call integrated) -->
-      <div id="mcp-log-view" class="log-subtab-view">
-        <div class="section-heading">Recent MCP Requests</div>
-        <div class="activity-table" id="activity-table-container">
-          <div class="activity-empty" id="activity-empty-state">Waiting for AI assistant MCP requests...</div>
-        </div>
-      </div>
-
-      <!-- View 2: Tunnel Structured List -->
-      <div id="tunnel-log-view" class="log-subtab-view" style="display: none;">
-        <div class="section-heading">Tunnel Process & Diagnostics</div>
-        <div class="activity-table" id="tunnel-table-container">
-          <div class="activity-empty" id="tunnel-empty-state">Waiting for tunnel events...</div>
-        </div>
-      </div>
-
-      <!-- View 3: App Runtime Structured List -->
-      <div id="runtime-log-view" class="log-subtab-view" style="display: none;">
-        <div class="section-heading">App Runtime & Lifecycle</div>
-        <div class="activity-table" id="runtime-table-container">
-          <div class="activity-empty" id="runtime-empty-state">Waiting for app runtime events...</div>
-        </div>
-      </div>
-      </div>
-    </div>
+    </main>
   </div>
 
   <script src="tauri-shim.js"></script>

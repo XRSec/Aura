@@ -385,19 +385,67 @@ fn config_for_frontend(config: &Value, mode: Option<&str>) -> Value {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let oauth_marker = config
+        .get("oauthClientSecret")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let mut result = config::effective(config, mode);
     if let Some(root) = result.as_object_mut() {
-        root.remove("adminSecret");
-        root.insert(
-            "adminSecretConfigured".into(),
-            Value::Bool(marker == Some("keyring")),
-        );
+        let admin_configured = marker.is_some() && marker != Some("keyring");
+        if admin_configured {
+            if let Some(secret) = marker {
+                root.insert("adminSecret".into(), Value::String(secret.to_string()));
+            }
+        } else {
+            root.remove("adminSecret");
+        }
+        root.insert("adminSecretConfigured".into(), Value::Bool(admin_configured));
         root.insert(
             "adminSecretNeedsReset".into(),
-            Value::Bool(marker.is_some() && marker != Some("keyring")),
+            Value::Bool(marker == Some("keyring")),
+        );
+        let oauth_configured = oauth_marker.is_some() && oauth_marker != Some("keyring");
+        if oauth_configured {
+            if let Some(secret) = oauth_marker {
+                root.insert("oauthClientSecret".into(), Value::String(secret.to_string()));
+            }
+        } else {
+            root.remove("oauthClientSecret");
+        }
+        root.remove("clearOauthClientSecret");
+        root.insert(
+            "oauthClientSecretConfigured".into(),
+            Value::Bool(oauth_configured),
         );
     }
     result
+}
+
+fn apply_oauth_client_secret_update(updated: &mut Value, payload: &Value) {
+    let clear_requested = payload
+        .get("clearOauthClientSecret")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if clear_requested {
+        if let Some(root) = updated.as_object_mut() {
+            root.remove("oauthClientSecret");
+        }
+    } else if let Some(secret) = payload.get("oauthClientSecret").and_then(Value::as_str) {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() && trimmed != "keyring" {
+            if let Some(root) = updated.as_object_mut() {
+                root.insert("oauthClientSecret".into(), Value::String(secret.to_string()));
+            }
+        }
+    }
+
+    if let Some(root) = updated.as_object_mut() {
+        root.remove("clearOauthClientSecret");
+        if root.get("oauthClientSecret").and_then(Value::as_str) == Some("keyring") {
+            root.remove("oauthClientSecret");
+        }
+    }
 }
 
 #[tauri::command]
@@ -407,9 +455,19 @@ fn get_config(mode: Option<String>) -> Value {
 }
 
 #[tauri::command]
-fn save_config(cfg: Value) -> Result<Value, String> {
-    let updated = config::update(config::load(), &cfg);
+fn save_config(
+    cfg: Value,
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+) -> Result<Value, String> {
+    let mut updated = config::update(config::load(), &cfg);
+    apply_oauth_client_secret_update(&mut updated, &cfg);
     config::write(&updated).map_err(|error| error.to_string())?;
+    runtime.set_debug_mode(
+        updated
+            .get("debugMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    );
     Ok(config_for_frontend(
         &updated,
         cfg.get("tunnelMode").and_then(Value::as_str),
@@ -424,6 +482,42 @@ fn save_provider_config(mode: String, updates: Value) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn regenerate_mcp_path(
+    mode: Option<String>,
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+) -> Result<Value, String> {
+    let loaded = config::load();
+    let target_mode = mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            loaded
+                .get("tunnelMode")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "cloudflare-named".into());
+
+    let new_path = format!(
+        "/{}{}/mcp",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let updated = config::update_provider(loaded, &target_mode, &json!({ "mcpPath": new_path }));
+    config::write(&updated).map_err(|error| error.to_string())?;
+
+    if runtime.is_running().await {
+        let _ = runtime.stop(&app).await;
+        runtime.start(&app).await?;
+    }
+
+    Ok(config_for_frontend(&updated, Some(&target_mode)))
+}
+
+#[tauri::command]
 async fn get_pi_capabilities(
     runtime: tauri::State<'_, runtime::RuntimeManager>,
 ) -> Result<Value, String> {
@@ -431,17 +525,20 @@ async fn get_pi_capabilities(
 }
 
 #[tauri::command]
-fn get_cf_hostnames(custom_path: String) -> Value {
-    inspect_cloudflare_config(&custom_path)
+async fn get_cf_hostnames(custom_path: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || inspect_cloudflare_config(&custom_path))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-fn discover_cf_configs() -> Vec<String> {
-    discover_cloudflare_configs_impl()
+async fn discover_cf_configs() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(discover_cloudflare_configs_impl)
+        .await
+        .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn get_listen_addresses() -> Vec<ListenAddress> {
+fn get_listen_addresses_impl() -> Vec<ListenAddress> {
     let mut addresses = vec![
         ListenAddress {
             name: "Loopback only".into(),
@@ -489,6 +586,13 @@ fn get_listen_addresses() -> Vec<ListenAddress> {
     }
 
     addresses
+}
+
+#[tauri::command]
+async fn get_listen_addresses() -> Result<Vec<ListenAddress>, String> {
+    tokio::task::spawn_blocking(get_listen_addresses_impl)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -596,8 +700,10 @@ fn pick_cf_config() -> Option<Value> {
 }
 
 #[tauri::command]
-fn discover_tunnel_binaries(mode: String) -> Vec<BinaryPathOption> {
-    discover_tunnel_binaries_impl(&mode)
+async fn discover_tunnel_binaries(mode: String) -> Result<Vec<BinaryPathOption>, String> {
+    tokio::task::spawn_blocking(move || discover_tunnel_binaries_impl(&mode))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -623,10 +729,9 @@ fn pick_key_file() -> Option<String> {
         .map(|path| path.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-fn validate_ssl_files(cert_path: String, key_path: String) -> Value {
-    let cert_path = resolve_home_path(&cert_path);
-    let key_path = resolve_home_path(&key_path);
+fn validate_ssl_files_impl(cert_path: &str, key_path: &str) -> Value {
+    let cert_path = resolve_home_path(cert_path);
+    let key_path = resolve_home_path(key_path);
     let cert = match fs::read_to_string(&cert_path) {
         Ok(value) => value,
         Err(_) => return json!({"valid": false, "error": "SSL Certificate file does not exist"}),
@@ -642,6 +747,13 @@ fn validate_ssl_files(cert_path: String, key_path: String) -> Value {
         return json!({"valid": false, "error": "SSL Private Key file is missing standard header (PRIVATE KEY)"});
     }
     json!({"valid": true})
+}
+
+#[tauri::command]
+async fn validate_ssl_files(cert_path: String, key_path: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || validate_ssl_files_impl(&cert_path, &key_path))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 struct QuitState(std::sync::atomic::AtomicBool);
@@ -762,7 +874,38 @@ pub fn run() {
             }
             tray.build(app)?;
 
-            // 3. Auto connect tunnel
+            // 3. Signal handlers (SIGINT/SIGTERM) to clean up child tunnel/Pi processes on dev reload or kill
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{signal, SignalKind};
+                        let mut sigterm = signal(SignalKind::terminate()).ok();
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = async {
+                                if let Some(stream) = sigterm.as_mut() {
+                                    stream.recv().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                    let quit_state = handle.state::<QuitState>();
+                    quit_state.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let runtime = handle.state::<runtime::RuntimeManager>();
+                    let _ = runtime.stop(&handle).await;
+                    handle.exit(0);
+                });
+            }
+
+            // 4. Auto connect tunnel
             if config::load()
                 .get("autoConnect")
                 .and_then(Value::as_bool)
@@ -794,7 +937,7 @@ pub fn run() {
         .on_menu_event(|app, event| {
             if event.id().as_ref() == "reload" {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.eval("window.location.reload();");
+                    let _ = window.reload();
                 }
             }
         })
@@ -802,6 +945,7 @@ pub fn run() {
             get_config,
             save_config,
             save_provider_config,
+            regenerate_mcp_path,
             get_pi_capabilities,
             get_cf_hostnames,
             discover_cf_configs,
@@ -829,11 +973,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { .. } = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } => {
             let state = app_handle.state::<QuitState>();
             state.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        tauri::RunEvent::Exit => {
+            let runtime = app_handle.state::<runtime::RuntimeManager>();
+            let _ = tauri::async_runtime::block_on(runtime.stop(app_handle));
+        }
+        _ => {}
     });
 }
 
@@ -841,9 +990,11 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_listen_addresses_enumeration() {
-        let addresses = get_listen_addresses();
+    #[tokio::test]
+    async fn test_listen_addresses_enumeration() {
+        let addresses = get_listen_addresses()
+            .await
+            .expect("listen addresses enumeration");
         println!("Enumerated listen addresses ({}):", addresses.len());
         for addr in &addresses {
             println!(
@@ -853,5 +1004,43 @@ mod tests {
         }
         assert!(addresses.iter().any(|a| a.address == "127.0.0.1"));
         assert!(addresses.iter().any(|a| a.address == "0.0.0.0"));
+    }
+
+    #[test]
+    fn oauth_client_secret_config_storage_and_frontend_stripping() {
+        let mut cfg = json!({
+            "tunnelMode": "cloudflare-named",
+            "oauthClientId": "gemini-client",
+            "providerConfigs": {}
+        });
+
+        apply_oauth_client_secret_update(&mut cfg, &json!({"oauthClientSecret": "super-secret"}));
+        assert_eq!(
+            cfg.get("oauthClientSecret").and_then(Value::as_str),
+            Some("super-secret")
+        );
+
+        let frontend = config_for_frontend(&cfg, None);
+        assert_eq!(
+            frontend.get("oauthClientSecret").and_then(Value::as_str),
+            Some("super-secret")
+        );
+        assert_eq!(frontend["oauthClientSecretConfigured"], Value::Bool(true));
+
+        // Empty update preserves existing stored secret
+        apply_oauth_client_secret_update(&mut cfg, &json!({"oauthClientSecret": ""}));
+        assert_eq!(
+            cfg.get("oauthClientSecret").and_then(Value::as_str),
+            Some("super-secret")
+        );
+
+        // Explicit clear removes secret from config
+        apply_oauth_client_secret_update(&mut cfg, &json!({"clearOauthClientSecret": true}));
+        assert!(cfg.get("oauthClientSecret").is_none());
+        let frontend_after_clear = config_for_frontend(&cfg, None);
+        assert_eq!(
+            frontend_after_clear["oauthClientSecretConfigured"],
+            Value::Bool(false)
+        );
     }
 }

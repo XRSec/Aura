@@ -1,16 +1,25 @@
 use crate::{config, pi::PiBridge, security, skills};
 use axum::{
     extract::{Form, Json, Query, State},
-    http::{header, HeaderValue, Request, StatusCode},
+    http::{
+        header::{self, HeaderName},
+        HeaderMap, HeaderValue, Method, Request, StatusCode,
+    },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use rmcp::{
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo, Tool},
+    model::{
+        CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo, Tool,
+        ToolAnnotations,
+    },
     schemars, tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -21,30 +30,40 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, Mutex, RwLock},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 use uuid::Uuid;
 
 const CHATGPT_CALLBACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
-const CHATGPT_CALLBACK_PREFIX: &str = "https://chatgpt.com/connector/oauth/";
-const KEYRING_SERVICE: &str = "fun.xrsec.aura";
-const KEYRING_ACCOUNT: &str = "admin-password";
+const GEMINI_REDIRECT_HOSTS: [&str; 3] = [
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+];
+const VERTEX_REDIRECT_HOST: &str = "vertexaisearch.cloud.google.com";
+const VERTEX_REDIRECT_PATH: &str = "/oauth-redirect";
+const REFRESH_TOKEN_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+const SHELL_OUTPUT_CAP_BYTES: usize = 512 * 1024;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -161,30 +180,79 @@ fn safe_text(value: &str) -> String {
 }
 
 fn valid_redirect_uri(value: &str) -> bool {
-    value == CHATGPT_CALLBACK || value.starts_with(CHATGPT_CALLBACK_PREFIX)
+    let Ok(parsed) = Url::parse(value.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|host| host.to_ascii_lowercase()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => {
+            if parsed.port().is_some() {
+                return false;
+            }
+            if host == "chatgpt.com" {
+                let canonical = parsed.as_str();
+                canonical == CHATGPT_CALLBACK || parsed.path().starts_with("/connector/oauth/")
+            } else if GEMINI_REDIRECT_HOSTS.contains(&host.as_str()) {
+                parsed.path().starts_with('/')
+            } else if host == VERTEX_REDIRECT_HOST {
+                parsed.path() == VERTEX_REDIRECT_PATH
+                    || parsed.path().starts_with("/oauth-redirect/")
+            } else {
+                false
+            }
+        }
+        "http" => matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"),
+        _ => false,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn constant_time_secret_match(expected: &str, actual: &str) -> bool {
+    let expected_hash = Sha256::digest(expected.as_bytes());
+    let actual_hash = Sha256::digest(actual.as_bytes());
+    constant_time_eq(expected_hash.as_slice(), actual_hash.as_slice())
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn verify_pkce(verifier: &str, challenge: &str) -> bool {
     if verifier.is_empty() || challenge.is_empty() {
         return false;
     }
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) == challenge
-}
-
-fn keyring_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).map_err(|error| error.to_string())
+    let derived = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    constant_time_eq(derived.as_bytes(), challenge.as_bytes())
 }
 
 pub fn save_admin_secret(secret: &str) -> Result<(), String> {
     if secret.is_empty() {
         return Err("Admin password cannot be empty.".into());
     }
-    keyring_entry()?
-        .set_password(secret)
-        .map_err(|error| error.to_string())?;
     let mut cfg = config::load();
     if let Some(root) = cfg.as_object_mut() {
-        root.insert("adminSecret".into(), Value::String("keyring".into()));
+        root.insert("adminSecret".into(), Value::String(secret.to_string()));
     }
     config::write(&cfg).map_err(|error| error.to_string())
 }
@@ -192,18 +260,24 @@ pub fn save_admin_secret(secret: &str) -> Result<(), String> {
 fn verify_admin_secret(configured: Option<&str>, input: &str) -> bool {
     #[cfg(test)]
     if let Some(expected) = configured.and_then(|value| value.strip_prefix("test:")) {
-        return input == expected;
+        return constant_time_secret_match(expected, input);
     }
 
     match configured.map(str::trim).filter(|value| !value.is_empty()) {
-        None => false,
-        Some("keyring") => keyring_entry()
-            .and_then(|entry| entry.get_password().map_err(|error| error.to_string()))
-            .map(|stored| stored == input)
-            .unwrap_or(false),
-        // Electron safeStorage blobs cannot be decrypted by the Tauri runtime.
-        // Fail closed until the user explicitly stores a new password in the OS keyring.
-        Some(_) => false,
+        None | Some("keyring") => false,
+        Some(stored) => constant_time_secret_match(stored, input),
+    }
+}
+
+fn verify_oauth_client_secret(configured: Option<&str>, input: &str) -> bool {
+    #[cfg(test)]
+    if let Some(expected) = configured.and_then(|value| value.strip_prefix("test:")) {
+        return constant_time_secret_match(expected, input);
+    }
+
+    match configured.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("keyring") => false,
+        Some(stored) => constant_time_secret_match(stored, input),
     }
 }
 
@@ -249,12 +323,18 @@ fn format_token_duration(seconds: u64) -> String {
     }
 }
 
+fn default_auth_method() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TokenRecord {
     #[serde(rename = "type")]
     kind: String,
     #[serde(rename = "clientId")]
     client_id: String,
+    #[serde(rename = "tokenFamily", default)]
+    token_family: Option<String>,
     #[serde(rename = "expiresAt", default)]
     expires_at: Option<u64>,
     #[serde(rename = "issuedAt", default)]
@@ -270,6 +350,10 @@ struct ClientRecord {
     client_name: String,
     #[serde(default)]
     redirect_uris: Vec<String>,
+    #[serde(default = "default_auth_method")]
+    token_endpoint_auth_method: String,
+    #[serde(default)]
+    client_secret_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +440,14 @@ impl AuthStore {
     }
 
     async fn issue_tokens(&self, client_id: &str) -> Result<Value, String> {
+        self.issue_tokens_for_family(client_id, None).await
+    }
+
+    async fn issue_tokens_for_family(
+        &self,
+        client_id: &str,
+        token_family: Option<String>,
+    ) -> Result<Value, String> {
         let access_token = format!(
             "mcp_at_{}{}",
             Uuid::new_v4().simple(),
@@ -366,10 +458,14 @@ impl AuthStore {
             Uuid::new_v4().simple(),
             Uuid::new_v4().simple()
         );
+        let token_family = token_family.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let expires_in = token_validity_seconds();
+        let refresh_ttl_seconds = expires_in.max(REFRESH_TOKEN_TTL_SECONDS);
         let issued_at = now_ms();
         let expires_at = issued_at + expires_in * 1000;
+        let refresh_expires_at = issued_at + refresh_ttl_seconds * 1000;
         let duration = format_token_duration(expires_in);
+        let refresh_duration = format_token_duration(refresh_ttl_seconds);
         {
             let mut data = self.data.write().await;
             data.tokens.insert(
@@ -377,6 +473,7 @@ impl AuthStore {
                 TokenRecord {
                     kind: "access".into(),
                     client_id: client_id.into(),
+                    token_family: Some(token_family.clone()),
                     expires_at: Some(expires_at),
                     issued_at: Some(issued_at),
                     duration: Some(duration.clone()),
@@ -387,9 +484,10 @@ impl AuthStore {
                 TokenRecord {
                     kind: "refresh".into(),
                     client_id: client_id.into(),
-                    expires_at: Some(expires_at),
+                    token_family: Some(token_family),
+                    expires_at: Some(refresh_expires_at),
                     issued_at: Some(issued_at),
-                    duration: Some(duration),
+                    duration: Some(refresh_duration),
                 },
             );
         }
@@ -398,7 +496,8 @@ impl AuthStore {
             "access_token": access_token,
             "token_type": "Bearer",
             "expires_in": expires_in,
-            "refresh_token": refresh_token
+            "refresh_token": refresh_token,
+            "scope": "mcp"
         }))
     }
 
@@ -432,16 +531,19 @@ impl AuthStore {
     pub async fn revoke(&self, token: &str) -> bool {
         let deleted = {
             let mut data = self.data.write().await;
-            let Some(client_id) = data
-                .tokens
-                .get(token)
-                .map(|record| record.client_id.clone())
-            else {
+            let Some(record) = data.tokens.get(token).cloned() else {
                 return false;
             };
             let before = data.tokens.len();
-            data.tokens
-                .retain(|_, record| record.client_id != client_id);
+            if let Some(family) = record.token_family {
+                data.tokens.retain(|key, item| {
+                    key != token && item.token_family.as_deref() != Some(family.as_str())
+                });
+            } else {
+                data.tokens.retain(|_, item| {
+                    item.token_family.is_some() || item.client_id != record.client_id
+                });
+            }
             data.tokens.len() != before
         };
         if deleted {
@@ -455,8 +557,24 @@ impl AuthStore {
 struct WebState {
     auth: Arc<AuthStore>,
     mode: String,
-    resource_url: String,
+    resource_url: Arc<std::sync::RwLock<String>>,
     admin_secret_marker: Option<String>,
+    oauth_client_id: Option<String>,
+    oauth_client_secret_marker: Option<String>,
+}
+
+impl WebState {
+    fn set_resource_url(&self, base_url: &str, mcp_path: &str) {
+        let base = base_url.trim().trim_end_matches('/');
+        let full = if base.ends_with(mcp_path) {
+            base.to_string()
+        } else {
+            format!("{base}{mcp_path}")
+        };
+        if let Ok(mut guard) = self.resource_url.write() {
+            *guard = full;
+        }
+    }
 }
 
 fn resource_url_from_config(config: &Value, mcp_path: &str) -> String {
@@ -472,8 +590,12 @@ fn resource_url_from_config(config: &Value, mcp_path: &str) -> String {
     }
 }
 
-fn resource_url(state: &WebState) -> &str {
-    &state.resource_url
+fn resource_url(state: &WebState) -> String {
+    state
+        .resource_url
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
 }
 
 fn authorization_metadata(state: &WebState) -> Value {
@@ -485,17 +607,37 @@ fn authorization_metadata(state: &WebState) -> Value {
         "registration_endpoint": format!("{issuer}/oauth/register"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["mcp"],
-        "client_id_metadata_document_supported": true
+        "authorization_response_iss_parameter_supported": true,
+        "client_id_metadata_document_supported": false
     })
+}
+
+fn protected_resource_metadata_url(resource: &str) -> String {
+    if let Ok(parsed) = Url::parse(resource.trim()) {
+        if parsed.host_str().is_some() {
+            let origin = parsed.origin().ascii_serialization();
+            let path = parsed.path().trim_end_matches('/');
+            return if path.is_empty() {
+                format!("{origin}/.well-known/oauth-protected-resource")
+            } else {
+                format!("{origin}/.well-known/oauth-protected-resource{path}")
+            };
+        }
+    }
+    format!(
+        "{}/.well-known/oauth-protected-resource",
+        resource.trim_end_matches('/')
+    )
 }
 
 fn protected_metadata(state: &WebState) -> Value {
     let resource = resource_url(state);
     json!({
         "resource": resource,
+        "resource_name": "Aura",
         "authorization_servers": [resource],
         "scopes_supported": ["mcp"],
         "bearer_methods_supported": ["header"]
@@ -529,24 +671,44 @@ async fn register_client(State(state): State<Arc<WebState>>, Json(body): Json<Va
         )
             .into_response();
     }
-    if body
-        .get("token_endpoint_auth_method")
-        .and_then(Value::as_str)
-        .is_some_and(|method| method != "none")
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error":"invalid_client_metadata"})),
-        )
-            .into_response();
-    }
+    let auth_method = match body.get("token_endpoint_auth_method") {
+        None | Some(Value::Null) => "none",
+        Some(Value::String(method))
+            if matches!(
+                method.as_str(),
+                "none" | "client_secret_post" | "client_secret_basic"
+            ) =>
+        {
+            method.as_str()
+        }
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_client_metadata"})),
+            )
+                .into_response();
+        }
+    };
 
     let client_id = format!("{}", Uuid::new_v4().simple());
     let client_name = body
         .get("client_name")
         .and_then(Value::as_str)
-        .unwrap_or("ChatGPT")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("MCP Client")
         .to_string();
+    let issued_secret = if auth_method == "none" {
+        None
+    } else {
+        Some(format!(
+            "mcp_cs_{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        ))
+    };
+    let secret_hash = issued_secret.as_deref().map(sha256_hex);
+
     {
         let mut data = state.auth.data.write().await;
         data.clients.insert(
@@ -555,29 +717,33 @@ async fn register_client(State(state): State<Arc<WebState>>, Json(body): Json<Va
                 client_id: client_id.clone(),
                 client_name: client_name.clone(),
                 redirect_uris: redirects.clone(),
+                token_endpoint_auth_method: auth_method.to_string(),
+                client_secret_hash: secret_hash,
             },
         );
     }
     let _ = state.auth.persist().await;
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "client_id": client_id,
-            "client_name": client_name,
-            "redirect_uris": redirects,
-            "token_endpoint_auth_method": "none",
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"]
-        })),
-    )
-        .into_response()
+    let mut payload = json!({
+        "client_id": client_id,
+        "client_name": client_name,
+        "redirect_uris": redirects,
+        "token_endpoint_auth_method": auth_method,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"]
+    });
+    if let (Some(secret), Some(obj)) = (issued_secret, payload.as_object_mut()) {
+        obj.insert("client_secret".into(), Value::String(secret));
+        obj.insert("client_secret_expires_at".into(), json!(0));
+    }
+    (StatusCode::CREATED, Json(payload)).into_response()
 }
 
 fn auth_html(values: &HashMap<String, String>, error: &str) -> String {
     let client_id = values
         .get("client_id")
         .map(String::as_str)
-        .unwrap_or("ChatGPT");
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("MCP Client");
     let redirect_uri = values
         .get("redirect_uri")
         .map(String::as_str)
@@ -586,23 +752,28 @@ fn auth_html(values: &HashMap<String, String>, error: &str) -> String {
         .get("code_challenge")
         .map(String::as_str)
         .unwrap_or_default();
-    let state = values.get("state").map(String::as_str).unwrap_or_default();
+    let state_input = values
+        .get("state")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("<input type=\"hidden\" name=\"state\" value=\"{}\">", safe_text(value)))
+        .unwrap_or_default();
     let error_html = if error.is_empty() {
         String::new()
     } else {
         format!("<div class=\"error\">{}</div>", safe_text(error))
     };
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Aura</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0d0d0f;color:#f4f4f5;min-height:100vh;display:grid;place-items:center;margin:0}}main{{width:min(390px,calc(100% - 40px));background:#18181bcc;border:1px solid #ffffff14;border-radius:12px;padding:28px}}h1{{font-size:19px}}p,label{{color:#a1a1aa;font-size:13px}}input{{box-sizing:border-box;width:100%;height:42px;background:#ffffff0a;border:1px solid #ffffff18;border-radius:9px;color:#fff;padding:0 12px;margin:8px 0 18px}}button{{width:100%;height:42px;border:0;border-radius:9px;background:#339cff;color:#fff;font-weight:600}}.error{{color:#fca5a5;background:#ef44441f;border:1px solid #ef444447;padding:10px;border-radius:8px;margin:12px 0}}</style></head><body><main><h1>Authorize Aura MCP</h1><p>Client <strong>{client}</strong> is requesting access to Aura tools on this computer.</p>{error}<form method="post"><input type="hidden" name="client_id" value="{client}"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="S256"><input type="hidden" name="response_type" value="code"><input type="hidden" name="state" value="{state}"><label>Admin Password</label><input name="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Approve Access</button></form></main></body></html>"#,
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Aura</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0d0d0f;color:#f4f4f5;min-height:100vh;display:grid;place-items:center;margin:0}}main{{width:min(390px,calc(100% - 40px));background:#18181bcc;border:1px solid #ffffff14;border-radius:12px;padding:28px}}h1{{font-size:19px}}p,label{{color:#a1a1aa;font-size:13px}}input{{box-sizing:border-box;width:100%;height:42px;background:#ffffff0a;border:1px solid #ffffff18;border-radius:9px;color:#fff;padding:0 12px;margin:8px 0 18px}}button{{width:100%;height:42px;border:0;border-radius:9px;background:#339cff;color:#fff;font-weight:600}}.error{{color:#fca5a5;background:#ef44441f;border:1px solid #ef444447;padding:10px;border-radius:8px;margin:12px 0}}</style></head><body><main><h1>Authorize Aura</h1><p>Client <strong>{client}</strong> is requesting access to Aura tools on this computer.</p>{error}<form method="post"><input type="hidden" name="client_id" value="{client}"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="S256"><input type="hidden" name="response_type" value="code">{state_input}<label>Admin Password</label><input name="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Approve Access</button></form></main></body></html>"#,
         client = safe_text(client_id),
         redirect = safe_text(redirect_uri),
         challenge = safe_text(challenge),
-        state = safe_text(state),
+        state_input = state_input,
         error = error_html
     )
 }
 
-fn valid_auth_request(values: &HashMap<String, String>) -> bool {
+async fn valid_auth_request(state: &WebState, values: &HashMap<String, String>) -> bool {
     let redirect = values
         .get("redirect_uri")
         .map(String::as_str)
@@ -611,7 +782,7 @@ fn valid_auth_request(values: &HashMap<String, String>) -> bool {
         .get("code_challenge")
         .map(String::as_str)
         .unwrap_or_default();
-    valid_redirect_uri(redirect)
+    if !(valid_redirect_uri(redirect)
         && !challenge.is_empty()
         && values
             .get("code_challenge_method")
@@ -622,17 +793,40 @@ fn valid_auth_request(values: &HashMap<String, String>) -> bool {
             .get("response_type")
             .map(String::as_str)
             .unwrap_or("code")
-            == "code"
+            == "code")
+    {
+        return false;
+    }
+
+    let client_id = values
+        .get("client_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if client_id.is_empty() {
+        return false;
+    }
+
+    if state.oauth_client_id.as_deref() == Some(client_id) {
+        return true;
+    }
+
+    let data = state.auth.data.read().await;
+    if let Some(client) = data.clients.get(client_id) {
+        return client.redirect_uris.iter().any(|uri| uri == redirect);
+    }
+
+    state.oauth_client_id.is_none()
 }
 
 async fn authorize_get(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Query(values): Query<HashMap<String, String>>,
 ) -> Response {
-    if !valid_auth_request(&values) {
+    if !valid_auth_request(&state, &values).await {
         return (
             StatusCode::BAD_REQUEST,
-            "Invalid OAuth request. Reconnect from ChatGPT.",
+            "Invalid OAuth request. Reconnect from your MCP Client.",
         )
             .into_response();
     }
@@ -643,10 +837,10 @@ async fn authorize_post(
     State(state): State<Arc<WebState>>,
     Form(values): Form<HashMap<String, String>>,
 ) -> Response {
-    if !valid_auth_request(&values) {
+    if !valid_auth_request(&state, &values).await {
         return (
             StatusCode::BAD_REQUEST,
-            "Invalid OAuth request. Reconnect from ChatGPT.",
+            "Invalid OAuth request. Reconnect from your MCP Client.",
         )
             .into_response();
     }
@@ -665,10 +859,17 @@ async fn authorize_post(
             .into_response();
     }
     let code = Uuid::new_v4().to_string();
-    let client_id = values.get("client_id").cloned().unwrap_or_default();
+    let client_id = values
+        .get("client_id")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
     let redirect_uri = values.get("redirect_uri").cloned().unwrap_or_default();
     let code_challenge = values.get("code_challenge").cloned().unwrap_or_default();
-    let oauth_state = values.get("state").cloned();
+    let oauth_state = values
+        .get("state")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
     state.auth.data.write().await.codes.insert(
         code.clone(),
         AuthCode {
@@ -685,13 +886,202 @@ async fn authorize_post(
     if let Some(value) = oauth_state {
         redirect.query_pairs_mut().append_pair("state", &value);
     }
+    redirect
+        .query_pairs_mut()
+        .append_pair("iss", &resource_url(&state));
     Redirect::to(redirect.as_str()).into_response()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientAuthMethod {
+    None,
+    Post,
+    Basic,
+}
+
+struct ParsedClientAuth {
+    method: ClientAuthMethod,
+    client_id: String,
+    client_secret: Option<String>,
+}
+
+fn decode_form_component(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'+' => {
+                out.push(b' ');
+                idx += 1;
+            }
+            b'%' => {
+                if idx + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hex = std::str::from_utf8(&bytes[idx + 1..idx + 3]).map_err(|_| ())?;
+                let value = u8::from_str_radix(hex, 16).map_err(|_| ())?;
+                out.push(value);
+                idx += 3;
+            }
+            byte => {
+                out.push(byte);
+                idx += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn invalid_client_response(used_basic: bool) -> Response {
+    let mut response = (
+        if used_basic {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::BAD_REQUEST
+        },
+        Json(json!({"error":"invalid_client"})),
+    )
+        .into_response();
+    if used_basic {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Aura\""),
+        );
+    }
+    response
+}
+
+fn parse_client_auth(
+    headers: &HeaderMap,
+    body: &HashMap<String, String>,
+) -> Result<ParsedClientAuth, bool> {
+    let body_client_id = body
+        .get("client_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let body_client_secret = body
+        .get("client_secret")
+        .filter(|s| !s.is_empty())
+        .cloned();
+
+    if let Some(auth_header) = headers.get(header::AUTHORIZATION) {
+        let auth_str = auth_header.to_str().map_err(|_| true)?;
+        let (scheme, encoded) = auth_str.trim().split_once(char::is_whitespace).ok_or(true)?;
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return Err(false);
+        }
+        let encoded = encoded.trim();
+        let decoded = STANDARD
+            .decode(encoded)
+            .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+            .map_err(|_| true)?;
+        let decoded_str = String::from_utf8(decoded).map_err(|_| true)?;
+        let (raw_id, raw_secret) = decoded_str.split_once(':').ok_or(true)?;
+        let client_id = decode_form_component(raw_id).map_err(|_| true)?;
+        let client_secret = decode_form_component(raw_secret).map_err(|_| true)?;
+        if client_id.is_empty() || body_client_secret.is_some() {
+            return Err(true);
+        }
+        if let Some(form_id) = body_client_id {
+            if form_id != client_id {
+                return Err(true);
+            }
+        }
+        return Ok(ParsedClientAuth {
+            method: ClientAuthMethod::Basic,
+            client_id,
+            client_secret: Some(client_secret),
+        });
+    }
+
+    Ok(ParsedClientAuth {
+        method: if body_client_secret.is_some() {
+            ClientAuthMethod::Post
+        } else {
+            ClientAuthMethod::None
+        },
+        client_id: body_client_id.unwrap_or_default(),
+        client_secret: body_client_secret,
+    })
+}
+
+async fn authenticate_client(state: &WebState, auth: &ParsedClientAuth) -> bool {
+    if auth.client_id.is_empty() {
+        return false;
+    }
+
+    if state.oauth_client_id.as_deref() == Some(auth.client_id.as_str()) {
+        if state.oauth_client_secret_marker.is_some() {
+            return matches!(auth.method, ClientAuthMethod::Basic | ClientAuthMethod::Post)
+                && auth
+                    .client_secret
+                    .as_deref()
+                    .is_some_and(|secret| {
+                        verify_oauth_client_secret(
+                            state.oauth_client_secret_marker.as_deref(),
+                            secret,
+                        )
+                    });
+        }
+        return auth.method == ClientAuthMethod::None && auth.client_secret.is_none();
+    }
+
+    let client = {
+        let data = state.auth.data.read().await;
+        data.clients.get(&auth.client_id).cloned()
+    };
+
+    if let Some(client) = client {
+        return match client.token_endpoint_auth_method.as_str() {
+            "none" => auth.method == ClientAuthMethod::None && auth.client_secret.is_none(),
+            "client_secret_post" => {
+                auth.method == ClientAuthMethod::Post
+                    && match (
+                        client.client_secret_hash.as_deref(),
+                        auth.client_secret.as_deref(),
+                    ) {
+                        (Some(expected_hash), Some(secret)) => {
+                            let actual_hash = sha256_hex(secret);
+                            constant_time_eq(expected_hash.as_bytes(), actual_hash.as_bytes())
+                        }
+                        _ => false,
+                    }
+            }
+            "client_secret_basic" => {
+                auth.method == ClientAuthMethod::Basic
+                    && match (
+                        client.client_secret_hash.as_deref(),
+                        auth.client_secret.as_deref(),
+                    ) {
+                        (Some(expected_hash), Some(secret)) => {
+                            let actual_hash = sha256_hex(secret);
+                            constant_time_eq(expected_hash.as_bytes(), actual_hash.as_bytes())
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+    }
+
+    if state.oauth_client_id.is_some() {
+        return false;
+    }
+    auth.method == ClientAuthMethod::None && auth.client_secret.is_none()
 }
 
 async fn token_exchange(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Form(body): Form<HashMap<String, String>>,
 ) -> Response {
+    let client_auth = match parse_client_auth(&headers, &body) {
+        Ok(auth) => auth,
+        Err(used_basic) => return invalid_client_response(used_basic),
+    };
+    let used_basic = client_auth.method == ClientAuthMethod::Basic;
+
     let grant_type = body
         .get("grant_type")
         .map(String::as_str)
@@ -701,27 +1091,64 @@ async fn token_exchange(
             .get("refresh_token")
             .map(String::as_str)
             .unwrap_or_default();
-        let client_id = {
-            let mut data = state.auth.data.write().await;
-            let client_id = data.tokens.get(refresh).and_then(|entry| {
+        if !client_auth.client_id.is_empty() && !authenticate_client(&state, &client_auth).await {
+            return invalid_client_response(used_basic);
+        }
+        let existing = {
+            let data = state.auth.data.read().await;
+            data.tokens.get(refresh).and_then(|entry| {
                 (entry.kind == "refresh"
                     && entry.expires_at.is_some_and(|expiry| expiry > now_ms()))
-                .then(|| entry.client_id.clone())
-            });
-            if client_id.is_some() {
-                data.tokens.remove(refresh);
-            }
-            client_id
+                .then(|| (entry.client_id.clone(), entry.token_family.clone()))
+            })
         };
-        let Some(client_id) = client_id else {
+        let Some((record_client_id, token_family)) = existing else {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error":"invalid_grant"})),
             )
                 .into_response();
         };
-        return match state.auth.issue_tokens(&client_id).await {
-            Ok(tokens) => Json(tokens).into_response(),
+        if !client_auth.client_id.is_empty() && client_auth.client_id != record_client_id {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_grant"})),
+            )
+                .into_response();
+        }
+        if client_auth.client_id.is_empty() {
+            let implied_auth = ParsedClientAuth {
+                method: client_auth.method,
+                client_id: record_client_id.clone(),
+                client_secret: client_auth.client_secret.clone(),
+            };
+            if !authenticate_client(&state, &implied_auth).await {
+                return invalid_client_response(used_basic);
+            }
+        }
+        {
+            let mut data = state.auth.data.write().await;
+            if data.tokens.remove(refresh).is_none() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"invalid_grant"})),
+                )
+                    .into_response();
+            }
+        }
+        return match state
+            .auth
+            .issue_tokens_for_family(&record_client_id, token_family)
+            .await
+        {
+            Ok(tokens) => (
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::PRAGMA, "no-cache"),
+                ],
+                Json(tokens),
+            )
+                .into_response(),
             Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
         };
     }
@@ -731,6 +1158,10 @@ async fn token_exchange(
             Json(json!({"error":"unsupported_grant_type"})),
         )
             .into_response();
+    }
+
+    if !authenticate_client(&state, &client_auth).await {
+        return invalid_client_response(used_basic);
     }
 
     let code = body.get("code").map(String::as_str).unwrap_or_default();
@@ -743,7 +1174,7 @@ async fn token_exchange(
             .into_response();
     };
     let valid = stored.expires_at > now_ms()
-        && stored.client_id == body.get("client_id").cloned().unwrap_or_default()
+        && stored.client_id == client_auth.client_id
         && stored.redirect_uri == body.get("redirect_uri").cloned().unwrap_or_default()
         && verify_pkce(
             body.get("code_verifier")
@@ -759,8 +1190,25 @@ async fn token_exchange(
             .into_response();
     }
     match state.auth.issue_tokens(&stored.client_id).await {
-        Ok(tokens) => Json(tokens).into_response(),
+        Ok(tokens) => (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::PRAGMA, "no-cache"),
+            ],
+            Json(tokens),
+        )
+            .into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+    }
+}
+
+fn extract_bearer_token(header_value: &str) -> Option<&str> {
+    let (scheme, token) = header_value.trim().split_once(char::is_whitespace)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let token = token.trim();
+        (!token.is_empty()).then_some(token)
+    } else {
+        None
     }
 }
 
@@ -776,22 +1224,40 @@ async fn authorize_mcp(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(extract_bearer_token)
         .unwrap_or_default();
     if state.auth.access_token_valid(token).await {
         return next.run(request).await;
     }
 
-    let metadata = format!(
-        "{}/.well-known/oauth-protected-resource",
-        resource_url(&state)
-    );
+    if state.mode == "cloudflare-quick" {
+        let host_ok = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| {
+                let host = raw
+                    .trim()
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                is_loopback_origin_host(&host) || host.ends_with(".trycloudflare.com")
+            })
+            .unwrap_or(false);
+        if !host_ok {
+            return (StatusCode::FORBIDDEN, "Invalid Host header").into_response();
+        }
+    }
+    let metadata = protected_resource_metadata_url(&resource_url(&state));
     let mut response = (
         StatusCode::UNAUTHORIZED,
         Json(json!({"error":"unauthorized"})),
     )
         .into_response();
-    if let Ok(value) = HeaderValue::from_str(&format!("Bearer resource_metadata=\"{metadata}\"")) {
+    if let Ok(value) =
+        HeaderValue::from_str(&format!("Bearer resource_metadata=\"{metadata}\", scope=\"mcp\""))
+    {
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, value);
@@ -889,6 +1355,90 @@ impl std::fmt::Debug for AuraMcpServer {
     }
 }
 
+fn sanitize_schema_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("$schema");
+            if matches!(
+                map.get("format").and_then(Value::as_str),
+                Some("uint32" | "uint64")
+            ) {
+                map.remove("format");
+            }
+            for child in map.values_mut() {
+                sanitize_schema_value(child);
+            }
+            if let Some(Value::Object(props)) = map.get_mut("properties") {
+                for prop_schema in props.values_mut() {
+                    if matches!(prop_schema, Value::Bool(true)) {
+                        *prop_schema = json!({"type": "object"});
+                    } else if let Value::Object(prop_map) = prop_schema {
+                        if prop_map.is_empty() {
+                            prop_map.insert("type".into(), Value::String("object".into()));
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_schema_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_schema_object(
+    schema: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut value = Value::Object(schema.clone());
+    sanitize_schema_value(&mut value);
+    match value {
+        Value::Object(map) => map,
+        _ => schema.clone(),
+    }
+}
+
+async fn read_bounded<R>(mut reader: R, limit: usize) -> (Vec<u8>, bool)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::with_capacity(limit.min(8192));
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let remaining = limit - buf.len();
+                    if n <= remaining {
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        buf.extend_from_slice(&chunk[..remaining]);
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (buf, truncated)
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
 impl AuraMcpServer {
     fn log_execution(
         &self,
@@ -904,10 +1454,16 @@ impl AuraMcpServer {
                 "timestamp": crate::runtime::now_ms(),
                 "mcpMethod": "tools/call",
                 "tool": tool,
-                "params": params,
+                "params": crate::http_logger::redact_sensitive_json(params),
                 "result": result,
-                "output": output.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
-                "error": error.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+                "output": output
+                    .map(|text| crate::http_logger::redact_sensitive_text(&text))
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
+                "error": error
+                    .map(|text| crate::http_logger::redact_sensitive_text(&text))
+                    .map(serde_json::Value::String)
+                    .unwrap_or(serde_json::Value::Null),
                 "duration": duration,
                 "http": crate::http_logger::current_http_context().unwrap_or(serde_json::Value::Null)
             });
@@ -915,6 +1471,18 @@ impl AuraMcpServer {
                 crate::runtime::emit_mcp_log(app, entry);
             }
         }
+    }
+
+    fn codemode_mode(&self) -> &str {
+        self.pi
+            .as_ref()
+            .map(|pi| pi.codemode_mode())
+            .unwrap_or_else(|| {
+                self.config
+                    .get("piCodemodeMode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("hybrid")
+            })
     }
 
     fn new(app: Option<tauri::AppHandle>, config: Value, pi: Option<Arc<PiBridge>>) -> Self {
@@ -946,41 +1514,51 @@ impl AuraMcpServer {
         }
         if pi.is_none() {
             tool_router.disable_route("request_capabilities".to_string());
+            tool_router.disable_route("describe_pi_tool".to_string());
+            tool_router.disable_route("execute_pi_tool".to_string());
         } else if let Some(bridge) = pi.as_ref() {
-            if bridge.allowed_tool_count() == 0 {
+            if bridge.codemode_mode() == "only" && bridge.codemode_tool().is_some() {
+                tool_router.disable_route("request_capabilities".to_string());
                 tool_router.disable_route("describe_pi_tool".to_string());
                 tool_router.disable_route("execute_pi_tool".to_string());
-            }
-            let catalog = bridge
-                .tools
-                .iter()
-                .filter(|tool| bridge.allowed_tool(&tool.name).is_some())
-                .map(|tool| {
-                    let one_line = tool
-                        .description
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let mut description = one_line.chars().take(120).collect::<String>();
-                    if one_line.chars().count() > 120 {
-                        description.push('…');
-                    }
-                    if description.is_empty() {
-                        format!("- {}", tool.name)
-                    } else {
-                        format!("- {}: {}", tool.name, description)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(route) = tool_router.map.get_mut("request_capabilities") {
-                route.attr.description = Some(
-                    format!(
-                        "Enable selected Pi tools or load Pi Skills on demand. Pi tools selected in Aura Settings are allowed but start inactive; successfully requested tools remain active for the current Pi session. Request only exact names that are missing from the current tool list.\n\nAllowed Pi tools:\n{}",
-                        if catalog.is_empty() { "(none)" } else { &catalog }
-                    )
-                    .into(),
-                );
+            } else {
+                if bridge.allowed_tool_count() == 0 {
+                    tool_router.disable_route("describe_pi_tool".to_string());
+                    tool_router.disable_route("execute_pi_tool".to_string());
+                }
+                let catalog = bridge
+                    .tools
+                    .iter()
+                    .filter(|tool| {
+                        tool.name != "codemode" && bridge.allowed_tool(&tool.name).is_some()
+                    })
+                    .map(|tool| {
+                        let one_line = tool
+                            .description
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let mut description = one_line.chars().take(120).collect::<String>();
+                        if one_line.chars().count() > 120 {
+                            description.push('…');
+                        }
+                        if description.is_empty() {
+                            format!("- {}", tool.name)
+                        } else {
+                            format!("- {}: {}", tool.name, description)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(route) = tool_router.map.get_mut("request_capabilities") {
+                    route.attr.description = Some(
+                        format!(
+                            "Enable selected Pi tools or load Pi Skills on demand. Pi tools selected in Aura Settings are allowed but start inactive; successfully requested tools remain active for the current Pi session. Request only exact names that are missing from the current tool list.\n\nAllowed Pi tools:\n{}",
+                            if catalog.is_empty() { "(none)" } else { &catalog }
+                        )
+                        .into(),
+                    );
+                }
             }
         }
 
@@ -1027,6 +1605,42 @@ impl AuraMcpServer {
         }
     }
 
+    fn pi_tool_annotations(pi_tool: &crate::pi::PiTool) -> ToolAnnotations {
+        let read_only = matches!(
+            pi_tool.name.as_str(),
+            "read"
+                | "grep"
+                | "find"
+                | "ls"
+                | "lsp_diagnostics"
+                | "lsp"
+                | "symbol_search"
+                | "ast_grep_search"
+                | "module_report"
+                | "git_status"
+                | "git_log"
+                | "git_diff"
+                | "web_search"
+                | "fetch_content"
+                | "get_search_content"
+                | "source_check"
+        );
+        let open_world = matches!(
+            pi_tool.category.as_str(),
+            "network" | "mcp" | "pi-model" | "external-model"
+        ) || matches!(
+            pi_tool.name.as_str(),
+            "bash" | "powershell" | "codemode" | "subagent" | "mcp" | "mcpScript"
+        );
+        let destructive = !read_only;
+        let idempotent = read_only || pi_tool.name == "write";
+        ToolAnnotations::with_title(&pi_tool.name)
+            .read_only(read_only)
+            .destructive(destructive)
+            .idempotent(idempotent)
+            .open_world(open_world)
+    }
+
     fn pi_tool_definition(bridge: &PiBridge, pi_tool: &crate::pi::PiTool) -> Tool {
         let description = format!(
             "{}\n\nSource: Pi {}{}",
@@ -1042,8 +1656,13 @@ impl AuraMcpServer {
                 " · Direct tool execution; no Pi agent turn."
             }
         );
-        let schema = pi_tool.parameters.as_object().cloned().unwrap_or_default();
+        let schema = pi_tool
+            .parameters
+            .as_object()
+            .map(sanitize_schema_object)
+            .unwrap_or_default();
         Tool::new(pi_tool.name.clone(), description, schema)
+            .with_annotations(Self::pi_tool_annotations(pi_tool))
     }
 
     async fn invoke_pi_tool(&self, name: &str, args: Value) -> CallToolResult {
@@ -1119,15 +1738,20 @@ impl AuraMcpServer {
 
 #[tool_router(router = tool_router)]
 impl AuraMcpServer {
-    #[tool(description = "Read a UTF-8 file inside Aura Filesystem Root.")]
-    async fn read_file(&self, Parameters(request): Parameters<ReadFileRequest>) -> String {
+    #[tool(
+        description = "Read a UTF-8 file inside Aura Filesystem Root.",
+        annotations(
+            title = "Read File",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_file(&self, Parameters(request): Parameters<ReadFileRequest>) -> CallToolResult {
         let started = std::time::Instant::now();
-        let result = match resolve_safe_path(self.fs_root(), &request.path)
-            .and_then(|path| fs::read_to_string(path).map_err(|error| error.to_string()))
-        {
-            Ok(content) => Ok(content),
-            Err(error) => Err(error),
-        };
+        let result = resolve_safe_path(self.fs_root(), &request.path)
+            .and_then(|path| fs::read_to_string(path).map_err(|error| error.to_string()));
         let duration = started.elapsed().as_millis() as u64;
         match result {
             Ok(content) => {
@@ -1139,7 +1763,7 @@ impl AuraMcpServer {
                     None,
                     duration,
                 );
-                content
+                CallToolResult::success(vec![ContentBlock::text(content)])
             }
             Err(error) => {
                 self.log_execution(
@@ -1150,13 +1774,25 @@ impl AuraMcpServer {
                     Some(error.clone()),
                     duration,
                 );
-                format!("Error: {error}")
+                CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
             }
         }
     }
 
-    #[tool(description = "Create or overwrite a UTF-8 file inside Aura Filesystem Root.")]
-    async fn write_file(&self, Parameters(request): Parameters<WriteFileRequest>) -> String {
+    #[tool(
+        description = "Create or overwrite a UTF-8 file inside Aura Filesystem Root.",
+        annotations(
+            title = "Write File",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn write_file(
+        &self,
+        Parameters(request): Parameters<WriteFileRequest>,
+    ) -> CallToolResult {
         let started = std::time::Instant::now();
         let params = serde_json::json!({
             "path": request.path,
@@ -1182,7 +1818,7 @@ impl AuraMcpServer {
                     None,
                     duration,
                 );
-                message
+                CallToolResult::success(vec![ContentBlock::text(message)])
             }
             Err(error) => {
                 self.log_execution(
@@ -1193,13 +1829,25 @@ impl AuraMcpServer {
                     Some(error.clone()),
                     duration,
                 );
-                format!("Error: {error}")
+                CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
             }
         }
     }
 
-    #[tool(description = "Execute a shell command under Aura Shell Policy.")]
-    async fn execute_shell(&self, Parameters(request): Parameters<ExecuteShellRequest>) -> String {
+    #[tool(
+        description = "Execute a shell command under Aura Shell Policy.",
+        annotations(
+            title = "Execute Shell Command",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn execute_shell(
+        &self,
+        Parameters(request): Parameters<ExecuteShellRequest>,
+    ) -> CallToolResult {
         let started = std::time::Instant::now();
         let command = request.command.trim().to_string();
         let policy = self
@@ -1238,7 +1886,7 @@ impl AuraMcpServer {
                 Some(error.clone()),
                 started.elapsed().as_millis() as u64,
             );
-            return format!("Error: {error}");
+            return CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))]);
         }
 
         #[cfg(target_os = "windows")]
@@ -1262,11 +1910,77 @@ impl AuraMcpServer {
             process.args(["-lc", &shell_command]);
             process
         };
-        process.current_dir(home_dir());
-        match process.output().await {
-            Ok(output) => {
-                let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr);
+        process
+            .current_dir(home_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = match process.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let error = error.to_string();
+                self.log_execution(
+                    "execute_shell",
+                    params,
+                    "Error",
+                    None,
+                    Some(error.clone()),
+                    started.elapsed().as_millis() as u64,
+                );
+                return CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))]);
+            }
+        };
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let execution = async {
+            tokio::join!(
+                async {
+                    match stdout_pipe {
+                        Some(pipe) => read_bounded(pipe, SHELL_OUTPUT_CAP_BYTES).await,
+                        None => (Vec::new(), false),
+                    }
+                },
+                async {
+                    match stderr_pipe {
+                        Some(pipe) => read_bounded(pipe, SHELL_OUTPUT_CAP_BYTES).await,
+                        None => (Vec::new(), false),
+                    }
+                },
+                child.wait(),
+            )
+        };
+
+        let ((stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), status_result) =
+            match tokio::time::timeout(SHELL_TIMEOUT, execution).await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let error = format!(
+                        "Shell command timed out after {} seconds.",
+                        SHELL_TIMEOUT.as_secs()
+                    );
+                    self.log_execution(
+                        "execute_shell",
+                        params,
+                        "Error",
+                        None,
+                        Some(error.clone()),
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Error: {error}"
+                    ))]);
+                }
+            };
+
+        match status_result {
+            Ok(status) => {
+                let mut text = String::from_utf8_lossy(&stdout_bytes).to_string();
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 if !stderr.trim().is_empty() {
                     if !text.is_empty() {
                         text.push('\n');
@@ -1274,9 +1988,17 @@ impl AuraMcpServer {
                     text.push_str("STDERR:\n");
                     text.push_str(&stderr);
                 }
-                let is_error = !output.status.success();
+                let truncated =
+                    stdout_truncated || stderr_truncated || text.len() > SHELL_OUTPUT_CAP_BYTES;
+                if text.len() > SHELL_OUTPUT_CAP_BYTES {
+                    text = truncate_utf8_bytes(&text, SHELL_OUTPUT_CAP_BYTES).to_string();
+                }
+                if truncated {
+                    text.push_str("\n... [Output truncated at 512KB limit]");
+                }
+                let is_error = !status.success();
                 if is_error {
-                    text.push_str(&format!("\nERROR: process exited with {}", output.status));
+                    text.push_str(&format!("\nERROR: process exited with {status}"));
                 }
                 let text = if text.trim().is_empty() {
                     "Command executed successfully with no output.".to_string()
@@ -1288,10 +2010,14 @@ impl AuraMcpServer {
                     params,
                     if is_error { "Error" } else { "Success" },
                     Some(bounded_log_text(&text)),
-                    is_error.then(|| format!("process exited with {}", output.status)),
+                    is_error.then(|| format!("process exited with {status}")),
                     started.elapsed().as_millis() as u64,
                 );
-                text
+                if is_error {
+                    CallToolResult::error(vec![ContentBlock::text(text)])
+                } else {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                }
             }
             Err(error) => {
                 let error = error.to_string();
@@ -1303,13 +2029,22 @@ impl AuraMcpServer {
                     Some(error.clone()),
                     started.elapsed().as_millis() as u64,
                 );
-                format!("Error: {error}")
+                CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
             }
         }
     }
 
-    #[tool(description = "List reusable Skills available to Aura.")]
-    async fn list_skills(&self) -> String {
+    #[tool(
+        description = "List reusable Skills available to Aura.",
+        annotations(
+            title = "List Skills",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_skills(&self) -> CallToolResult {
         let started = std::time::Instant::now();
         let output = if let Some(pi) = self.pi.as_ref() {
             if pi.skills.is_empty() {
@@ -1371,11 +2106,20 @@ impl AuraMcpServer {
             None,
             started.elapsed().as_millis() as u64,
         );
-        output
+        CallToolResult::success(vec![ContentBlock::text(output)])
     }
 
-    #[tool(description = "Read SKILL.md or another text file inside a selected Skill directory.")]
-    async fn read_skill(&self, Parameters(request): Parameters<ReadSkillRequest>) -> String {
+    #[tool(
+        description = "Read SKILL.md or another text file inside a selected Skill directory.",
+        annotations(
+            title = "Read Skill",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_skill(&self, Parameters(request): Parameters<ReadSkillRequest>) -> CallToolResult {
         let started = std::time::Instant::now();
         let params = serde_json::json!({"skill": request.skill, "path": request.path});
         let result = if let Some(pi) = self.pi.as_ref() {
@@ -1393,7 +2137,7 @@ impl AuraMcpServer {
                     None,
                     started.elapsed().as_millis() as u64,
                 );
-                content
+                CallToolResult::success(vec![ContentBlock::text(content)])
             }
             Err(error) => {
                 self.log_execution(
@@ -1404,7 +2148,7 @@ impl AuraMcpServer {
                     Some(error.clone()),
                     started.elapsed().as_millis() as u64,
                 );
-                format!("Error: {error}")
+                CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
             }
         }
     }
@@ -1446,7 +2190,14 @@ impl AuraMcpServer {
     }
 
     #[tool(
-        description = "Execute one active Pi tool through Aura's ChatGPT compatibility path. The tool must be selected in Aura Settings and activated with request_capabilities first. Aura still enforces the original Pi tool, Filesystem Root, and Shell Policy checks. Use describe_pi_tool to inspect its input schema."
+        description = "Execute one active Pi tool through Aura's ChatGPT compatibility path. The tool must be selected in Aura Settings and activated with request_capabilities first. Aura still enforces the original Pi tool, Filesystem Root, and Shell Policy checks. Use describe_pi_tool to inspect its input schema.",
+        annotations(
+            title = "Execute Pi Tool",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn execute_pi_tool(
         &self,
@@ -1482,7 +2233,14 @@ impl AuraMcpServer {
     }
 
     #[tool(
-        description = "Enable selected Pi tools or load Pi Skills on demand. Tools must be allowed in Aura Settings."
+        description = "Enable selected Pi tools or load Pi Skills on demand. Tools must be allowed in Aura Settings.",
+        annotations(
+            title = "Request Pi Capabilities",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn request_capabilities(
         &self,
@@ -1631,7 +2389,21 @@ impl ServerHandler for AuraMcpServer {
             }
 
             if let Some(pi) = self.pi.as_ref() {
-                if pi.allowed_tool(&name).is_some() {
+                if name == "codemode" {
+                    if pi.codemode_mode() == "off" || self.codemode_mode() == "off" {
+                        return Err(rmcp::ErrorData::invalid_params(
+                            "codemode is disabled",
+                            None,
+                        ));
+                    }
+                    if pi.codemode_tool().is_some() {
+                        let args = Value::Object(request.arguments.unwrap_or_default());
+                        return Ok(self.invoke_pi_tool(&name, args).await.into());
+                    }
+                }
+                if pi.allowed_tool(&name).is_some()
+                    && !(pi.codemode_mode() == "only" && pi.codemode_tool().is_some())
+                {
                     let args = Value::Object(request.arguments.unwrap_or_default());
                     return Ok(self.invoke_pi_tool(&name, args).await.into());
                 }
@@ -1651,14 +2423,31 @@ impl ServerHandler for AuraMcpServer {
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         let mut tools = self.tool_router.list_all();
+        for tool in &mut tools {
+            tool.input_schema = Arc::new(sanitize_schema_object(&tool.input_schema));
+        }
         if let Some(pi) = self.pi.as_ref() {
-            let active = pi.visible_tools().await.map_err(|error| {
-                rmcp::ErrorData::internal_error(
-                    format!("Unable to read active Pi tools: {error}"),
-                    None,
-                )
-            })?;
-            tools.extend(active.iter().map(|tool| Self::pi_tool_definition(pi, tool)));
+            let codemode_tool = pi.codemode_tool();
+            let codemode_only = pi.codemode_mode() == "only" && codemode_tool.is_some();
+            if let Some(codemode) = codemode_tool.as_ref() {
+                if self.codemode_mode() != "off" {
+                    tools.push(Self::pi_tool_definition(pi, codemode));
+                }
+            }
+            if !codemode_only {
+                let active = pi.visible_tools().await.map_err(|error| {
+                    rmcp::ErrorData::internal_error(
+                        format!("Unable to read active Pi tools: {error}"),
+                        None,
+                    )
+                })?;
+                tools.extend(
+                    active
+                        .iter()
+                        .filter(|tool| tool.name != "codemode")
+                        .map(|tool| Self::pi_tool_definition(pi, tool)),
+                );
+            }
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rmcp::model::ListToolsResult {
@@ -1672,10 +2461,22 @@ impl ServerHandler for AuraMcpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if let Some(tool) = self.tool_router.get(name) {
-            return Some(tool.clone());
+        if let Some(mut tool) = self.tool_router.get(name).cloned() {
+            tool.input_schema = Arc::new(sanitize_schema_object(&tool.input_schema));
+            return Some(tool);
         }
         let pi = self.pi.as_ref()?;
+        if name == "codemode" {
+            if self.codemode_mode() == "off" {
+                return None;
+            }
+            return pi
+                .codemode_tool()
+                .map(|tool| Self::pi_tool_definition(pi, &tool));
+        }
+        if pi.codemode_mode() == "only" && pi.codemode_tool().is_some() {
+            return None;
+        }
         pi.allowed_tool(name)
             .map(|tool| Self::pi_tool_definition(pi, &tool))
     }
@@ -1693,7 +2494,9 @@ impl ServerHandler for AuraMcpServer {
                 .enable_tool_list_changed()
                 .build(),
         )
-        .with_server_info(Implementation::new("Aura-MCP", "1.0.1"))
+        .with_server_info(
+            Implementation::new("Aura", env!("CARGO_PKG_VERSION")).with_title("Aura"),
+        )
         .with_instructions(instructions)
     }
 }
@@ -1711,6 +2514,7 @@ struct RuntimeInner {
 pub struct RuntimeManager {
     inner: Mutex<RuntimeInner>,
     pi_init: Mutex<()>,
+    debug_mode: Arc<AtomicBool>,
     pub auth: Arc<AuthStore>,
 }
 
@@ -1752,8 +2556,198 @@ fn build_allowed_hosts(effective: &Value) -> Vec<String> {
     hosts.into_iter().collect()
 }
 
+fn build_allowed_origins(effective: &Value) -> Vec<String> {
+    let mut origins = HashSet::new();
+    origins.insert("https://gemini.google.com".to_string());
+    origins.insert("https://chatgpt.com".to_string());
+    origins.insert("http://localhost".to_string());
+    origins.insert("https://localhost".to_string());
+    origins.insert("http://127.0.0.1".to_string());
+    origins.insert("https://127.0.0.1".to_string());
+    origins.insert("http://[::1]".to_string());
+    origins.insert("https://[::1]".to_string());
+
+    if let Some(mcp_url) = effective.get("mcpUrl").and_then(Value::as_str) {
+        if let Ok(parsed) = Url::parse(mcp_url.trim()) {
+            if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                let origin = parsed.origin().ascii_serialization();
+                if origin != "null" {
+                    origins.insert(origin);
+                }
+            }
+        }
+    }
+
+    origins.into_iter().collect()
+}
+
+fn is_loopback_origin_host(host: &str) -> bool {
+    let normalized = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1"
+}
+
+fn cors_origin_allowed(origin_value: &HeaderValue, allowed_origins: &[String]) -> bool {
+    let Ok(origin_str) = origin_value.to_str() else {
+        return false;
+    };
+    let Ok(origin_url) = Url::parse(origin_str.trim()) else {
+        return false;
+    };
+    if !matches!(origin_url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(origin_host) = origin_url.host_str() else {
+        return false;
+    };
+    let origin_host_norm = origin_host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    let origin_port = origin_url.port_or_known_default();
+
+    allowed_origins.iter().any(|allowed| {
+        let Ok(allowed_url) = Url::parse(allowed) else {
+            return false;
+        };
+        let Some(allowed_host) = allowed_url.host_str() else {
+            return false;
+        };
+        let allowed_host_norm = allowed_host
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if allowed_url.scheme() != origin_url.scheme() || allowed_host_norm != origin_host_norm {
+            return false;
+        }
+        if is_loopback_origin_host(&allowed_host_norm) && allowed_url.port().is_none() {
+            true
+        } else {
+            allowed_url.port_or_known_default() == origin_port
+        }
+    })
+}
+
+fn build_cors_layer(allowed_origins: Vec<String>) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            cors_origin_allowed(origin, &allowed_origins)
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("mcp-session-id"),
+            HeaderName::from_static("mcp-protocol-version"),
+            HeaderName::from_static("last-event-id"),
+        ])
+        .expose_headers([
+            HeaderName::from_static("mcp-session-id"),
+            HeaderName::from_static("mcp-protocol-version"),
+            header::WWW_AUTHENTICATE,
+        ])
+}
+
+async fn normalize_mcp_headers(mut request: Request<axum::body::Body>, next: Next) -> Response {
+    if request.method() == axum::http::Method::HEAD {
+        return StatusCode::OK.into_response();
+    }
+    let accept_raw = request
+        .headers()
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !accept_raw.is_empty() {
+        let mut normalized = accept_raw.to_ascii_lowercase();
+        let has_wildcard = normalized.contains("*/*");
+        let has_json = normalized.contains("application/json");
+        let has_sse = normalized.contains("text/event-stream");
+        if has_wildcard {
+            if !has_json {
+                normalized.push_str(", application/json");
+            }
+            if !has_sse {
+                normalized.push_str(", text/event-stream");
+            }
+        } else if has_json && !has_sse {
+            normalized.push_str(", text/event-stream");
+        }
+        if normalized != accept_raw {
+            if let Ok(value) = HeaderValue::from_str(&normalized) {
+                request.headers_mut().insert(header::ACCEPT, value);
+            }
+        }
+    }
+
+    if let Some(ct_raw) = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+    {
+        let normalized = if let Some((media, params)) = ct_raw.split_once(';') {
+            format!("{};{}", media.trim().to_ascii_lowercase(), params)
+        } else {
+            ct_raw.trim().to_ascii_lowercase()
+        };
+        if normalized != ct_raw {
+            if let Ok(value) = HeaderValue::from_str(&normalized) {
+                request.headers_mut().insert(header::CONTENT_TYPE, value);
+            }
+        }
+    }
+
+    next.run(request).await
+}
+
+fn normalize_mcp_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        String::new()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn build_mcp_router(
+    mcp_path: &str,
+    mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager>,
+    web_state: Arc<WebState>,
+    http_logger_state: crate::http_logger::HttpLoggerState,
+    allowed_origins: Vec<String>,
+) -> Router {
+    let normalized_path = normalize_mcp_path(mcp_path);
+    let nest_path = if normalized_path.is_empty() {
+        "/"
+    } else {
+        normalized_path.as_str()
+    };
+    let protected = Router::new()
+        .nest_service(nest_path, mcp_service)
+        .route_layer(middleware::from_fn(normalize_mcp_headers))
+        .route_layer(middleware::from_fn_with_state(
+            web_state.clone(),
+            authorize_mcp,
+        ));
+    let oauth = oauth_router(web_state, &normalized_path);
+    Router::new()
+        .merge(oauth)
+        .merge(protected)
+        .layer(middleware::from_fn_with_state(
+            http_logger_state,
+            crate::http_logger::log_http_request,
+        ))
+        .layer(build_cors_layer(allowed_origins))
+}
+
 impl RuntimeManager {
     pub fn new() -> Self {
+        let initial_debug = config::load()
+            .get("debugMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Self {
             inner: Mutex::new(RuntimeInner {
                 running: false,
@@ -1765,8 +2759,13 @@ impl RuntimeManager {
                 pi: None,
             }),
             pi_init: Mutex::new(()),
+            debug_mode: Arc::new(AtomicBool::new(initial_debug)),
             auth: Arc::new(AuthStore::load()),
         }
+    }
+
+    pub fn set_debug_mode(&self, enabled: bool) {
+        self.debug_mode.store(enabled, Ordering::Relaxed);
     }
 
     pub async fn is_running(&self) -> bool {
@@ -1803,6 +2802,12 @@ impl RuntimeManager {
             let mut stored_config = config::load();
             ensure_environment_path(app, &mut stored_config).await;
             let effective = config::effective(&stored_config, None);
+            self.set_debug_mode(
+                effective
+                    .get("debugMode")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
             let host = effective
                 .get("listenHost")
                 .and_then(Value::as_str)
@@ -1871,10 +2876,17 @@ impl RuntimeManager {
             }
 
             let allowed_hosts = build_allowed_hosts(&effective);
-            let stream_config = StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(true)
-                .with_json_response(false)
-                .with_allowed_hosts(allowed_hosts);
+            let allowed_origins = build_allowed_origins(&effective);
+            let mut stream_config = StreamableHttpServerConfig::default()
+                .with_legacy_session_mode(false)
+                .with_json_response(true)
+                .with_sse_retry(None)
+                .with_allowed_origins(allowed_origins.clone());
+            if mode == "cloudflare-quick" {
+                stream_config = stream_config.disable_allowed_hosts();
+            } else {
+                stream_config = stream_config.with_allowed_hosts(allowed_hosts);
+            }
             let server_config = effective.clone();
             let server_pi = pi.clone();
             let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
@@ -1896,28 +2908,37 @@ impl RuntimeManager {
             let web_state = Arc::new(WebState {
                 auth: self.auth.clone(),
                 mode: mode.clone(),
-                resource_url: resource_url_from_config(&effective, &mcp_path),
+                resource_url: Arc::new(std::sync::RwLock::new(resource_url_from_config(
+                    &effective, &mcp_path,
+                ))),
                 admin_secret_marker: effective
                     .get("adminSecret")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
+                oauth_client_id: effective
+                    .get("oauthClientId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned),
+                oauth_client_secret_marker: effective
+                    .get("oauthClientSecret")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned),
             });
-            let http_logger_state = Some(app.clone());
-            let protected = Router::new()
-                .nest_service(&mcp_path, mcp_service)
-                .layer(middleware::from_fn_with_state(
-                    http_logger_state,
-                    crate::http_logger::log_http_request,
-                ))
-                .route_layer(middleware::from_fn_with_state(
-                    web_state.clone(),
-                    authorize_mcp,
-                ));
-            let oauth = oauth_router(web_state.clone(), &mcp_path);
-            let router = Router::new()
-                .merge(oauth)
-                .merge(protected)
-                .layer(CorsLayer::permissive());
+            let http_logger_state = crate::http_logger::HttpLoggerState {
+                app: Some(app.clone()),
+                debug_mode: self.debug_mode.clone(),
+            };
+            let router = build_mcp_router(
+                &mcp_path,
+                mcp_service,
+                web_state.clone(),
+                http_logger_state,
+                allowed_origins,
+            );
 
             if startup_token.is_cancelled() {
                 return Err("Aura startup cancelled.".into());
@@ -1949,7 +2970,7 @@ impl RuntimeManager {
                 _ = startup_token.cancelled() => {
                     Err("Aura startup cancelled.".to_string())
                 }
-                result = start_tunnel(app, &effective) => {
+                result = start_tunnel(app, &effective, Some(web_state.clone())) => {
                     result.map_err(|error| format!("Failed to start tunnel: {error}"))
                 }
             };
@@ -2054,6 +3075,7 @@ impl RuntimeManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        clear_tunnel_pid_file();
         if let Some(task) = task {
             let _ = task.await;
         }
@@ -2115,20 +3137,8 @@ fn pi_capabilities_value(pi: &PiBridge) -> Value {
 }
 
 fn oauth_router(state: Arc<WebState>, mcp_path: &str) -> Router {
-    let protected_with_path = format!("/.well-known/oauth-protected-resource{mcp_path}");
-    let auth_with_path = format!("/.well-known/oauth-authorization-server{mcp_path}");
-    let mcp_protected = format!("{mcp_path}/.well-known/oauth-protected-resource");
-    let mcp_auth = format!("{mcp_path}/.well-known/oauth-authorization-server");
-    let mcp_openid = format!("{mcp_path}/.well-known/openid-configuration");
-    let register = format!("{mcp_path}/oauth/register");
-    let authorize = format!("{mcp_path}/oauth/authorize");
-    let token = format!("{mcp_path}/oauth/token");
-
-    Router::new()
-        .route(&protected_with_path, get(protected_metadata_handler))
-        .route(&auth_with_path, get(authorization_metadata_handler))
-        .route(&mcp_protected, get(protected_metadata_handler))
-        .route(&mcp_auth, get(authorization_metadata_handler))
+    let mcp_path = normalize_mcp_path(mcp_path);
+    let mut router = Router::new()
         .route(
             "/.well-known/oauth-protected-resource",
             get(protected_metadata_handler),
@@ -2137,15 +3147,46 @@ fn oauth_router(state: Arc<WebState>, mcp_path: &str) -> Router {
             "/.well-known/oauth-authorization-server",
             get(authorization_metadata_handler),
         )
-        .route(&mcp_openid, get(authorization_metadata_handler))
         .route(
             "/.well-known/openid-configuration",
             get(authorization_metadata_handler),
         )
-        .route(&register, post(register_client))
-        .route(&authorize, get(authorize_get).post(authorize_post))
-        .route(&token, post(token_exchange))
-        .with_state(state)
+        .route(&format!("{mcp_path}/oauth/register"), post(register_client))
+        .route(
+            &format!("{mcp_path}/oauth/authorize"),
+            get(authorize_get).post(authorize_post),
+        )
+        .route(&format!("{mcp_path}/oauth/token"), post(token_exchange));
+
+    if !mcp_path.is_empty() {
+        router = router
+            .route(
+                &format!("/.well-known/oauth-protected-resource{mcp_path}"),
+                get(protected_metadata_handler),
+            )
+            .route(
+                &format!("/.well-known/oauth-authorization-server{mcp_path}"),
+                get(authorization_metadata_handler),
+            )
+            .route(
+                &format!("/.well-known/openid-configuration{mcp_path}"),
+                get(authorization_metadata_handler),
+            )
+            .route(
+                &format!("{mcp_path}/.well-known/oauth-protected-resource"),
+                get(protected_metadata_handler),
+            )
+            .route(
+                &format!("{mcp_path}/.well-known/oauth-authorization-server"),
+                get(authorization_metadata_handler),
+            )
+            .route(
+                &format!("{mcp_path}/.well-known/openid-configuration"),
+                get(authorization_metadata_handler),
+            );
+    }
+
+    router.with_state(state)
 }
 
 pub(crate) fn emit_runtime(app: &AppHandle, level: &str, message: &str) {
@@ -2153,7 +3194,7 @@ pub(crate) fn emit_runtime(app: &AppHandle, level: &str, message: &str) {
         "timestamp": now_ms(),
         "level": level,
         "source": "App",
-        "message": message,
+        "message": crate::http_logger::redact_sensitive_text(message),
         "detail": null
     });
     push_recent_log("runtime", &entry);
@@ -2167,7 +3208,7 @@ fn emit_tunnel(app: &AppHandle, level: &str, message: &str) {
             "timestamp": now_ms(),
             "level": level,
             "source": "Tunnel",
-            "message": message,
+            "message": crate::http_logger::redact_sensitive_text(message),
             "detail": null
         }),
     );
@@ -2384,7 +3425,70 @@ async fn wait_for_tunnel_ready(
     }
 }
 
-async fn start_tunnel(app: &AppHandle, effective: &Value) -> Result<Option<Child>, String> {
+fn tunnel_pid_file_path() -> PathBuf {
+    config::config_path().with_file_name("aura-tunnel.pid")
+}
+
+fn record_tunnel_pid(pid: u32) {
+    let _ = fs::write(tunnel_pid_file_path(), pid.to_string());
+}
+
+fn clear_tunnel_pid_file() {
+    let _ = fs::remove_file(tunnel_pid_file_path());
+}
+
+pub async fn cleanup_stale_tunnel_process() {
+    let path = tunnel_pid_file_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        clear_tunnel_pid_file();
+        return;
+    };
+    if pid == 0 {
+        clear_tunnel_pid_file();
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        let is_tunnel = Command::new("ps")
+            .args(["-p", &pid_str, "-o", "comm="])
+            .output()
+            .await
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                let comm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                comm.contains("cloudflared") || comm.contains("tunnel-client")
+            })
+            .unwrap_or(false);
+        if is_tunnel {
+            let _ = Command::new("kill").args(["-TERM", &pid_str]).status().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = Command::new("kill").args(["-KILL", &pid_str]).status().await;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status()
+            .await;
+    }
+
+    clear_tunnel_pid_file();
+}
+
+async fn start_tunnel(
+    app: &AppHandle,
+    effective: &Value,
+    web_state: Option<Arc<WebState>>,
+) -> Result<Option<Child>, String> {
+    cleanup_stale_tunnel_process().await;
     let mode = effective
         .get("tunnelMode")
         .and_then(Value::as_str)
@@ -2441,8 +3545,12 @@ async fn start_tunnel(app: &AppHandle, effective: &Value) -> Result<Option<Child
             command.arg("run");
         }
         "cloudflare-quick" => {
+            #[cfg(unix)]
+            command.args(["--config", "/dev/null"]);
             command.args([
                 "tunnel",
+                "--protocol",
+                "http2",
                 "--url",
                 &format!("http://{}:{port}", local_origin_host(host)),
             ]);
@@ -2484,6 +3592,9 @@ async fn start_tunnel(app: &AppHandle, effective: &Value) -> Result<Option<Child
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(|error| error.to_string())?;
+    if let Some(pid) = child.id() {
+        record_tunnel_pid(pid);
+    }
     emit_tunnel(
         app,
         "info",
@@ -2495,13 +3606,21 @@ async fn start_tunnel(app: &AppHandle, effective: &Value) -> Result<Option<Child
         let app = app.clone();
         let mode = mode.to_string();
         let startup_tx = startup_tx.clone();
-        tokio::spawn(async move { pipe_tunnel_output(stdout, app, mode, Some(startup_tx)).await });
+        let web_state = web_state.clone();
+        let mcp_path_owned = mcp_path.to_string();
+        tokio::spawn(async move {
+            pipe_tunnel_output(stdout, app, mode, Some(startup_tx), web_state, mcp_path_owned).await
+        });
     }
     if let Some(stderr) = child.stderr.take() {
         let app = app.clone();
         let mode = mode.to_string();
         let startup_tx = startup_tx.clone();
-        tokio::spawn(async move { pipe_tunnel_output(stderr, app, mode, Some(startup_tx)).await });
+        let web_state = web_state.clone();
+        let mcp_path_owned = mcp_path.to_string();
+        tokio::spawn(async move {
+            pipe_tunnel_output(stderr, app, mode, Some(startup_tx), web_state, mcp_path_owned).await
+        });
     }
     drop(startup_tx);
 
@@ -2515,6 +3634,8 @@ async fn pipe_tunnel_output<R>(
     app: AppHandle,
     mode: String,
     startup_tx: Option<mpsc::UnboundedSender<String>>,
+    web_state: Option<Arc<WebState>>,
+    mcp_path: String,
 ) where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -2545,6 +3666,9 @@ async fn pipe_tunnel_output<R>(
                 })
                 .find(|part| part.starts_with("https://") && part.ends_with(".trycloudflare.com"))
             {
+                if let Some(state) = web_state.as_ref() {
+                    state.set_resource_url(url, &mcp_path);
+                }
                 let mut cfg = config::load();
                 cfg = config::update_provider(cfg, "cloudflare-quick", &json!({"mcpUrl": url}));
                 let _ = config::write(&cfg);
@@ -2912,7 +4036,7 @@ mod tests {
         )
         .expect("write isolated test skill");
 
-        let mut test_cfg = config::effective(&config::load(), None);
+        let mut test_cfg = config::effective(&config::default_config(), None);
         let mcp_path = "/test-mcp";
         if let Some(obj) = test_cfg.as_object_mut() {
             obj.insert("listenHost".into(), Value::String("127.0.0.1".into()));
@@ -2932,6 +4056,7 @@ mod tests {
         }
 
         let allowed = build_allowed_hosts(&test_cfg);
+        let allowed_origins = build_allowed_origins(&test_cfg);
         assert!(allowed.contains(&"127.0.0.1".to_string()));
         assert!(allowed.contains(&"localhost".to_string()));
         assert!(allowed.contains(&"t.xrsec.fun".to_string()));
@@ -2942,7 +4067,8 @@ mod tests {
         let stream_config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(true)
             .with_json_response(false)
-            .with_allowed_hosts(allowed);
+            .with_allowed_hosts(allowed)
+            .with_allowed_origins(allowed_origins.clone());
 
         let server_config = test_cfg.clone();
         let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
@@ -2955,24 +4081,18 @@ mod tests {
         let web_state = Arc::new(WebState {
             auth: auth_store.clone(),
             mode: "cloudflare-named".into(),
-            resource_url: "https://t.xrsec.fun/test-mcp".into(),
+            resource_url: Arc::new(std::sync::RwLock::new("https://t.xrsec.fun/test-mcp".into())),
             admin_secret_marker: Some("test:test-password".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
         });
-        let protected = Router::new()
-            .nest_service(mcp_path, mcp_service)
-            .layer(middleware::from_fn_with_state(
-                None::<AppHandle>,
-                crate::http_logger::log_http_request,
-            ))
-            .route_layer(middleware::from_fn_with_state(
-                web_state.clone(),
-                authorize_mcp,
-            ));
-        let oauth = oauth_router(web_state.clone(), mcp_path);
-        let router = Router::new()
-            .merge(oauth)
-            .merge(protected)
-            .layer(CorsLayer::permissive());
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state.clone(),
+            crate::http_logger::HttpLoggerState::default(),
+            allowed_origins,
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2998,8 +4118,22 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+        let meta_json: Value = serde_json::from_str(&body).expect("metadata JSON");
+        assert_eq!(meta_json["authorization_response_iss_parameter_supported"], true);
+        assert_eq!(meta_json["client_id_metadata_document_supported"], false);
         assert!(body.contains("authorization_endpoint"));
         assert!(body.contains("t.xrsec.fun"));
+
+        let (status, _headers, openid_body) = send_raw_http(
+            local_addr,
+            "GET",
+            &format!("/.well-known/openid-configuration{mcp_path}"),
+            "127.0.0.1",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "openid body={openid_body}");
 
         // 2. Dynamic client registration
         let reg_payload = json!({
@@ -3021,7 +4155,7 @@ mod tests {
         let reg_json: Value = serde_json::from_str(&reg_body).expect("Valid registration JSON");
         let client_id = reg_json["client_id"].as_str().expect("client_id present");
 
-        // 3. PKCE authorization. No admin password is configured in this isolated WebState.
+        // 3. PKCE authorization.
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let encoded_redirect = "https%3A%2F%2Fchatgpt.com%2Fconnector_platform_oauth_redirect";
@@ -3046,6 +4180,14 @@ mod tests {
             .expect("code param")
             .1
             .to_string();
+        assert_eq!(
+            parsed_loc
+                .query_pairs()
+                .find(|(key, _)| key == "iss")
+                .map(|(_, v)| v.to_string())
+                .as_deref(),
+            Some("https://t.xrsec.fun/test-mcp")
+        );
 
         // 4. Token exchange
         let token_form = format!(
@@ -3062,13 +4204,14 @@ mod tests {
         .await;
         assert_eq!(status, 200, "token body={token_body}");
         let token_json: Value = serde_json::from_str(&token_body).expect("Valid token JSON");
+        assert_eq!(token_json["scope"], "mcp");
         let access_token = token_json["access_token"]
             .as_str()
             .expect("access_token present");
 
         let init_payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
 
-        // 5. Unauthenticated MCP request is rejected.
+        // 5. Unauthenticated MCP request is rejected with RFC 9728 resource_metadata.
         let (status, headers, _body) = send_raw_http(
             local_addr,
             "POST",
@@ -3082,7 +4225,10 @@ mod tests {
         )
         .await;
         assert_eq!(status, 401);
-        assert!(headers.contains_key("www-authenticate"));
+        let www_auth = headers
+            .get("www-authenticate")
+            .expect("www-authenticate header present");
+        assert!(www_auth.contains("https://t.xrsec.fun/.well-known/oauth-protected-resource/test-mcp"));
 
         // 6. DNS-rebinding Host protection rejects an unrelated hostname.
         let auth_value = format!("Bearer {access_token}");
@@ -3175,14 +4321,604 @@ mod tests {
         let _ = fs::remove_file(auth_path);
         let _ = fs::remove_dir_all(temp_root);
     }
+
+    #[test]
+    fn gemini_and_chatgpt_redirect_uri_validation() {
+        assert!(valid_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com/r/gemini-dev"
+        ));
+        assert!(valid_redirect_uri(
+            "https://oauth-redirect-sandbox.googleusercontent.com/callback"
+        ));
+        assert!(valid_redirect_uri(
+            "https://oauth-redirect-test.googleusercontent.com/callback"
+        ));
+        assert!(valid_redirect_uri(
+            "https://vertexaisearch.cloud.google.com/oauth-redirect"
+        ));
+        assert!(valid_redirect_uri(
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ));
+        assert!(valid_redirect_uri(
+            "https://chatgpt.com/connector/oauth/abc123"
+        ));
+        assert!(valid_redirect_uri("http://127.0.0.1:6274/oauth/callback"));
+        assert!(valid_redirect_uri("http://localhost:3000/callback"));
+
+        // Rejects unsafe or mismatched redirect URIs
+        assert!(!valid_redirect_uri(
+            "https://user:pass@oauth-redirect.googleusercontent.com/r"
+        ));
+        assert!(!valid_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com/r#frag"
+        ));
+        assert!(!valid_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com.evil.com/r"
+        ));
+        assert!(!valid_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com:8443/r"
+        ));
+        assert!(!valid_redirect_uri("http://example.com/callback"));
+        assert!(!valid_redirect_uri(
+            "https://vertexaisearch.cloud.google.com/other"
+        ));
+        assert!(!valid_redirect_uri("javascript:alert(1)"));
+    }
+
+    #[tokio::test]
+    async fn oauth_basic_and_post_confidential_client_flow() {
+        let temp_root = std::env::temp_dir().join(format!("aura-oauth-auth-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).expect("temp dir");
+        let auth_store = Arc::new(AuthStore::load_from(temp_root.join("tokens.json")));
+        let mcp_path = "/gemini-mcp";
+        let test_cfg = config::effective(&config::load(), None);
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_allowed_hosts(build_allowed_hosts(&test_cfg));
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(AuraMcpServer::new(None, test_cfg.clone(), None)),
+                Default::default(),
+                stream_config,
+            );
+        let web_state = Arc::new(WebState {
+            auth: auth_store.clone(),
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new("https://mcp.example.com/gemini-mcp".into())),
+            admin_secret_marker: Some("test:pw".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            vec!["https://gemini.google.com".into()],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let redirect = "https://oauth-redirect.googleusercontent.com/r/gemini";
+        let encoded_redirect = "https%3A%2F%2Foauth-redirect.googleusercontent.com%2Fr%2Fgemini";
+
+        // 1. Register client_secret_basic client
+        let (status, _, reg_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/register"),
+            "127.0.0.1",
+            &[("Content-Type", "application/json")],
+            &json!({
+                "client_name": "Gemini DevMode Basic",
+                "redirect_uris": [redirect],
+                "token_endpoint_auth_method": "client_secret_basic"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 201, "reg={reg_body}");
+        let basic_reg: Value = serde_json::from_str(&reg_body).expect("json");
+        let basic_id = basic_reg["client_id"].as_str().expect("id");
+        let basic_secret = basic_reg["client_secret"].as_str().expect("secret");
+
+        let verifier = "verifier-basic-flow-0123456789abcdef";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let (status, headers, _) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/authorize"),
+            "127.0.0.1",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            &format!(
+                "client_id={basic_id}&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&response_type=code&password=pw"
+            ),
+        )
+        .await;
+        assert_eq!(status, 303);
+        let loc = Url::parse(headers.get("location").expect("loc")).expect("url");
+        let code = loc
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .expect("code")
+            .1
+            .to_string();
+        assert!(
+            loc.query_pairs().all(|(k, _)| k != "state"),
+            "omitted state must not produce empty state= param: {loc}"
+        );
+        assert_eq!(
+            loc.query_pairs()
+                .find(|(k, _)| k == "iss")
+                .map(|(_, v)| v.to_string())
+                .as_deref(),
+            Some("https://mcp.example.com/gemini-mcp")
+        );
+
+        // Wrong secret via Basic must fail with 401 and must not consume code
+        let bad_basic = STANDARD.encode(format!("{basic_id}:wrong-secret"));
+        let (status, headers, _) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/token"),
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Authorization", &format!("Basic {bad_basic}")),
+            ],
+            &format!(
+                "grant_type=authorization_code&redirect_uri={encoded_redirect}&code={code}&code_verifier={verifier}"
+            ),
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert!(headers.contains_key("www-authenticate"));
+
+        // Valid Basic auth succeeds
+        let good_basic = STANDARD.encode(format!("{basic_id}:{basic_secret}"));
+        let (status, _, tok_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/token"),
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Authorization", &format!("Basic {good_basic}")),
+            ],
+            &format!(
+                "grant_type=authorization_code&redirect_uri={encoded_redirect}&code={code}&code_verifier={verifier}"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "tok={tok_body}");
+
+        // 2. Register client_secret_post client
+        let (status, _, post_reg_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/register"),
+            "127.0.0.1",
+            &[("Content-Type", "application/json")],
+            &json!({
+                "redirect_uris": [redirect],
+                "token_endpoint_auth_method": "client_secret_post"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let post_reg: Value = serde_json::from_str(&post_reg_body).expect("json");
+        let post_id = post_reg["client_id"].as_str().expect("id");
+        let post_secret = post_reg["client_secret"].as_str().expect("secret");
+
+        let (status, headers, _) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/authorize"),
+            "127.0.0.1",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            &format!(
+                "client_id={post_id}&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&response_type=code&password=pw"
+            ),
+        )
+        .await;
+        assert_eq!(status, 303);
+        let code2 = Url::parse(headers.get("location").expect("loc"))
+            .expect("url")
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .expect("code")
+            .1
+            .to_string();
+
+        let (status, _, tok2_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/token"),
+            "127.0.0.1",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            &format!(
+                "grant_type=authorization_code&client_id={post_id}&client_secret={post_secret}&redirect_uri={encoded_redirect}&code={code2}&code_verifier={verifier}"
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "tok2={tok2_body}");
+
+        cancel.cancel();
+        let _ = handle.await;
+        let _ = fs::remove_dir_all(temp_root);
+    }
+
+    #[tokio::test]
+    async fn oauth_static_client_rfc6749_basic_refresh_ttl_and_family_revocation() {
+        let temp_root = std::env::temp_dir().join(format!("aura-static-oauth-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).expect("temp dir");
+        let auth_store = Arc::new(AuthStore::load_from(temp_root.join("tokens.json")));
+        let mcp_path = "/static-mcp";
+        let test_cfg = config::effective(&config::load(), None);
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_allowed_hosts(build_allowed_hosts(&test_cfg));
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(AuraMcpServer::new(None, test_cfg.clone(), None)),
+                Default::default(),
+                stream_config,
+            );
+        let static_id = "gemini client+id";
+        let static_secret = "sec/ret=123&456";
+        let web_state = Arc::new(WebState {
+            auth: auth_store.clone(),
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new("https://mcp.example.com/static-mcp".into())),
+            admin_secret_marker: Some("test:pw".into()),
+            oauth_client_id: Some(static_id.into()),
+            oauth_client_secret_marker: Some(format!("test:{static_secret}")),
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            vec!["https://gemini.google.com".into()],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let verifier = "static-client-verifier-0123456789abcdef";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let encoded_redirect = "https%3A%2F%2Fvertexaisearch.cloud.google.com%2Foauth-redirect";
+        let encoded_static_id = "gemini%20client%2Bid";
+
+        // Unknown client_id rejected on GET /oauth/authorize when static client configured
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET",
+            &format!(
+                "{mcp_path}/oauth/authorize?client_id=wrong&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&response_type=code"
+            ),
+            "127.0.0.1",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // Static client_id accepted on GET /oauth/authorize without state -> no empty state input
+        let (status, _, html) = send_raw_http(
+            addr,
+            "GET",
+            &format!(
+                "{mcp_path}/oauth/authorize?client_id={encoded_static_id}&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&response_type=code"
+            ),
+            "127.0.0.1",
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!html.contains("name=\"state\""));
+
+        // Issue two independent sessions for the same static client
+        let mut codes = Vec::new();
+        for _ in 0..2 {
+            let (status, headers, _) = send_raw_http(
+                addr,
+                "POST",
+                &format!("{mcp_path}/oauth/authorize"),
+                "127.0.0.1",
+                &[("Content-Type", "application/x-www-form-urlencoded")],
+                &format!(
+                    "client_id={encoded_static_id}&redirect_uri={encoded_redirect}&code_challenge={challenge}&code_challenge_method=S256&response_type=code&password=pw"
+                ),
+            )
+            .await;
+            assert_eq!(status, 303);
+            let code = Url::parse(headers.get("location").expect("loc"))
+                .expect("url")
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .expect("code")
+                .1
+                .to_string();
+            codes.push(code);
+        }
+
+        // RFC 6749 §2.3.1 URL-encoded Basic credentials for session 1
+        let rfc6749_basic = STANDARD.encode("gemini+client%2Bid:sec%2Fret%3D123%26456");
+        let (status, _, s1_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/token"),
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Authorization", &format!("basic {rfc6749_basic}")),
+            ],
+            &format!(
+                "grant_type=authorization_code&redirect_uri={encoded_redirect}&code={}&code_verifier={verifier}",
+                codes[0]
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "s1={s1_body}");
+        let s1: Value = serde_json::from_str(&s1_body).expect("json");
+
+        // Post auth for session 2
+        let (status, _, s2_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/token"),
+            "127.0.0.1",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            &format!(
+                "grant_type=authorization_code&client_id={encoded_static_id}&client_secret=sec%2Fret%3D123%26456&redirect_uri={encoded_redirect}&code={}&code_verifier={verifier}",
+                codes[1]
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "s2={s2_body}");
+        let s2: Value = serde_json::from_str(&s2_body).expect("json");
+
+        // Refresh token has independent 30-day TTL > access token TTL
+        {
+            let data = auth_store.data.read().await;
+            let at_rec = &data.tokens[s1["access_token"].as_str().unwrap()];
+            let rt_rec = &data.tokens[s1["refresh_token"].as_str().unwrap()];
+            assert!(
+                rt_rec.expires_at.unwrap() > at_rec.expires_at.unwrap() + 20 * 24 * 60 * 60 * 1000
+            );
+        }
+
+        // Revoking session 1 does NOT revoke session 2 of the same static client_id
+        assert!(auth_store.revoke(s1["access_token"].as_str().unwrap()).await);
+        assert!(
+            !auth_store
+                .access_token_valid(s1["access_token"].as_str().unwrap())
+                .await
+        );
+        assert!(
+            auth_store
+                .access_token_valid(s2["access_token"].as_str().unwrap())
+                .await
+        );
+
+        // Refreshing session 2 succeeds
+        let (status, _, refresh_body) = send_raw_http(
+            addr,
+            "POST",
+            &format!("{mcp_path}/oauth/token"),
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Authorization", &format!("Basic {rfc6749_basic}")),
+            ],
+            &format!(
+                "grant_type=refresh_token&refresh_token={}",
+                s2["refresh_token"].as_str().unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "refresh={refresh_body}");
+
+        cancel.cancel();
+        let _ = handle.await;
+        let _ = fs::remove_dir_all(temp_root);
+    }
+
+    #[tokio::test]
+    async fn mcp_accept_normalization_cors_origin_annotations_and_errors() {
+        let temp_root = std::env::temp_dir().join(format!("aura-mcp-hardening-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).expect("temp dir");
+        let mut test_cfg = config::effective(&config::default_config(), None);
+        let mcp_path = "/hardened-mcp";
+        if let Some(obj) = test_cfg.as_object_mut() {
+            obj.insert("listenHost".into(), Value::String("127.0.0.1".into()));
+            obj.insert(
+                "mcpUrl".into(),
+                Value::String("https://mcp.example.com/hardened-mcp".into()),
+            );
+            obj.insert("mcpPath".into(), Value::String(mcp_path.into()));
+            obj.insert("piEnabled".into(), Value::Bool(false));
+            obj.insert("fsRoot".into(), Value::String(temp_root.to_string_lossy().into()));
+        }
+
+        // Native tool error returns is_error: Some(true) and ServerInfo uses Cargo version
+        let server = AuraMcpServer::new(None, test_cfg.clone(), None);
+        assert_eq!(server.get_info().server_info.name, "Aura");
+        assert_eq!(server.get_info().server_info.title.as_deref(), Some("Aura"));
+        assert_eq!(server.get_info().server_info.version, env!("CARGO_PKG_VERSION"));
+        let err_read = server
+            .read_file(Parameters(ReadFileRequest {
+                path: "missing-file.txt".into(),
+            }))
+            .await;
+        assert_eq!(err_read.is_error, Some(true));
+        let err_shell = server
+            .execute_shell(Parameters(ExecuteShellRequest {
+                command: "exit 4".into(),
+            }))
+            .await;
+        assert_eq!(err_shell.is_error, Some(true));
+
+        // ToolAnnotations populated on native tools and schema uint32/uint64 sanitizer works
+        let listed = server.tool_router.list_all();
+        let read_tool = listed.iter().find(|t| t.name == "read_file").expect("read_file");
+        assert_eq!(
+            read_tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true)
+        );
+        let mut sample_schema = json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer", "format": "uint32" },
+                "nested": { "items": [{ "type": "integer", "format": "uint64" }] }
+            }
+        });
+        sanitize_schema_value(&mut sample_schema);
+        assert!(sample_schema["properties"]["count"].get("format").is_none());
+        assert!(sample_schema["properties"]["nested"]["items"][0]
+            .get("format")
+            .is_none());
+
+        // HTTP Accept/Content-Type normalization + Origin + CORS + case-insensitive bearer
+        let auth_store = Arc::new(AuthStore::load_from(temp_root.join("tokens.json")));
+        let issued = auth_store.issue_tokens("gemini").await.expect("tokens");
+        let access = issued["access_token"].as_str().expect("access");
+
+        let allowed_hosts = build_allowed_hosts(&test_cfg);
+        let allowed_origins = build_allowed_origins(&test_cfg);
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(true)
+            .with_json_response(false)
+            .with_allowed_hosts(allowed_hosts)
+            .with_allowed_origins(allowed_origins.clone());
+        let server_cfg = test_cfg.clone();
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(AuraMcpServer::new(None, server_cfg.clone(), None)),
+                Default::default(),
+                stream_config,
+            );
+        let web_state = Arc::new(WebState {
+            auth: auth_store,
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new("https://mcp.example.com/hardened-mcp".into())),
+            admin_secret_marker: Some("test:pw".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            allowed_origins,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let init_payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"gemini","version":"1.0"}}}"#;
+        // Client sends Accept: application/json (without text/event-stream), uppercase Content-Type, lowercase bearer, and Gemini Origin
+        let (status, headers, body) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "Application/JSON; Charset=UTF-8"),
+                ("Accept", "application/json"),
+                ("Origin", "https://gemini.google.com"),
+                ("Authorization", &format!("bearer {access}")),
+            ],
+            init_payload,
+        )
+        .await;
+        assert_eq!(status, 200, "accept-normalized init failed: {body}");
+        assert_eq!(
+            headers.get("access-control-allow-origin").map(String::as_str),
+            Some("https://gemini.google.com")
+        );
+        assert!(headers
+            .get("access-control-expose-headers")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("mcp-session-id")));
+
+        // Client sends Accept: */* and loopback inspector origin
+        let (status, headers, body) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "*/*"),
+                ("Origin", "http://localhost:6274"),
+                ("Authorization", &format!("BEARER {access}")),
+            ],
+            init_payload,
+        )
+        .await;
+        assert_eq!(status, 200, "wildcard accept failed: {body}");
+        assert_eq!(
+            headers.get("access-control-allow-origin").map(String::as_str),
+            Some("http://localhost:6274")
+        );
+
+        // Disallowed Origin rejected with 403 and no CORS allow-origin header
+        let (status, headers, _) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+                ("Origin", "https://evil.example.com"),
+                ("Authorization", &format!("Bearer {access}")),
+            ],
+            init_payload,
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(!headers.contains_key("access-control-allow-origin"));
+
+        cancel.cancel();
+        let _ = handle.await;
+        let _ = fs::remove_dir_all(temp_root);
+    }
 }
 
 #[derive(Default)]
 pub struct RecentLogs {
-    mcp: Vec<serde_json::Value>,
-    tunnel: Vec<serde_json::Value>,
-    runtime: Vec<serde_json::Value>,
-    http: Vec<serde_json::Value>,
+    mcp: VecDeque<serde_json::Value>,
+    tunnel: VecDeque<serde_json::Value>,
+    runtime: VecDeque<serde_json::Value>,
+    http: VecDeque<serde_json::Value>,
 }
 
 impl RecentLogs {
@@ -3192,7 +4928,7 @@ impl RecentLogs {
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .unwrap_or_default();
-        let tail = |key: &str, limit: usize| {
+        let tail = |key: &str, limit: usize| -> VecDeque<serde_json::Value> {
             let values = value
                 .get(key)
                 .and_then(serde_json::Value::as_array)
@@ -3250,9 +4986,9 @@ fn push_recent_log(kind: &str, entry: &serde_json::Value) {
             "tunnel" => (&mut logs.tunnel, 1000),
             _ => (&mut logs.runtime, 1000),
         };
-        items.push(entry.clone());
-        if items.len() > limit {
-            items.remove(0);
+        items.push_back(entry.clone());
+        while items.len() > limit {
+            items.pop_front();
         }
         logs.save();
     });

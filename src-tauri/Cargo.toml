@@ -1,6 +1,6 @@
 [package]
 name = "aura"
-version = "1.0.9"
+version = "1.1.0"
 description = "A lightweight, zero-config MCP connector."
 authors = ["XRSec"]
 license = "MIT"
@@ -30,13 +30,12 @@ if-addrs = "0.15.0"
 
 rmcp = { version = "3.2.0", features = ["transport-streamable-http-server"] }
 axum = "0.8.9"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "io-util", "time"] }
 tokio-util = "0.7"
 tower-http = { version = "0.6", features = ["cors"] }
 sha2 = "0.10"
 base64 = "0.22"
 url = "2"
-keyring = "4.2.0"
 path-clean = "1"
 
 [profile.release]
