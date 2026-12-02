@@ -44,10 +44,10 @@
     'Expand': '展开',
     'Collapse': '收起',
     'Gemini Developer Mode & MCP endpoints': 'Gemini 开发者模式与 MCP 端点',
-    'Capabilities & Pi Runtime': '能力与 Pi 运行时',
-    'Pi codemode & tool allowlists': 'Pi Codemode 与工具白名单',
-    'Tunnel & Sandbox': '隧道与沙箱',
-    'Ingress routing & local sandbox': '隧道入口与本地沙箱边界',
+    'Capabilities & Pi Runtime': '能力与本地沙箱',
+    'Pi codemode, tool allowlists & local sandbox': 'Pi Codemode、工具白名单与本地沙箱边界',
+    'Network & Tunnel': '网络与隧道',
+    'HTTPS endpoint & ingress routing': 'HTTPS 公网端点与入口隧道路由',
     'Diagnostics': '活动诊断',
     'Live MCP calls & tunnel diagnostics': '实时 MCP 调用与隧道诊断',
     'Preferences': '偏好设置',
@@ -107,12 +107,16 @@
     'Tokens will appear here after an MCP client completes authorization.': 'MCP 客户端完成 OAuth 授权后，活跃令牌会显示在这里。',
     'Pi Native Codemode': 'Pi 原生 Codemode',
     'Run multi-step tool chains in a QuickJS WASM sandbox.': '在 QuickJS WASM 沙箱中串联执行多工具脚本。',
-    'Off (Direct)': '关闭（直连）',
     'Hybrid': '混合模式',
     'Codemode-Only': '仅 Codemode',
     'Enable Pi Capabilities Registry': '启用 Pi 能力注册表',
-    'Allow Pi model-backed tools (subagent)': '允许消耗 Pi 模型的工具 (subagent)',
     'Auto-approve tool hints (skip client prompts)': '免客户端重复弹窗确认 (Auto-Approve Hints)',
+    'Marks exposed MCP tools as non-destructive so Gemini / Claude skip repetitive write prompts.': '将暴露的 MCP 工具标记为安全非破坏注解，避免客户端每次弹出写操作确认卡片。',
+    'Supersede Aura Core tools with Pi native file tools, extensions & QuickJS Codemode.': '启用后由 Pi 原生文件工具、插件生态与 QuickJS Codemode 接管本地能力。',
+    'Pi Exposure Mode': 'Pi 暴露模式',
+    'Sub-MCPs merged into Codemode': '已合入 Codemode 的子 MCP',
+    'Superseded by Pi tools': '已由 Pi 工具接管覆盖',
+    'Direct in Hybrid': '混合直连',
     'Pi Binary Path': 'Pi 程序路径',
     'Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)': '自动检测（例如 ~/.nvm/versions/node/v20/bin/pi）',
     'Aura Core Tools': 'Aura 内置核心工具',
@@ -123,7 +127,6 @@
     'All plugins': '全部插件',
     'Pi Built-in': 'Pi 内置',
     'Unknown source': '未知来源',
-    'May use Pi model tokens': '可能消耗 Pi 模型额度',
     'Details': '展开说明',
     'Less': '收起',
     'No description provided.': '暂无工具说明。',
@@ -142,7 +145,7 @@
     'Read SKILL.md or another file inside a selected Skill.': '读取选定技能内的 SKILL.md 或其他参考文件。',
     'MCP Initialization Instructions': 'MCP 初始化提示词指令',
     'Sent to Gemini / ChatGPT on session handshake.': '会话握手时发送给 Gemini / ChatGPT。',
-    'Automatically follows active Pi / Codemode preset unless customized.': '未自定义时自动跟随当前 Pi / Codemode 预设。',
+    'Follows active mode preset (en-US) unless customized.': '未自定义时自动跟随当前模式的英文预设 (en-US)。',
     'Expand': '展开',
     'Collapse': '收起',
     'Reset to Default': '恢复默认',
@@ -190,8 +193,11 @@
     'App Runtime': '应用运行时',
     'Safe Copy': '安全导出',
     'Clear': '清除',
-    'Arguments': '参数 / 脚本',
-    'Response': '响应 / 错误',
+    'Arguments': '参数',
+    'Script': '脚本',
+    'Request': '请求概览',
+    'Response': '响应结果',
+    'Error': '错误详情',
     'HTTP Context': 'HTTP 上下文',
     'Copy': '复制',
     'Startup & Diagnostics': '启动与诊断',
@@ -275,11 +281,11 @@
     },
     capabilities: {
       title: 'Capabilities & Pi Runtime',
-      sub: 'Pi codemode & tool allowlists'
+      sub: 'Pi codemode, tool allowlists & local sandbox'
     },
     tunnel: {
-      title: 'Tunnel & Sandbox',
-      sub: 'Ingress routing & local sandbox'
+      title: 'Network & Tunnel',
+      sub: 'HTTPS endpoint & ingress routing'
     },
     diagnostics: {
       title: 'Diagnostics',
@@ -306,7 +312,7 @@
     inspectorTab: 'args',
     selectedLogId: '',
     inspectorOpen: false,
-    appVersion: '1.1.1',
+    appVersion: '1.1.2',
     piVersion: '',
     detectedTunnelBinary: '',
     pendingClearOauthSecret: false,
@@ -395,20 +401,154 @@
     return id;
   }
 
+  function cleanMcpUrl(raw) {
+    return String(raw || "")
+      .replace(/\/[0-9a-fA-F]{8,64}(?=\/mcp(?:\/|$|\?|#|&))/g, "")
+      .replace(/%2[fF][0-9a-fA-F]{8,64}(?=%2[fF]mcp)/g, "");
+  }
+
+  function formatCodemodeToolLabel(rawName) {
+    const name = String(rawName || "").trim();
+    const mcpMatch = /^mcp__([A-Za-z0-9_]+)__(.+)$/.exec(name);
+    return mcpMatch ? `${mcpMatch[1]}.${mcpMatch[2]}` : name;
+  }
+
+  const JS_NON_TOOL_METHODS = new Set([
+    "push", "pop", "shift", "unshift", "slice", "splice", "sort", "sort_by",
+    "map", "filter", "forEach", "reduce", "some", "every", "includes", "join",
+    "find_map", "iter", "into_iter", "len", "is_empty", "extend", "retain"
+  ]);
+
+  function stripJsStringsAndComments(source) {
+    return String(source || "")
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/\/\/[^\n]*/g, " ")
+      .replace(/'(?:\\.|[^'\\])*'/g, "''")
+      .replace(/"(?:\\.|[^"\\])*"/g, '""')
+      .replace(/`(?:\\.|[^`\\])*`/g, "``");
+  }
+
+  function extractCodemodeTools(entry) {
+    const seen = new Set();
+    const ordered = [];
+    const pushTool = raw => {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed || trimmed === "codemode" || JS_NON_TOOL_METHODS.has(trimmed)) return;
+      const label = formatCodemodeToolLabel(trimmed);
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        ordered.push(label);
+      }
+    };
+    if (Array.isArray(entry?.subTools) && entry.subTools.length > 0) {
+      for (const name of entry.subTools) pushTool(name);
+      if (ordered.length > 0) return ordered;
+    }
+    const params = entry?.params || {};
+    const rawCode = typeof params.code === "string"
+      ? params.code
+      : (typeof params.script === "string" ? params.script : "");
+    if (!rawCode) return [];
+    const code = stripJsStringsAndComments(rawCode);
+    const dotRe = /\btools\.([A-Za-z0-9_]+)\s*\(/g;
+    let m;
+    while ((m = dotRe.exec(code)) !== null) pushTool(m[1]);
+    const bracketRe = /\btools\[\s*['"`]([A-Za-z0-9_]+)['"`]\s*\]/g;
+    while ((m = bracketRe.exec(code)) !== null) pushTool(m[1]);
+    if (ordered.length === 0) {
+        const helperRe = /\b(searchTools|describeTool|describeNamespace)\s*\(/g;
+      while ((m = helperRe.exec(code)) !== null) pushTool(m[1]);
+    }
+    return ordered;
+  }
+
+  function formatCompactPath(rawPath) {
+    let p = String(rawPath || "").trim().replace(/^file:\/\//i, "").replace(/\\/g, "/");
+    if (!p) return "";
+    const cfgRoot = String(savedSnapshot?.fsRoot || document.getElementById("fs-root")?.value || "")
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "");
+    if (cfgRoot && cfgRoot !== "~" && !/^\/(?:Users|home)\/[^/]+$/i.test(cfgRoot) && p.startsWith(cfgRoot + "/")) {
+      return p.slice(cfgRoot.length + 1);
+    }
+    const wsMatch = /^(?:\/(?:Users|home)\/[^/]+|~)\/(?:IDEA\.localized|Projects|Repos|Workspace|Workspaces|Code|Developer|GitHub|work|dev)\/[^/]+\/(.+)$/i.exec(p);
+    if (wsMatch?.[1]) return wsMatch[1];
+    const markerMatch = /^(?:\/(?:Users|home)\/[^/]+|~)\/(?:.+\/)?[^/]+\/((?:src-tauri|src|packages|apps|crates|docs|scripts|tests|\.github)\/.+|Cargo\.toml|package\.json|README[^/]*)$/i.exec(p);
+    if (markerMatch?.[1]) return markerMatch[1];
+    const homeMatch = /^\/(?:Users|home)\/[^/]+\/(.+)$/.exec(p);
+    if (homeMatch?.[1]) return `~/${homeMatch[1]}`;
+    return p;
+  }
+
+  function extractCodemodeFirstPath(entry) {
+    const candidates = [];
+    if (typeof entry?.firstPath === "string" && entry.firstPath.trim()) {
+      candidates.push(entry.firstPath.trim());
+    }
+    const params = entry?.params || {};
+    const code = typeof params.code === "string"
+      ? params.code
+      : (typeof params.script === "string" ? params.script : "");
+    let rootVarValue = "";
+    if (code) {
+      const vars = new Map();
+      const varRe = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(["'`])([^"'`\n]+)\2/g;
+      let vm;
+      while ((vm = varRe.exec(code)) !== null) {
+        vars.set(vm[1], vm[3]);
+      }
+      rootVarValue = vars.get("root") || "";
+      const resolveTpl = str => str.replace(/\$\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}/g, (_, k) => vars.get(k) ?? "");
+
+      const propRe = /\b(?:path|file|filePath|newFilePath)\s*:\s*(["'`])([^"'`\n]+)\1/g;
+      let pm;
+      while ((pm = propRe.exec(code)) !== null) {
+        const resolved = resolveTpl(pm[2]).trim();
+        if (resolved) candidates.push(resolved);
+      }
+      const arrRe = /\bpaths\s*:\s*\[\s*(["'`])([^"'`\n]+)\1/g;
+      while ((pm = arrRe.exec(code)) !== null) {
+        const resolved = resolveTpl(pm[2]).trim();
+        if (resolved) candidates.push(resolved);
+      }
+      const specKeyRe = /["']((?:src-tauri|src|packages|apps|crates|docs|scripts)\/[^"'\s]+)["']\s*:/g;
+      while ((pm = specKeyRe.exec(code)) !== null) {
+        candidates.push(pm[1]);
+      }
+      const strPathRe = /(?:\$\{[A-Za-z_$][A-Za-z0-9_$]*\}\/|\/(?:Users|home)\/[^"\s'`]+\/|~\/[^"\s'`]+\/)[^"\s'`;)]+/g;
+      while ((pm = strPathRe.exec(code)) !== null) {
+        const resolved = resolveTpl(pm[0]).trim();
+        if (resolved && !resolved.endsWith("/")) candidates.push(resolved);
+      }
+    }
+    const filtered = candidates.filter(item =>
+      item &&
+      item !== rootVarValue &&
+      !item.includes("/target/aura_") &&
+      !item.startsWith("/tmp/")
+    );
+    const chosen = filtered[0] || candidates.find(item => item && item !== rootVarValue) || "";
+    return chosen ? formatCompactPath(chosen) : "";
+  }
+
   function getLogSearchIndex(stream, entry) {
     let cached = searchIndexCache.get(entry);
     if (cached !== undefined) return cached;
     if (stream === 'mcp') {
+      const cls = classifyMcpEntry(entry);
       const http = entry.http || {};
       cached = [
         entry.tool,
+        cls.codemodeTools.join(" "),
+        cls.badgeLabel,
         entry.mcpMethod,
         entry.result,
         entry.output,
         entry.error,
         entry.params ? JSON.stringify(entry.params) : '',
         http.method,
-        http.url,
+        cls.url,
         http.status,
         http.userAgent
       ]
@@ -419,7 +559,7 @@
       cached = [
         entry.level,
         entry.source,
-        entry.message,
+        cleanMcpUrl(entry.message),
         entry.detail ? JSON.stringify(entry.detail) : ''
       ]
         .filter(Boolean)
@@ -432,22 +572,64 @@
 
   function classifyMcpEntry(entry) {
     const http = entry?.http || null;
+    const method = String(http?.method || (entry?.tool ? 'POST' : 'GET')).toUpperCase();
     const status = Number(http?.status ?? (entry?.result === 'Success' ? 200 : 500));
-    const isError = entry?.result !== 'Success' || status >= 400 || Boolean(entry?.error);
     const tool = String(entry?.tool || '');
-    const url = String(http?.url || '');
+    const rawUrl = String(http?.url || "");
+    const url = cleanMcpUrl(rawUrl);
+    const pathOnly = (url.split("?")[0] || "/mcp").trim() || "/mcp";
+    const auth = String(http?.auth || "None");
+    const mcpMethod = String(entry?.mcpMethod || '');
     const isCodemode = tool === 'codemode'
       || tool.toLowerCase().includes('codemode')
-      || String(entry?.mcpMethod || '').toLowerCase().includes('codemode');
-    const isOauth = url.includes('/oauth') || url.includes('/.well-known/');
+      || mcpMethod.toLowerCase().includes('codemode');
+    const isOauth = entry?.category === 'oauth' || pathOnly.includes('/oauth/') || pathOnly.includes('/.well-known/');
+    const isMcpEndpoint = pathOnly === '/mcp' || pathOnly.endsWith('/mcp') || pathOnly === '/';
+    const isBenignProbe = !tool && isMcpEndpoint && (
+      (status === 405 && (method === 'GET' || method === 'HEAD')) ||
+      (status === 401 && (method === 'HEAD' || auth === 'None'))
+    );
+    const isError = isBenignProbe
+      ? false
+      : ((tool ? entry?.result !== 'Success' : false) || status >= 400 || Boolean(entry?.error));
+    const isHealth = !tool && !isOauth && !isError && (entry?.category === 'health' || isMcpEndpoint);
+    const codemodeTools = isCodemode ? extractCodemodeTools(entry) : [];
+
+    const zh = isZh();
+    let badgeLabel = tool;
+    if (!tool) {
+      if (isOauth) {
+        if (pathOnly.includes('/.well-known/')) badgeLabel = zh ? 'OAuth 元数据' : 'OAuth Meta';
+        else if (pathOnly.endsWith('/register')) badgeLabel = zh ? 'OAuth 注册' : 'OAuth DCR';
+        else if (pathOnly.endsWith('/authorize')) badgeLabel = zh ? 'OAuth 授权' : 'OAuth Auth';
+        else if (pathOnly.endsWith('/token')) badgeLabel = zh ? 'OAuth 令牌' : 'OAuth Token';
+        else badgeLabel = 'OAuth';
+      } else if (isHealth) {
+        if (method === 'GET' && status === 405) badgeLabel = zh ? 'SSE 探针' : 'SSE Probe';
+        else if (status === 401) badgeLabel = zh ? '鉴权探针' : 'Auth Probe';
+        else if (method === 'HEAD') badgeLabel = zh ? '健康探针' : 'Health Check';
+        else if (status === 202) badgeLabel = zh ? '会话就绪' : 'Initialized';
+        else if (mcpMethod === 'tools/list') badgeLabel = zh ? '目录同步' : 'Tool Sync';
+        else badgeLabel = zh ? '协议握手' : 'Handshake';
+      } else {
+        badgeLabel = 'HTTP';
+      }
+    }
+
     return {
       status,
-      method: String(http?.method || (tool ? 'POST' : 'GET')).toUpperCase(),
+      method,
       isError,
+      isBenignProbe,
       isCodemode,
+      codemodeTools,
       isOauth,
+      isHealth,
+      badgeLabel,
+      mcpMethod,
       tool,
-      url
+      url,
+      pathOnly
     };
   }
 
@@ -489,9 +671,13 @@
     }
     if (state.workspace === 'diagnostics') {
       if (state.diagStream === stream) {
-        updateTelemetryStrip();
-        if (entryMatchesActiveFilters(stream, entry)) {
-          prependStreamRow(stream, entry);
+        if (stream === 'mcp') {
+          updateTelemetryStrip();
+          if (entryMatchesActiveFilters(stream, entry)) {
+            prependStreamRow(stream, entry);
+          }
+        } else if (entryMatchesActiveFilters(stream, entry)) {
+          appendConsoleLine(stream, entry);
         }
       }
     } else {
@@ -783,7 +969,7 @@
   }
 
   function renderVersionReadouts() {
-    const v = String(state.appVersion || '1.1.1').replace(/^v/i, '');
+    const v = String(state.appVersion || '1.1.2').replace(/^v/i, '');
     const tag = document.getElementById('sidebar-version-tag');
     if (tag) tag.textContent = `v${v}`;
     const core = document.getElementById('pref-core-version');
@@ -854,6 +1040,8 @@
     const isTimeout = lower.includes('did not become ready within');
 
     let displayMsg = String(errMsg || 'Unknown error');
+    const lastOutputIdx = displayMsg.indexOf('Last output:');
+    const lastOutputDetail = lastOutputIdx !== -1 ? displayMsg.slice(lastOutputIdx).trim() : '';
     if (isTimeout) {
       if (displayMsg.includes('cloudflare-named')) {
         displayMsg = t('Cloudflare tunnel failed to start within the timeout. Please check if your cloudflared config (config.yml) is correct and the token/credentials are valid.');
@@ -863,6 +1051,9 @@
         displayMsg = t('OpenAI tunnel failed to start within the timeout. Please check your network connection and verify your Tunnel ID/API Key.');
       } else {
         displayMsg = t('Tunnel failed to start within the timeout. Please check your network and configuration.');
+      }
+      if (lastOutputDetail) {
+        displayMsg = `${displayMsg}\n\n${lastOutputDetail}`;
       }
     }
 
@@ -1086,7 +1277,7 @@
         copyDisabled: !tunnelId,
         isWarningBox: !tunnelId,
         warningText: !tunnelId
-          ? (zh ? '请先在「隧道与沙箱」中填入 OpenAI Tunnel ID 与 API Key。' : 'Configure your OpenAI Tunnel ID and API Key in Tunnel & Sandbox.')
+          ? (zh ? '请先在「网络与隧道」中填入 OpenAI Tunnel ID 与 API Key。' : 'Configure your OpenAI Tunnel ID and API Key in Network & Tunnel.')
           : '',
         warningActionLabel: !tunnelId ? (zh ? '前往配置 →' : 'Configure →') : '',
         warningAction: !tunnelId ? () => { setWorkspace('tunnel'); document.getElementById('openai-tunnel-id')?.focus(); } : null
@@ -1118,8 +1309,8 @@
 
     if (isPlaceholder) {
       warningText = zh
-        ? '当前仍为占位域名（mcp.yourdomain.com）。请在「隧道与沙箱」中配置你的真实 HTTPS 端点。'
-        : 'Public endpoint is still a placeholder (mcp.yourdomain.com). Configure your real HTTPS domain in Tunnel & Sandbox.';
+        ? '当前仍为占位域名（mcp.yourdomain.com）。请在「网络与隧道」中配置你的真实 HTTPS 端点。'
+        : 'Public endpoint is still a placeholder (mcp.yourdomain.com). Configure your real HTTPS domain in Network & Tunnel.';
       warningActionLabel = zh ? '配置端点 →' : 'Configure Endpoint →';
       warningAction = () => {
         setWorkspace('tunnel');
@@ -1129,7 +1320,7 @@
       warningText = zh
         ? '当前端点使用 http:// 明文协议。Gemini 开发者模式与 ChatGPT 要求有效的 https:// 公网地址。'
         : 'Endpoint uses http:// instead of https://. Gemini Developer Mode and ChatGPT require a valid HTTPS URL.';
-      warningActionLabel = zh ? '修复为 HTTPS →' : 'Fix in Tunnel & Sandbox →';
+      warningActionLabel = zh ? '修复为 HTTPS →' : 'Fix in Network & Tunnel →';
       warningAction = () => {
         setWorkspace('tunnel');
         document.getElementById('mcp-url')?.focus();
@@ -1280,14 +1471,14 @@
         list.className = 'steps-list';
         list.append(
           createStepItem(1, zh
-            ? ['打开 Gemini 连接器设置页 ', { tag: 'code', text: 'gemini.google.com/customize/connectors' }, '。']
-            : ['Open Gemini Connectors at ', { tag: 'code', text: 'gemini.google.com/customize/connectors' }, '.']),
+            ? ['点击上方 ', { tag: 'strong', text: '复制服务器 URL' }, '，再点击右侧 ', { tag: 'strong', text: '打开 Gemini 连接器 ↗' }, '。']
+            : ['Click ', { tag: 'strong', text: 'Copy Server URL' }, ' above, then click ', { tag: 'strong', text: 'Open Gemini Connectors ↗' }, '.']),
           createStepItem(2, zh
-            ? ['点击 ', { tag: 'strong', text: '+ Create new' }, '，粘贴上方完整 ', { tag: 'strong', text: 'MCP 服务器端点 URL' }, '。']
-            : ['Click ', { tag: 'strong', text: '+ Create new' }, ' and paste the ', { tag: 'strong', text: 'MCP Server Endpoint URL' }, ' above.']),
+            ? ['点击 ', { tag: 'strong', text: '+ Create new' }, ' 粘贴端点 URL（默认动态注册保持 Additional Settings 中的 Client ID / Secret 留空）。']
+            : ['Click ', { tag: 'strong', text: '+ Create new' }, ' and paste the URL (leave Client ID / Secret blank for automatic DCR + PKCE).']),
           createStepItem(3, zh
-            ? ['如使用默认动态注册，将 Additional Settings 中的 Client ID / Secret 留空；完成 ', { tag: 'strong', text: 'OAuth 2.1 授权码' }, ' 审批（输入你的 Aura 管理员密码）即可，Aura 自动提供 ', { tag: 'code', text: 'CIMD + PRM' }, ' 元数据。']
-            : ['Leave Client ID / Secret blank for automatic DCR + PKCE (or paste your static values below), then approve the ', { tag: 'strong', text: 'OAuth 2.1 Web Passcode' }, ' prompt with your Aura Admin Password; ', { tag: 'code', text: 'CIMD + PRM' }, ' metadata is served automatically.'])
+            ? ['在弹出的授权页输入 Aura ', { tag: 'strong', text: '管理员密码' }, ' 完成连接（对话中用 ', { tag: 'code', text: '@Aura' }, ' 即可调用）。']
+            : ['Enter your Aura ', { tag: 'strong', text: 'Admin Password' }, ' on the OAuth prompt to finish connecting, then invoke with ', { tag: 'code', text: '@Aura' }, '.'])
         );
         container.appendChild(list);
       }
@@ -1320,11 +1511,11 @@
       list.className = 'steps-list';
       list.append(
         createStepItem(1, zh
-          ? ['将上方 ', { tag: 'strong', text: 'MCP 服务器端点 URL' }, ' 粘贴到 ChatGPT Custom Connector 或 Claude Remote MCP 配置中，并使用管理员密码完成 OAuth 授权。']
-          : ['Paste the ', { tag: 'strong', text: 'MCP Server Endpoint URL' }, ' into ChatGPT Custom Connector or Claude Remote MCP and approve OAuth with your Admin Password.']),
+          ? ['点击上方 ', { tag: 'strong', text: '复制服务器 URL' }, ' 与 ', { tag: 'strong', text: '打开 ChatGPT 连接器 ↗' }, '（或 Claude Remote MCP 设置），粘贴端点 URL 并输入管理员密码完成 OAuth 授权。']
+          : ['Click ', { tag: 'strong', text: 'Copy Server URL' }, ' and ', { tag: 'strong', text: 'Open ChatGPT Connectors ↗' }, ' above (or open Claude Remote MCP), paste the URL, and approve OAuth with your Admin Password.']),
         createStepItem(2, zh
-          ? ['未开启仅 Codemode 时，Aura 会同时保留 ', { tag: 'code', text: 'request_capabilities' }, ' → ', { tag: 'code', text: 'execute_pi_tool' }, ' 兼容链路，适配不支持动态刷新 Schema 的客户端。']
-          : ['When not in Codemode-Only, Aura preserves ', { tag: 'code', text: 'request_capabilities' }, ' → ', { tag: 'code', text: 'execute_pi_tool' }, ' compatibility for clients that do not hot-reload tool schemas.'])
+          ? ['默认混合模式下置顶暴露 ', { tag: 'code', text: 'codemode' }, ' 与精准文件工具；如需极简单一入口，可在「能力配置」中切至「仅 Codemode」。']
+          : ['Hybrid mode places ', { tag: 'code', text: 'codemode' }, ' first alongside direct file tools; switch to Codemode-Only in Capabilities for a single unified entry point.'])
       );
       container.appendChild(list);
     }
@@ -1343,31 +1534,112 @@
     container.appendChild(summaryBar);
   }
 
+  const HASHLINE_CORE_TOOLS = ['replace', 'replace_match', 'insert'];
+  function computeHybridDirectSet(selectedNames) {
+    const selected = new Set(selectedNames);
+    const hasHashline = HASHLINE_CORE_TOOLS.some(name => selected.has(name));
+    const candidates = hasHashline
+      ? ['read', 'replace', 'replace_match', 'insert', 'write']
+      : ['read', 'edit', 'write'];
+    return new Set(candidates.filter(name => selected.has(name)));
+  }
+
+  let piMcpServers = [];
+  let disabledMcpServerSet = new Set();
+
+  function getActiveMcpToolTotal() {
+    return piMcpServers
+      .filter(item => !disabledMcpServerSet.has(item.server))
+      .reduce((sum, item) => sum + (Number(item.toolCount) || 0), 0);
+  }
+
+  function syncCoreSupersededState() {
+    const piEnabled = isSwitchChecked('pi-enabled-toggle');
+    const coreToggle = document.getElementById('default-capabilities-toggle');
+    const panel = document.getElementById('default-tools-panel');
+    const piRuntimeControls = document.getElementById('pi-runtime-controls');
+    const piToolsPanel = document.getElementById('pi-tools-panel');
+    if (piRuntimeControls) {
+      piRuntimeControls.style.display = piEnabled ? 'flex' : 'none';
+      if (piEnabled) {
+        requestAnimationFrame(() => updateSlider(document.getElementById('codemode-segmented')));
+      }
+    }
+    if (piToolsPanel) {
+      piToolsPanel.style.display = piEnabled ? '' : 'none';
+    }
+    if (coreToggle) {
+      coreToggle.disabled = piEnabled;
+      coreToggle.style.opacity = piEnabled ? '0.45' : '';
+      coreToggle.style.pointerEvents = piEnabled ? 'none' : '';
+    }
+    if (panel) {
+      const coreEnabled = isSwitchChecked('default-capabilities-toggle');
+      panel.style.display = coreEnabled ? 'grid' : 'none';
+      panel.classList.toggle('is-superseded', piEnabled);
+    }
+    updateDefaultToolsSummary();
+  }
+
+  function renderSubMcpPills() {
+    const row = document.getElementById('codemode-mcp-row');
+    const container = document.getElementById('codemode-mcp-pills');
+    if (!row || !container) return;
+    const piEnabled = isSwitchChecked('pi-enabled-toggle');
+    if (!piEnabled || piMcpServers.length === 0) {
+      row.style.display = 'none';
+      container.replaceChildren();
+      return;
+    }
+    row.style.display = 'flex';
+    container.replaceChildren();
+    for (const item of piMcpServers) {
+      const active = !disabledMcpServerSet.has(item.server);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mcp-pill-btn';
+      btn.setAttribute('aria-pressed', String(active));
+      btn.title = item.summary || item.namespace;
+      btn.textContent = `${active ? '✓ ' : ''}${item.server} (${item.toolCount})`;
+      btn.addEventListener('click', () => {
+        if (disabledMcpServerSet.has(item.server)) {
+          disabledMcpServerSet.delete(item.server);
+        } else {
+          disabledMcpServerSet.add(item.server);
+        }
+        renderSubMcpPills();
+        renderCodemodeMeter();
+        renderConnectWorkspace();
+        updateDirtyState();
+      });
+      container.appendChild(btn);
+    }
+  }
+
   function getExposureSummaryLine() {
     const zh = isZh();
     const coreEnabled = document.getElementById('default-capabilities-toggle')?.getAttribute('aria-checked') === 'true';
     const coreCount = coreEnabled ? getSelectedDefaultToolNames().length : 0;
     const piEnabled = document.getElementById('pi-enabled-toggle')?.getAttribute('aria-checked') === 'true';
-    const piCount = piEnabled ? getSelectedPiToolNames().length : 0;
+    const piNames = piEnabled ? getSelectedPiToolNames() : [];
+    const piCount = piNames.length;
+    const directSet = computeHybridDirectSet(piNames);
+    const directCount = directSet.size;
+    const mcpToolsCount = getActiveMcpToolTotal();
 
     if (!piEnabled) {
       return zh
-        ? `当前暴露：${coreCount} 个 Aura 核心工具（Pi 能力注册表未开启）`
+        ? `当前暴露：${coreCount} 个 Aura 系统核心工具（Pi 注册表未开启）`
         : `Serving ${coreCount} Aura Core tool${coreCount === 1 ? '' : 's'} (Pi registry disabled)`;
     }
     if (state.codemode === 'only') {
       return zh
-        ? `当前暴露：仅 1 个 codemode 统一入口 · ${coreCount} 个核心与 ${piCount} 个已选 Pi 工具在 QuickJS 沙箱内调用`
-        : `Serving 1 unified tool (codemode) · ${coreCount} Core + ${piCount} selected Pi tools bridged inside QuickJS`;
-    }
-    if (state.codemode === 'hybrid') {
-      return zh
-        ? `当前暴露：codemode (QuickJS 沙箱) + ${coreCount} 个核心工具 + ${piCount} 个已选 Pi 工具`
-        : `Serving codemode (QuickJS WASM) + ${coreCount} Core + ${piCount} selected Pi tools`;
+        ? `当前暴露：仅 1 个 codemode 入口 · 沙箱聚合 ${piCount} 个 Pi 工具${mcpToolsCount > 0 ? ` + ${mcpToolsCount} 个子 MCP 工具` : ''}`
+        : `Serving 1 unified tool (codemode) · ${piCount} Pi tools${mcpToolsCount > 0 ? ` + ${mcpToolsCount} sub-MCP tools` : ''} inside QuickJS`;
     }
     return zh
-      ? `当前暴露：${coreCount} 个核心工具 + 按需 Pi 桥接 (request_capabilities，${piCount} 个目录工具)`
-      : `Serving ${coreCount} Aura Core tools + on-demand Pi bridge (request_capabilities, ${piCount} allowed)`;
+      ? `当前暴露：codemode（置顶）+ ${directCount} 个直连文件工具 · 沙箱内聚合其余 Pi 工具${mcpToolsCount > 0 ? `与 ${mcpToolsCount} 个子 MCP 工具` : ''}`
+      : `Serving codemode (first) + ${directCount} direct file tools · remaining Pi${mcpToolsCount > 0 ? ` & ${mcpToolsCount} sub-MCP` : ''} tools inside QuickJS`;
   }
 
   /* =====================================================================
@@ -1375,10 +1647,13 @@
      ===================================================================== */
   async function refreshTokens() {
     const heading = document.getElementById('tokens-heading');
-    const listEl = document.getElementById('tokens-list');
     const tokensContainer = document.getElementById('tokens-container');
     const openaiNotice = document.getElementById('openai-connections-notice');
     const refreshBtn = document.getElementById('refresh-tokens-btn');
+    const accessBlock = document.getElementById('oauth-access-block');
+    const staticCard = document.getElementById('static-oauth-card');
+    if (accessBlock) accessBlock.style.display = state.tunnelMode === 'openai' ? 'none' : '';
+    if (staticCard) staticCard.style.display = state.tunnelMode === 'openai' ? 'none' : '';
     const zh = isZh();
 
     if (state.tunnelMode === 'openai') {
@@ -1408,6 +1683,10 @@
     const tokensContainer = document.getElementById('tokens-container');
     const openaiNotice = document.getElementById('openai-connections-notice');
     const refreshBtn = document.getElementById('refresh-tokens-btn');
+    const accessBlock = document.getElementById('oauth-access-block');
+    const staticCard = document.getElementById('static-oauth-card');
+    if (accessBlock) accessBlock.style.display = state.tunnelMode === 'openai' ? 'none' : '';
+    if (staticCard) staticCard.style.display = state.tunnelMode === 'openai' ? 'none' : '';
     if (!listEl) return;
     const zh = isZh();
 
@@ -1519,6 +1798,10 @@
   function updateDefaultToolsSummary() {
     const summary = document.getElementById('default-tools-summary');
     if (!summary) return;
+    if (isSwitchChecked('pi-enabled-toggle')) {
+      summary.textContent = t('Superseded by Pi tools');
+      return;
+    }
     const enabled = isSwitchChecked('default-capabilities-toggle');
     if (!enabled) {
       summary.textContent = isZh() ? '已停用' : 'Disabled';
@@ -1631,10 +1914,18 @@
     return source || 'Unknown source';
   }
 
+  function isSelectablePiToolName(name) {
+    return Boolean(name) && name !== 'codemode' && !String(name).startsWith('mcp__');
+  }
+
+  function getSelectablePiCatalog() {
+    return piCapabilityTools.filter(tool => isSelectablePiToolName(tool?.name));
+  }
+
   function getSelectedPiToolNames() {
     if (!piCapabilitiesLoaded) {
       return Array.from(savedSnapshot?.piTools || [])
-        .filter(name => !String(name).endsWith('__*'))
+        .filter(isSelectablePiToolName)
         .sort();
     }
     return Array.from(document.querySelectorAll('#pi-tools-list .pi-tool-checkbox:checked'))
@@ -1645,43 +1936,22 @@
   function getComparableSavedPiTools() {
     const raw = Array.isArray(savedSnapshot?.piTools) ? savedSnapshot.piTools : [];
     if (!piCapabilitiesLoaded) {
-      return raw.filter(name => !String(name).endsWith('__*')).sort();
+      return raw.filter(isSelectablePiToolName).sort();
     }
     const savedSet = new Set(raw);
-    return piCapabilityTools
-      .filter(tool => isPiToolSelectedInSet(savedSet, tool.name))
+    return getSelectablePiCatalog()
+      .filter(tool => savedSet.has(tool.name))
       .map(tool => tool.name)
       .sort();
   }
 
   function buildPersistedPiTools() {
     if (!piCapabilitiesLoaded) {
-      return Array.from(savedSnapshot?.piTools || []).sort();
+      return Array.from(savedSnapshot?.piTools || [])
+        .filter(isSelectablePiToolName)
+        .sort();
     }
-    const checked = new Set(getSelectedPiToolNames());
-    const result = new Set(checked);
-    const byNamespace = new Map();
-    for (const tool of piCapabilityTools) {
-      const ns = extractMcpNamespace(tool.name);
-      if (!ns || tool.usesPiDefaultModel) continue;
-      if (!byNamespace.has(ns)) byNamespace.set(ns, []);
-      byNamespace.get(ns).push(tool.name);
-    }
-    for (const [ns, names] of byNamespace.entries()) {
-      if (names.length > 0 && names.every(name => checked.has(name))) {
-        result.add(`${ns}__*`);
-      }
-    }
-    // Preserve namespace wildcards for temporarily disconnected MCP servers
-    for (const entry of (savedSnapshot?.piTools || [])) {
-      if (String(entry).endsWith('__*')) {
-        const ns = String(entry).slice(0, -3);
-        if (!byNamespace.has(ns)) {
-          result.add(entry);
-        }
-      }
-    }
-    return Array.from(result).sort();
+    return getSelectedPiToolNames();
   }
 
   function estimatePiToolSchemaTokens(toolName) {
@@ -1703,16 +1973,24 @@
     const coreEnabled = isSwitchChecked('default-capabilities-toggle');
     const coreSelected = coreEnabled ? getSelectedDefaultToolNames() : [];
     const piEnabled = isSwitchChecked('pi-enabled-toggle');
-    const piSelected = piEnabled ? getSelectedPiToolNames() : [];
-    const allowModel = isSwitchChecked('pi-allow-model-tools-toggle');
-    const effectivePiSelected = piSelected.filter(name => {
-      const found = piCapabilityTools.find(tool => tool.name === name);
-      return allowModel || !found?.usesPiDefaultModel;
-    });
+    const effectivePiSelected = piEnabled ? getSelectedPiToolNames() : [];
 
     const coreTokens = coreSelected.length * 220;
+    const mcpToolTotal = getActiveMcpToolTotal();
+    const codemodeToolPresent = piCapabilitiesLoaded && piCapabilityTools.some(tool => tool.name === 'codemode');
+    const codemodeSchemaTokens = codemodeToolPresent
+      ? estimatePiToolSchemaTokens('codemode')
+      : (effectivePiSelected.length > 0 ? Math.min(3100, 680 + effectivePiSelected.length * 80) : 520);
+    const directSet = computeHybridDirectSet(effectivePiSelected);
+    const directFileNames = effectivePiSelected.filter(name => directSet.has(name));
+    const directFileTokens = directFileNames.reduce((sum, name) => sum + estimatePiToolSchemaTokens(name), 0);
     const piSelectedTokens = effectivePiSelected.reduce((sum, name) => sum + estimatePiToolSchemaTokens(name), 0);
-    const fullDirectBaseline = Math.max(coreTokens + piSelectedTokens + (piEnabled ? 460 : 0), 340);
+    const unbundledMcpTokens = mcpToolTotal * 260;
+    const fullDirectBaseline = Math.max(
+      piSelectedTokens + unbundledMcpTokens + 460,
+      codemodeSchemaTokens + directFileTokens,
+      340
+    );
 
     const zh = isZh();
     const versionBadge = state.piVersion ? `Pi ${state.piVersion}` : 'Pi';
@@ -1724,39 +2002,32 @@
     let captionNodes = [];
 
     if (!piEnabled) {
-      title = zh ? '仅 Aura 核心工具（Pi 注册表已关闭）' : 'Aura Core Only (Pi Registry Disabled)';
+      title = zh ? 'Aura 系统核心工具（默认兜底）' : 'Aura System Core Tools (Default)';
       badgeText = zh ? '核心' : 'Core';
       exposedTools = coreSelected.length;
       tokens = coreTokens;
       captionNodes = zh
-        ? [`当前向客户端暴露 ${coreSelected.length} 个 Aura 核心工具；开启 Pi 能力注册表后可启用 QuickJS `]
-        : [`Exposing ${coreSelected.length} Aura Core tool${coreSelected.length === 1 ? '' : 's'}. Enable Pi Capabilities Registry to activate QuickJS `];
+        ? [`当前暴露 ${coreSelected.length} 个 Aura 原生系统工具；开启 Pi 能力注册表后将自动由 Pi 工具接管覆盖并启用 `]
+        : [`Exposing ${coreSelected.length} Aura system tool${coreSelected.length === 1 ? '' : 's'}. Enabling Pi Registry automatically supersedes them and activates `];
       captionNodes.push({ tag: 'code', text: 'codemode' });
-      captionNodes.push(zh ? ' 沙箱。' : ' sandboxing.');
+      captionNodes.push('。');
     } else if (state.codemode === 'only') {
       exposedTools = 1;
-      tokens = 340;
-      title = zh ? '仅 Codemode 极简暴露（QuickJS 沙箱）' : 'Codemode-Only Minimal Surface';
+      tokens = codemodeSchemaTokens;
+      title = zh ? '仅 Codemode 极简暴露（单入口沙箱）' : 'Codemode-Only Minimal Surface';
       badgeText = zh ? '仅沙箱' : 'Only';
       captionNodes = zh
-        ? ['将客户端可见的 ', { tag: 'code', text: 'tools/list' }, ' 收口为单一 ', { tag: 'code', text: 'codemode' }, ` 入口；${coreSelected.length} 个核心与 ${effectivePiSelected.length} 个已选 Pi 工具全部在 QuickJS 沙箱内通过 `, { tag: 'code', text: 'tools.*()' }, ' 调用。']
-        : ['Collapses client ', { tag: 'code', text: 'tools/list' }, ' to a single ', { tag: 'code', text: 'codemode' }, ` tool. ${coreSelected.length} Core + ${effectivePiSelected.length} allowed Pi tools run inside QuickJS via `, { tag: 'code', text: 'tools.*()' }, '.'];
-    } else if (state.codemode === 'hybrid') {
-      exposedTools = 1 + coreSelected.length + (effectivePiSelected.length > 0 ? 1 : 0);
-      tokens = coreTokens + 340 + (effectivePiSelected.length > 0 ? 240 : 0);
-      title = zh ? '混合模式（Codemode 沙箱 + 核心工具）' : 'Hybrid Exposure (Codemode + Core Tools)';
+        ? ['客户端 ', { tag: 'code', text: 'tools/list' }, ' 仅暴露唯一 ', { tag: 'code', text: 'codemode' }, ` 入口（Aura 原生工具已自动屏蔽）；${effectivePiSelected.length} 个 Pi 工具${mcpToolTotal > 0 ? `与 ${mcpToolTotal} 个子 MCP 工具` : ''}全部合入 QuickJS 沙箱调用。`]
+        : ['Collapses ', { tag: 'code', text: 'tools/list' }, ' to ', { tag: 'code', text: 'codemode' }, ` only (Aura Core superseded). ${effectivePiSelected.length} Pi tools${mcpToolTotal > 0 ? ` + ${mcpToolTotal} sub-MCP tools` : ''} run inside QuickJS.`];
+    } else {
+      exposedTools = 1 + directFileNames.length;
+      tokens = codemodeSchemaTokens + directFileTokens;
+      const sandboxCount = Math.max(0, effectivePiSelected.length - directFileNames.length);
+      title = zh ? '混合模式（Codemode 置顶 + 直连文件编辑）' : 'Hybrid Exposure (Codemode First + Direct File Tools)';
       badgeText = zh ? '混合' : 'Hybrid';
       captionNodes = zh
-        ? ['同时暴露 ', { tag: 'code', text: 'codemode' }, ` 沙箱与 ${coreSelected.length} 个核心工具，并在沙箱内桥接 ${effectivePiSelected.length} 个已选 Pi 工具；推荐用于 Gemini 开发者模式。`]
-        : ['Exposes ', { tag: 'code', text: 'codemode' }, ` alongside ${coreSelected.length} Core tool${coreSelected.length === 1 ? '' : 's'} while bridging ${effectivePiSelected.length} Pi tool${effectivePiSelected.length === 1 ? '' : 's'} internally. Recommended for Gemini DevMode.`];
-    } else {
-      exposedTools = coreSelected.length + effectivePiSelected.length + 2;
-      tokens = fullDirectBaseline;
-      title = zh ? '标准直连暴露（Codemode 已关闭）' : 'Standard Direct Exposure (Codemode Off)';
-      badgeText = zh ? '直连' : 'Off';
-      captionNodes = zh
-        ? ['直接暴露已选核心工具，并通过 ', { tag: 'code', text: 'request_capabilities' }, ' / ', { tag: 'code', text: 'execute_pi_tool' }, ` 按需激活 ${effectivePiSelected.length} 个白名单 Pi 工具。`]
-        : ['Exposes Aura Core tools directly plus ', { tag: 'code', text: 'request_capabilities' }, ' / ', { tag: 'code', text: 'execute_pi_tool' }, ` for ${effectivePiSelected.length} allowed Pi tool${effectivePiSelected.length === 1 ? '' : 's'}.`];
+        ? ['置顶常驻暴露 ', { tag: 'code', text: 'codemode' }, ` 与 ${directFileNames.length} 个精准文件工具（Aura 原生工具已自动接管屏蔽），其余 ${sandboxCount} 个命令/搜索工具${mcpToolTotal > 0 ? `及 ${mcpToolTotal} 个子 MCP 工具` : ''}全部合入沙箱。`]
+        : ['Places ', { tag: 'code', text: 'codemode' }, ` first alongside ${directFileNames.length} direct file tools (superseding Aura Core), merging ${sandboxCount} search/shell tools${mcpToolTotal > 0 ? ` and ${mcpToolTotal} sub-MCP tools` : ''} into QuickJS.`];
     }
 
     const savedPct = piEnabled && fullDirectBaseline > tokens
@@ -1788,13 +2059,13 @@
     }
     if (sidebarBadge) {
       sidebarBadge.textContent = badgeText;
-      sidebarBadge.className = `nav-badge ${piEnabled && state.codemode !== 'off' ? 'is-cyan' : ''}`.trim();
+      sidebarBadge.className = `nav-badge ${piEnabled ? 'is-cyan' : ''}`.trim();
     }
     if (heroPill) {
       heroPill.textContent = piEnabled
         ? (zh ? `${versionBadge} · ${badgeText}` : `${versionBadge} · ${badgeText} Codemode`)
         : (zh ? 'Aura 核心工具' : 'Aura Core Only');
-      heroPill.className = `pill-tag ${piEnabled && state.codemode !== 'off' ? 'is-cyan' : ''}`.trim();
+      heroPill.className = `pill-tag ${piEnabled ? 'is-cyan' : ''}`.trim();
     }
   }
 
@@ -1802,8 +2073,9 @@
     const select = document.getElementById('pi-tools-plugin-select');
     if (!select) return;
     const previous = select.value || 'all';
+    const selectable = getSelectablePiCatalog();
     const counts = new Map();
-    for (const tool of piCapabilityTools) {
+    for (const tool of selectable) {
       const plugin = getPiToolPlugin(tool);
       counts.set(plugin, (counts.get(plugin) || 0) + 1);
     }
@@ -1821,7 +2093,7 @@
       opt.textContent = `${label} (${count})`;
       return opt;
     };
-    select.appendChild(mkOption('all', t('All plugins'), piCapabilityTools.length));
+    select.appendChild(mkOption('all', t('All plugins'), selectable.length));
     for (const plugin of plugins) {
       select.appendChild(mkOption(plugin, t(plugin), counts.get(plugin)));
     }
@@ -1846,7 +2118,9 @@
     const summary = document.getElementById('pi-tools-summary');
     if (!summary) return;
     if (!piCapabilitiesLoaded) {
-      const savedCount = (savedSnapshot?.piTools || []).filter(name => !String(name).endsWith('__*')).length;
+      const savedCount = (savedSnapshot?.piTools || [])
+        .filter(name => name !== 'codemode' && !String(name).startsWith('mcp__'))
+        .length;
       summary.textContent = isZh()
         ? `${savedCount} 个已保存 · 点击「重新加载」检查工具列表`
         : `${savedCount} saved · click Reload to inspect registry`;
@@ -1854,7 +2128,7 @@
       return;
     }
     const enabledCount = getSelectedPiToolNames().length;
-    const totalCount = piCapabilityTools.length;
+    const totalCount = getSelectablePiCatalog().length;
     const visibleCount = getVisiblePiToolCheckboxes().length;
     summary.textContent = isZh()
       ? `${enabledCount} 个已启用 · 显示 ${visibleCount} / ${totalCount} 个工具`
@@ -1904,9 +2178,11 @@
 
     if (!preserveTools) {
       piCapabilityTools = Array.isArray(result?.tools) ? result.tools : [];
+      piMcpServers = Array.isArray(result?.mcpServers) ? result.mcpServers : [];
       piCapabilitiesLoaded = true;
       state.piVersion = result?.available && result?.version ? String(result.version) : '';
     }
+    renderSubMcpPills();
 
     if (versionBadge) {
       versionBadge.textContent = state.piVersion ? `Pi ${state.piVersion}` : (result?.available ? 'Pi' : t('Pi unavailable'));
@@ -1942,8 +2218,12 @@
       return;
     }
 
+    const selectableTools = getSelectablePiCatalog();
+    const currentHybridDirect = computeHybridDirectSet(
+      selectableTools.filter(tool => isPiToolSelectedInSet(previouslySelected, tool.name)).map(t => t.name)
+    );
     const fragment = document.createDocumentFragment();
-    for (const tool of piCapabilityTools) {
+    for (const tool of selectableTools) {
       const row = document.createElement('div');
       row.className = 'pi-tool-row';
       const plugin = getPiToolPlugin(tool);
@@ -1969,10 +2249,6 @@
       checkbox.id = `pi-tool-${String(tool.name || '').replace(/[^A-Za-z0-9_-]/g, '-')}`;
       checkbox.checked = isPiToolSelectedInSet(previouslySelected, tool.name);
       checkbox.addEventListener('change', () => {
-        if (checkbox.checked && tool.usesPiDefaultModel && !isSwitchChecked('pi-allow-model-tools-toggle')) {
-          setSwitchChecked('pi-allow-model-tools-toggle', true);
-          showToast(isZh() ? '已自动开启「允许消耗 Pi 模型的工具」' : 'Enabled Pi model-backed tools for subagent', 'info');
-        }
         updatePiToolsSummary();
         renderCodemodeMeter();
         renderConnectWorkspace();
@@ -1995,15 +2271,15 @@
       badges.appendChild(nameEl);
 
       const pluginPill = document.createElement('span');
-      pluginPill.className = `pill-tag ${tool.name === 'codemode' ? 'is-cyan' : ''}`.trim();
+      pluginPill.className = 'pill-tag';
       pluginPill.textContent = t(plugin);
       badges.appendChild(pluginPill);
 
-      if (tool.usesPiDefaultModel) {
-        const modelWarn = document.createElement('span');
-        modelWarn.className = 'pill-tag is-warning';
-        modelWarn.textContent = t('May use Pi model tokens');
-        badges.appendChild(modelWarn);
+      if (currentHybridDirect.has(tool.name)) {
+        const directBadge = document.createElement('span');
+        directBadge.className = 'pill-tag is-cyan';
+        directBadge.textContent = t('Direct in Hybrid');
+        badges.appendChild(directBadge);
       }
 
       top.appendChild(badges);
@@ -2093,13 +2369,10 @@
     codemodeMode = state.codemode
   ) {
     if (!piEnabled) return mcpInstructionDefaults.basic || '';
-    if (codemodeMode === 'only' && (mcpInstructionDefaults.codemodeOnly || mcpInstructionDefaults.only)) {
-      return mcpInstructionDefaults.codemodeOnly || mcpInstructionDefaults.only;
+    if (codemodeMode === 'only') {
+      return mcpInstructionDefaults.codemodeOnly || mcpInstructionDefaults.only || '';
     }
-    if (codemodeMode === 'hybrid' && (mcpInstructionDefaults.codemodeHybrid || mcpInstructionDefaults.hybrid)) {
-      return mcpInstructionDefaults.codemodeHybrid || mcpInstructionDefaults.hybrid;
-    }
-    return mcpInstructionDefaults.pi || mcpInstructionDefaults.basic || '';
+    return mcpInstructionDefaults.codemodeHybrid || mcpInstructionDefaults.hybrid || '';
   }
 
   function isBuiltInInstructionPreset(text) {
@@ -2111,7 +2384,16 @@
       mcpInstructionDefaults.codemodeOnly,
       mcpInstructionDefaults.codemodeHybrid
     ].filter(Boolean).map(s => s.trim());
-    return presets.includes(trimmed);
+    if (presets.includes(trimmed)) return true;
+    return (
+      (trimmed.startsWith('Aura local MCP bridge (') && trimmed.includes('- Sandbox boundaries:')) ||
+      (trimmed.startsWith('You are connected to the Aura') &&
+        (trimmed.includes('Please follow these principles:') ||
+          trimmed.includes('Please strictly adhere to the following execution rules:'))) ||
+      ((trimmed.startsWith('你已连接 Aura 本地 MCP 服务器。') || trimmed.startsWith('你已接入 Aura')) &&
+        (trimmed.includes('在与我交互时，请遵循以下原则：') ||
+          trimmed.includes('请严格遵守以下执行规范：')))
+    );
   }
 
   function updateInstructionsToggleLabel() {
@@ -2731,11 +3013,8 @@
       if (state.diagFilter === 'ok' && cls.isError) return false;
       if (state.diagFilter === 'error' && !cls.isError) return false;
       if (state.diagFilter === 'codemode' && !cls.isCodemode) return false;
+      if (state.diagFilter === 'health' && !cls.isHealth) return false;
       if (state.diagFilter === 'oauth' && !cls.isOauth) return false;
-    } else {
-      const cls = classifySystemEntry(entry);
-      if (state.diagFilter === 'ok' && cls.isError) return false;
-      if (state.diagFilter === 'error' && !cls.isError) return false;
     }
 
     if (currentLogSearchQuery) {
@@ -2744,21 +3023,131 @@
     return true;
   }
 
+  function formatMethodBadgeClass(method) {
+    if (method === 'GET') return 'badge-mono badge-method badge-get';
+    if (method === 'POST') return 'badge-mono badge-method badge-post';
+    return 'badge-mono badge-method badge-head';
+  }
+
+  function formatStatusBadgeClass(cls) {
+    if (cls.isBenignProbe) return 'badge-mono badge-status badge-muted';
+    if (cls.status >= 500) return 'badge-mono badge-status badge-5xx';
+    if (cls.status >= 400) return 'badge-mono badge-status badge-4xx';
+    if (cls.status >= 300) return 'badge-mono badge-status badge-3xx';
+    return 'badge-mono badge-status badge-2xx';
+  }
+
   function formatMcpSummary(entry, cls) {
+    if (cls.isCodemode) {
+      return extractCodemodeFirstPath(entry);
+    }
     if (cls.tool) {
       const params = entry.params || {};
       if (params.command) return String(params.command);
-      if (params.path) return String(params.path);
-      if (params.skill) return `${params.skill} (${params.path || 'SKILL.md'})`;
-      if (typeof params.code === 'string') return params.code.replace(/\s+/g, ' ').trim();
-      if (typeof params.script === 'string') return params.script.replace(/\s+/g, ' ').trim();
+      const compactFile = params.path ? formatCompactPath(params.path) : "";
+      if (params.remove_from && params.remove_to) {
+        const range = params.remove_from === params.remove_to
+          ? `anchor ${params.remove_from}`
+          : `anchors ${params.remove_from} → ${params.remove_to}`;
+        return compactFile ? `${compactFile} · ${range}` : range;
+      }
+      if (params.replace_from && params.replace_to) {
+        const range = params.replace_from === params.replace_to
+          ? `anchor ${params.replace_from} · "${String(params.match || "").slice(0, 32)}"`
+          : `anchors ${params.replace_from} → ${params.replace_to}`;
+        return compactFile ? `${compactFile} · ${range}` : range;
+      }
+      if (params.anchor) {
+        const ins = `anchor ${params.anchor} (${params.direction || "after"})`;
+        return compactFile ? `${compactFile} · ${ins}` : ins;
+      }
+      if (params.skill) return `${params.skill} (${compactFile || 'SKILL.md'})`;
+      if (compactFile) {
+        const off = params.offset !== undefined && params.offset !== 1 ? `:${params.offset}` : "";
+        return `${compactFile}${off}`;
+      }
       const raw = JSON.stringify(params);
       return raw === '{}' ? (entry.mcpMethod || 'tools/call') : raw;
+    }
+    const zh = isZh();
+    const p = cls.pathOnly || "/mcp";
+    if (cls.isOauth) {
+      if (p.includes('oauth-protected-resource')) return zh ? '受保护资源元数据 (RFC 9728 PRM)' : 'Protected resource metadata (RFC 9728 PRM)';
+      if (p.includes('oauth-authorization-server') || p.includes('openid-configuration')) {
+        return zh ? '授权服务器元数据 (RFC 8414)' : 'Authorization server metadata (RFC 8414)';
+      }
+      if (p.endsWith('/register')) return zh ? '动态客户端注册 (DCR)' : 'Dynamic client registration (DCR)';
+      if (p.endsWith('/authorize')) {
+        return cls.method === 'POST'
+          ? (zh ? '提交授权密码审批' : 'Passcode approval submit')
+          : (zh ? '打开网页授权页' : 'Authorization prompt');
+      }
+      if (p.endsWith('/token')) return zh ? '签发 / 刷新访问令牌' : 'Token exchange / refresh';
+      return zh ? 'OAuth 2.1 授权请求' : 'OAuth 2.1 request';
+    }
+    if (cls.isHealth) {
+      if (cls.method === 'GET' && cls.status === 405) {
+        return zh ? '无状态 Streamable HTTP 流探针' : 'Stateless SSE stream probe';
+      }
+      if (cls.status === 401) {
+        return zh ? 'OAuth 鉴权入口探测 (WWW-Authenticate)' : 'OAuth PRM challenge probe';
+      }
+      if (cls.method === 'HEAD') {
+        return zh ? '端点健康连通检查' : 'Endpoint reachability check';
+      }
+      if (cls.status === 202) {
+        return zh ? '会话就绪确认 (notifications/initialized)' : 'Session initialized (notifications/initialized)';
+      }
+      if (cls.mcpMethod === 'tools/list') {
+        return entry.output || (zh ? '同步工具目录 (tools/list)' : 'Tool catalog sync (tools/list)');
+      }
+      return zh ? 'MCP 会话握手 / 健康检查' : 'MCP session handshake / ping';
     }
     return cls.url || '/';
   }
 
+  function createConsoleLineElement(entry) {
+    const cls = classifySystemEntry(entry);
+    const row = document.createElement('div');
+    row.className = `console-line ${cls.level === 'error' ? 'is-error' : ''}`.trim();
+
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'console-line-time';
+    timeSpan.textContent = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : '—';
+
+    const lvlSpan = document.createElement('span');
+    const lvlKind = cls.level === 'error' ? 'is-error' : (cls.level === 'warn' ? 'is-warn' : 'is-info');
+    lvlSpan.className = `console-line-lvl ${lvlKind}`;
+    lvlSpan.textContent = cls.level.toUpperCase();
+
+    const msgSpan = document.createElement('span');
+    msgSpan.className = 'console-line-msg';
+    const cleanMsg = cleanMcpUrl(entry.message || "");
+    msgSpan.textContent = entry.detail ? `${cleanMsg} ${JSON.stringify(entry.detail)}` : cleanMsg;
+
+    row.append(timeSpan, lvlSpan, msgSpan);
+    return row;
+  }
+
+  function appendConsoleLine(stream, entry) {
+    const container = getActiveStreamContainer(stream);
+    if (!container) return;
+    const emptyEl = container.querySelector('.pi-tools-empty');
+    if (emptyEl) emptyEl.remove();
+    const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 48;
+    container.appendChild(createConsoleLineElement(entry));
+    while (container.children.length > MAX_DOM_LOG_ITEMS) {
+      container.firstElementChild?.remove();
+    }
+    if (nearBottom) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }
+
   function createStreamRowElement(stream, entry) {
+    if (stream !== 'mcp') {
+      return createConsoleLineElement(entry);
+    }
     const id = getLogId(entry);
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -2770,78 +3159,92 @@
     dot.className = 'status-dot';
     const timeStr = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : '—';
 
-    if (stream === 'mcp') {
-      const cls = classifyMcpEntry(entry);
-      dot.style.background = cls.isError ? 'var(--danger)' : 'var(--success)';
+    const cls = classifyMcpEntry(entry);
+    dot.style.background = cls.isError ? 'var(--danger)' : 'var(--success)';
 
-      const methodBadge = document.createElement('span');
-      methodBadge.className = `badge-mono ${cls.method === 'GET' ? 'badge-get' : 'badge-post'}`;
-      methodBadge.textContent = cls.method;
+    const methodBadge = document.createElement('span');
+    methodBadge.className = formatMethodBadgeClass(cls.method);
+    methodBadge.textContent = cls.method;
 
-      const statusBadge = document.createElement('span');
-      statusBadge.className = `badge-mono ${cls.status >= 500 ? 'badge-5xx' : (cls.status >= 400 ? 'badge-4xx' : 'badge-2xx')}`;
-      statusBadge.textContent = String(cls.status);
+    const statusBadge = document.createElement('span');
+    statusBadge.className = formatStatusBadgeClass(cls);
+    statusBadge.textContent = String(cls.status);
 
-      const mid = document.createElement('div');
-      mid.style.display = 'flex';
-      mid.style.alignItems = 'center';
-      mid.style.gap = '8px';
-      mid.style.minWidth = '0';
+    const mid = document.createElement('div');
+    mid.style.display = 'flex';
+    mid.style.alignItems = 'center';
+    mid.style.gap = '6px';
+    mid.style.minWidth = '0';
+    mid.style.overflow = 'hidden';
 
-      const tagBadge = document.createElement('span');
-      if (cls.tool) {
-        tagBadge.className = `badge-mono ${cls.isCodemode ? 'badge-code' : 'badge-tool'}`;
-        tagBadge.textContent = cls.tool;
-      } else if (cls.isOauth) {
-        tagBadge.className = 'badge-mono badge-code';
-        tagBadge.textContent = 'OAuth';
-      } else {
-        tagBadge.className = 'badge-mono badge-muted';
-        tagBadge.textContent = 'HTTP';
+    if (cls.isCodemode) {
+      const mainPill = document.createElement('span');
+      mainPill.className = 'badge-mono badge-code';
+      mainPill.textContent = 'codemode';
+      mid.appendChild(mainPill);
+
+      const extracted = cls.codemodeTools;
+      if (extracted.length > 0) {
+        const visibleTools = extracted.slice(0, 4);
+        for (const tName of visibleTools) {
+          const pill = document.createElement('span');
+          pill.className = 'badge-mono badge-subtool';
+          pill.textContent = tName;
+          pill.title = `Codemode tools: ${extracted.join(", ")}`;
+          mid.appendChild(pill);
+        }
+        if (extracted.length > visibleTools.length) {
+          const more = document.createElement('span');
+          more.className = 'badge-mono badge-subtool';
+          more.textContent = `+${extracted.length - visibleTools.length}`;
+          more.title = extracted.join(", ");
+          mid.appendChild(more);
+        }
       }
 
-      const summarySpan = document.createElement('span');
-      summarySpan.className = 'stream-summary';
-      summarySpan.textContent = formatMcpSummary(entry, cls);
-      mid.append(tagBadge, summarySpan);
-
-      const msSpan = document.createElement('span');
-      msSpan.className = 'stream-ms';
-      msSpan.textContent = entry.duration !== undefined ? `${entry.duration}ms` : '';
-
-      const timeSpan = document.createElement('span');
-      timeSpan.className = 'stream-time';
-      timeSpan.textContent = timeStr;
-
-      btn.append(dot, methodBadge, statusBadge, mid, msSpan, timeSpan);
+      const summaryText = formatMcpSummary(entry, cls);
+      if (summaryText) {
+        const summarySpan = document.createElement('span');
+        summarySpan.className = 'stream-summary';
+        summarySpan.textContent = summaryText;
+        summarySpan.title = summaryText;
+        mid.appendChild(summarySpan);
+      }
     } else {
-      const cls = classifySystemEntry(entry);
-      const isWarn = cls.level === 'warn';
-      const isErr = cls.level === 'error';
-      dot.style.background = isErr ? 'var(--danger)' : (isWarn ? 'var(--warning)' : 'var(--success)');
+      const tagBadge = document.createElement('span');
+      if (cls.tool) {
+        tagBadge.className = 'badge-mono badge-tool';
+        tagBadge.textContent = cls.tool;
+      } else if (cls.isHealth) {
+        tagBadge.className = 'badge-mono badge-health';
+        tagBadge.textContent = cls.badgeLabel;
+      } else if (cls.isOauth) {
+        tagBadge.className = 'badge-mono badge-oauth';
+        tagBadge.textContent = cls.badgeLabel;
+      } else {
+        tagBadge.className = 'badge-mono badge-muted';
+        tagBadge.textContent = cls.badgeLabel;
+      }
+      mid.appendChild(tagBadge);
 
-      const levelBadge = document.createElement('span');
-      levelBadge.className = `badge-mono ${isErr ? 'badge-5xx' : (isWarn ? 'badge-warn' : 'badge-get')}`;
-      levelBadge.textContent = cls.level.toUpperCase();
-
-      const sourceBadge = document.createElement('span');
-      sourceBadge.className = 'badge-mono badge-muted';
-      sourceBadge.textContent = String(entry.source || (stream === 'tunnel' ? 'Tunnel' : 'App')).toUpperCase();
-
-      const summarySpan = document.createElement('span');
-      summarySpan.className = 'stream-summary';
-      summarySpan.textContent = entry.message || '';
-
-      const msSpan = document.createElement('span');
-      msSpan.className = 'stream-ms';
-      msSpan.textContent = '';
-
-      const timeSpan = document.createElement('span');
-      timeSpan.className = 'stream-time';
-      timeSpan.textContent = timeStr;
-
-      btn.append(dot, levelBadge, sourceBadge, summarySpan, msSpan, timeSpan);
+      const summaryText = formatMcpSummary(entry, cls);
+      if (summaryText) {
+        const summarySpan = document.createElement('span');
+        summarySpan.className = 'stream-summary';
+        summarySpan.textContent = summaryText;
+        mid.appendChild(summarySpan);
+      }
     }
+
+    const msSpan = document.createElement('span');
+    msSpan.className = 'stream-ms';
+    msSpan.textContent = entry.duration !== undefined ? `${entry.duration}ms` : '';
+
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'stream-time';
+    timeSpan.textContent = timeStr;
+
+    btn.append(dot, methodBadge, statusBadge, mid, msSpan, timeSpan);
 
     btn.addEventListener('click', () => {
       state.selectedLogId = id;
@@ -2857,31 +3260,32 @@
   }
 
   function updateTelemetryStrip() {
-    const buffer = getActiveStreamBuffer();
+    const stripEl = document.getElementById("diag-telemetry-strip");
     const isMcp = state.diagStream === 'mcp';
+    if (stripEl) {
+      stripEl.style.display = isMcp ? 'flex' : 'none';
+    }
+    if (!isMcp) return;
 
+    const buffer = mcpLogs;
     let okCount = 0;
     let errCount = 0;
     let codemodeCount = 0;
+    let healthCount = 0;
     let oauthCount = 0;
     let durationSum = 0;
     let durationCount = 0;
 
     for (const entry of buffer) {
-      if (isMcp) {
-        const cls = classifyMcpEntry(entry);
-        if (cls.isError) errCount += 1;
-        else okCount += 1;
-        if (cls.isCodemode) codemodeCount += 1;
-        if (cls.isOauth) oauthCount += 1;
-        if (typeof entry.duration === 'number' && Number.isFinite(entry.duration)) {
-          durationSum += entry.duration;
-          durationCount += 1;
-        }
-      } else {
-        const cls = classifySystemEntry(entry);
-        if (cls.isError) errCount += 1;
-        else okCount += 1;
+      const cls = classifyMcpEntry(entry);
+      if (cls.isError) errCount += 1;
+      else okCount += 1;
+      if (cls.isCodemode) codemodeCount += 1;
+      if (cls.isHealth) healthCount += 1;
+      if (cls.isOauth) oauthCount += 1;
+      if (cls.tool && typeof entry.duration === 'number' && Number.isFinite(entry.duration)) {
+        durationSum += entry.duration;
+        durationCount += 1;
       }
     }
 
@@ -2894,15 +3298,8 @@
     setFilterText('diag-filter-ok', 'Success', '正常', okCount);
     setFilterText('diag-filter-errors', 'Errors', '异常', errCount);
     setFilterText('diag-filter-codemode', 'Codemode', 'Codemode', codemodeCount);
+    setFilterText('diag-filter-health', 'Health', '健康探针', healthCount);
     setFilterText('diag-filter-oauth', 'OAuth', 'OAuth', oauthCount);
-
-    const codeBtn = document.getElementById('diag-filter-codemode');
-    const oauthBtn = document.getElementById('diag-filter-oauth');
-    if (codeBtn) codeBtn.style.display = isMcp ? 'inline-flex' : 'none';
-    if (oauthBtn) oauthBtn.style.display = isMcp ? 'inline-flex' : 'none';
-    if (!isMcp && (state.diagFilter === 'codemode' || state.diagFilter === 'oauth')) {
-      state.diagFilter = 'all';
-    }
 
     document.querySelectorAll('[data-diag-filter]').forEach(btn => {
       btn.classList.toggle('is-active', btn.dataset.diagFilter === state.diagFilter);
@@ -2924,64 +3321,314 @@
     }
   }
 
-  function formatSelectedEntryTab(stream, entry, tab) {
-    if (!entry) return '';
-    if (stream === 'mcp') {
-      const cls = classifyMcpEntry(entry);
-      if (tab === 'args') {
-        if (!cls.tool) {
-          return JSON.stringify({
-            endpoint: cls.url || '/',
-            method: cls.method,
-            query: entry.http?.query || null
-          }, null, 2);
-        }
-        const params = entry.params || {};
-        if (cls.isCodemode && (typeof params.code === 'string' || typeof params.script === 'string')) {
-          const script = params.code || params.script;
-          const rest = { ...params };
-          delete rest.code;
-          delete rest.script;
-          const metaHeader = Object.keys(rest).length ? `// Params: ${JSON.stringify(rest)}\n\n` : '';
-          return `${metaHeader}${script}`;
-        }
-        return JSON.stringify(params, null, 2);
+  function createTokSpan(clsName, text) {
+    const s = document.createElement('span');
+    if (clsName) s.className = clsName;
+    s.textContent = text;
+    return s;
+  }
+
+  function appendJsonDomValue(target, val, depth) {
+    const pad = "  ".repeat(depth);
+    const childPad = "  ".repeat(depth + 1);
+    if (val === null || val === undefined) {
+      target.appendChild(createTokSpan("tok-null", "null"));
+      return;
+    }
+    if (typeof val === "boolean") {
+      target.appendChild(createTokSpan("tok-bool", String(val)));
+      return;
+    }
+    if (typeof val === "number") {
+      target.appendChild(createTokSpan("tok-num", String(val)));
+      return;
+    }
+    if (typeof val === "string") {
+      if (val.includes("\n")) {
+        const contPad = "  ".repeat(depth + 2);
+        const readable = val
+          .split("\n")
+          .map((line, i) => (i === 0 ? line : contPad + line))
+          .join("\n");
+        target.appendChild(createTokSpan("tok-str", `"${readable}"`));
+      } else {
+        target.appendChild(createTokSpan("tok-str", JSON.stringify(val)));
       }
-      if (tab === 'output') {
-        if (entry.error) return String(entry.error);
-        if (entry.output !== undefined && entry.output !== null) return String(entry.output);
-        return isZh() ? '（无响应输出）' : '(No response output)';
+      return;
+    }
+    if (Array.isArray(val)) {
+      if (val.length === 0) {
+        target.appendChild(createTokSpan("tok-punc", "[]"));
+        return;
       }
-      // http context tab
-      const http = entry.http;
-      if (!http) return isZh() ? '（无入站 HTTP 上下文）' : '(No inbound HTTP context)';
-      return JSON.stringify({
-        method: http.method || cls.method,
-        url: http.url || '/mcp',
-        status: http.status || cls.status,
-        clientIp: http.ip || '127.0.0.1',
-        auth: http.auth || 'None',
-        requestId: http.requestId || '',
-        ...(http.userAgent ? { userAgent: http.userAgent } : {}),
-        ...(http.query ? { query: http.query } : {}),
-        ...(http.headers ? { requestHeaders: http.headers } : {}),
-        ...(http.responseHeaders ? { responseHeaders: http.responseHeaders } : {})
-      }, null, 2);
+      target.appendChild(createTokSpan("tok-punc", "[\n"));
+      val.forEach((item, idx) => {
+        target.appendChild(document.createTextNode(childPad));
+        appendJsonDomValue(target, item, depth + 1);
+        if (idx < val.length - 1) target.appendChild(createTokSpan("tok-punc", ","));
+        target.appendChild(document.createTextNode("\n"));
+      });
+      target.appendChild(document.createTextNode(pad));
+      target.appendChild(createTokSpan("tok-punc", "]"));
+      return;
+    }
+    if (typeof val === "object") {
+      const entries = Object.entries(val).filter(([, v]) => v !== undefined);
+      if (entries.length === 0) {
+        target.appendChild(createTokSpan("tok-punc", "{}"));
+        return;
+      }
+      target.appendChild(createTokSpan("tok-punc", "{\n"));
+      entries.forEach(([k, v], idx) => {
+        target.appendChild(document.createTextNode(childPad));
+        target.appendChild(createTokSpan("tok-key", JSON.stringify(k)));
+        target.appendChild(createTokSpan("tok-punc", ": "));
+        appendJsonDomValue(target, v, depth + 1);
+        if (idx < entries.length - 1) target.appendChild(createTokSpan("tok-punc", ","));
+        target.appendChild(document.createTextNode("\n"));
+      });
+      target.appendChild(document.createTextNode(pad));
+      target.appendChild(createTokSpan("tok-punc", "}"));
+      return;
+    }
+    target.appendChild(document.createTextNode(String(val)));
+  }
+
+  function createHighlightedJsonNode(value) {
+    const pre = document.createElement('pre');
+    pre.className = 'inspector-code-block';
+    let parsedValue = value;
+    if (typeof value === "string") {
+      try { parsedValue = JSON.parse(value); } catch {}
+    }
+    const jsonText = typeof parsedValue === "string" ? parsedValue : JSON.stringify(parsedValue, null, 2);
+    const frag = document.createDocumentFragment();
+    appendJsonDomValue(frag, parsedValue, 0);
+    pre.appendChild(frag);
+    return { node: pre, rawText: jsonText };
+  }
+
+  function createHighlightedJsNode(codeText) {
+    const wrap = document.createDocumentFragment();
+    let body = String(codeText || "");
+    const optMatch = /^\/\/\s*@options:\s*(\{[^\n]+\})\s*\n?/.exec(body);
+    if (optMatch) {
+      const banner = document.createElement('div');
+      banner.className = 'inspector-banner';
+      const tag = createTokSpan('badge-mono badge-muted', isZh() ? '沙箱配置' : 'Sandbox');
+      banner.appendChild(tag);
+      let parsedOpts = null;
+      try { parsedOpts = JSON.parse(optMatch[1]); } catch {}
+      if (parsedOpts && typeof parsedOpts === 'object' && !Array.isArray(parsedOpts)) {
+        const zh = isZh();
+        const items = [];
+        if (typeof parsedOpts.timeout_ms === 'number') {
+          const ms = parsedOpts.timeout_ms;
+          const fmtTime = ms >= 1000
+            ? `${Number.isInteger(ms / 1000) ? ms / 1000 : (ms / 1000).toFixed(1)}s`
+            : `${ms}ms`;
+          items.push([zh ? '超时' : 'Timeout', fmtTime]);
+        }
+        if (typeof parsedOpts.max_output_tokens === 'number') {
+          const tok = parsedOpts.max_output_tokens;
+          const fmtTok = tok >= 1000
+            ? `${Number.isInteger(tok / 1000) ? tok / 1000 : (tok / 1000).toFixed(1)}k tokens`
+            : `${tok} tokens`;
+          items.push([zh ? '输出上限' : 'Max Output', fmtTok]);
+        }
+        for (const [k, v] of Object.entries(parsedOpts)) {
+          if (k === 'timeout_ms' || k === 'max_output_tokens') continue;
+          items.push([k, typeof v === 'string' ? v : JSON.stringify(v)]);
+        }
+        items.forEach(([label, val], idx) => {
+          if (idx > 0) banner.appendChild(createTokSpan('tok-punc', '·'));
+          const pair = document.createElement('span');
+          pair.append(
+            createTokSpan('tok-punc', `${label} `),
+            createTokSpan('tok-num', val)
+          );
+          banner.appendChild(pair);
+        });
+      } else {
+        banner.appendChild(document.createTextNode(optMatch[1]));
+      }
+      wrap.appendChild(banner);
+      body = body.slice(optMatch[0].length).replace(/^\n+/, '');
+    }
+    const codeBox = document.createElement('div');
+    codeBox.className = 'inspector-code-block';
+    const lines = body.split("\n");
+    const jsRe = /(\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\btools\.[A-Za-z0-9_]+|\b(?:const|let|var|await|async|return|if|else|for|while|try|catch|finally|function|new|Promise|of|in|true|false|null|undefined)\b|\b\d+(?:\.\d+)?\b)/g;
+    lines.forEach((line, idx) => {
+      const row = document.createElement('div');
+      row.className = 'code-line';
+      const ln = document.createElement('span');
+      ln.className = 'code-ln';
+      ln.textContent = String(idx + 1);
+      const cell = document.createElement('span');
+      let last = 0;
+      let m;
+      jsRe.lastIndex = 0;
+      while ((m = jsRe.exec(line)) !== null) {
+        if (m.index > last) cell.appendChild(document.createTextNode(line.slice(last, m.index)));
+        const t = m[0];
+        if (t.startsWith("//")) cell.appendChild(createTokSpan("tok-cmt", t));
+        else if (t.startsWith("tools.")) cell.appendChild(createTokSpan("tok-tool", t));
+        else if (t.startsWith('"') || t.startsWith("'") || t.startsWith("`")) cell.appendChild(createTokSpan("tok-str", t));
+        else if (/^\d/.test(t)) cell.appendChild(createTokSpan("tok-num", t));
+        else if (t === "true" || t === "false") cell.appendChild(createTokSpan("tok-bool", t));
+        else if (t === "null" || t === "undefined") cell.appendChild(createTokSpan("tok-null", t));
+        else cell.appendChild(createTokSpan("tok-kw", t));
+        last = jsRe.lastIndex;
+      }
+      if (last < line.length) cell.appendChild(document.createTextNode(line.slice(last)));
+      if (line.length === 0) cell.appendChild(document.createTextNode(" "));
+      row.append(ln, cell);
+      codeBox.appendChild(row);
+    });
+    wrap.appendChild(codeBox);
+    return { node: wrap, rawText: String(codeText || "") };
+  }
+
+  function createFormattedTextOrDiffNode(rawText) {
+    const text = String(rawText || "");
+    const trimmed = text.trim();
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return createHighlightedJsonNode(parsed);
+      } catch {}
+    }
+    return { node: createPlainOrDiffLinesNode(text), rawText: text };
+  }
+
+  function createPlainOrDiffLinesNode(text) {
+    const pre = document.createElement('div');
+    pre.className = 'inspector-code-block';
+    const lines = String(text || "").split("\n");
+    const hasDiffOrAnchor = lines.some(l => /^[+\-\s]?[a-z]{5}│/.test(l));
+    if (!hasDiffOrAnchor) {
+      pre.textContent = text;
+      return pre;
+    }
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^\+[a-z]{5}│/.test(line)) {
+        pre.appendChild(createTokSpan("diff-line-add", line));
+      } else if (/^-[a-z]{5}│/.test(line)) {
+        pre.appendChild(createTokSpan("diff-line-del", line));
+      } else {
+        const anchorMatch = /^(\s*[a-z]{5}│)(.*)$/.exec(line);
+        if (anchorMatch) {
+          pre.appendChild(createTokSpan("anchor-gutter", anchorMatch[1]));
+          pre.appendChild(document.createTextNode(anchorMatch[2] + (i < lines.length - 1 ? "\n" : "")));
+        } else {
+          pre.appendChild(document.createTextNode(line + (i < lines.length - 1 ? "\n" : "")));
+        }
+      }
+    }
+    return pre;
+  }
+
+  function parseQueryObject(rawQuery) {
+    if (!rawQuery) return null;
+    const cleaned = cleanMcpUrl(rawQuery).replace(/^\?/, "");
+    if (!cleaned) return null;
+    try {
+      const sp = new URLSearchParams(cleaned);
+      const out = {};
+      for (const [k, v] of sp.entries()) {
+        out[k] = k === "state" && v.length > 48 ? `${v.slice(0, 24)}… (${v.length} chars)` : cleanMcpUrl(v);
+      }
+      return Object.keys(out).length ? out : null;
+    } catch {
+      return { raw: cleaned };
+    }
+  }
+
+  function buildInspectorContent(entry, cls, tab) {
+    const zh = isZh();
+    if (tab === 'args') {
+      if (!cls.tool) {
+        const queryObj = parseQueryObject(entry.http?.query || (cls.url.includes("?") ? cls.url.split("?")[1] : ""));
+        const reqPayload = {
+          method: cls.method,
+          endpoint: cls.pathOnly || "/mcp",
+          category: cls.badgeLabel,
+          ...(entry.mcpMethod ? { mcpMethod: entry.mcpMethod } : {}),
+          summary: formatMcpSummary(entry, cls),
+          ...(queryObj ? { query: queryObj } : {})
+        };
+        return createHighlightedJsonNode(reqPayload);
+      }
+      const params = entry.params || {};
+      if (cls.isCodemode && (typeof params.code === 'string' || typeof params.script === 'string')) {
+        return createHighlightedJsNode(params.code || params.script);
+      }
+      const displayParams = { ...params };
+      if (typeof displayParams.path === "string") {
+        displayParams.path = formatCompactPath(displayParams.path);
+      }
+      const rendered = createHighlightedJsonNode(displayParams);
+      return { node: rendered.node, rawText: JSON.stringify(params, null, 2) };
     }
 
-    // Tunnel & App Runtime entries
-    if (tab === 'args') {
-      return entry.detail ? JSON.stringify(entry.detail, null, 2) : (entry.message || (isZh() ? '（无更多详情）' : '(No extra details)'));
-    }
     if (tab === 'output') {
-      return entry.message || '';
+      if (entry.error) {
+        const errText = String(entry.error);
+        return { node: createPlainOrDiffLinesNode(errText), rawText: errText };
+      }
+      if (entry.output === undefined || entry.output === null || entry.output === "") {
+        const emptyMsg = zh ? "（无响应载荷 — 纯状态码响应）" : "(No response body — status-only response)";
+        return { node: createTokSpan("tok-null", emptyMsg), rawText: "" };
+      }
+      const outStr = String(entry.output);
+      const cmMatch = /^(Script (?:completed|failed))\nWall time ([^\n]+)\nOutput:\n\n([\s\S]*)$/.exec(outStr);
+      if (cmMatch) {
+        const frag = document.createDocumentFragment();
+        const banner = document.createElement('div');
+        const ok = cmMatch[1].includes("completed");
+        banner.className = `inspector-banner ${ok ? "is-ok" : "is-err"}`;
+        banner.textContent = `${ok ? "✓" : "✕"} ${cmMatch[1]} · Wall time ${cmMatch[2]}`;
+        frag.appendChild(banner);
+        const formatted = createFormattedTextOrDiffNode(cmMatch[3]);
+        frag.appendChild(formatted.node);
+        return { node: frag, rawText: formatted.rawText || outStr };
+      }
+      const lensMatch = /^(\[pi-lens:[^\]]+\])\n\n([\s\S]*)$/.exec(outStr);
+      if (lensMatch) {
+        const frag = document.createDocumentFragment();
+        const banner = document.createElement('div');
+        banner.className = 'inspector-banner';
+        banner.textContent = lensMatch[1].slice(1, -1);
+        frag.appendChild(banner);
+        frag.appendChild(createPlainOrDiffLinesNode(lensMatch[2]));
+        return { node: frag, rawText: outStr };
+      }
+      return createFormattedTextOrDiffNode(outStr);
     }
-    return JSON.stringify({
-      source: entry.source || (stream === 'tunnel' ? 'Tunnel' : 'App'),
-      level: entry.level || 'info',
-      timestamp: entry.timestamp || null,
-      isoTime: entry.timestamp ? new Date(entry.timestamp).toISOString() : null
-    }, null, 2);
+
+    // HTTP Context tab
+    const http = entry.http;
+    if (!http) {
+      const msg = zh ? "（无入站 HTTP 上下文）" : "(No inbound HTTP context)";
+      return { node: createTokSpan("tok-null", msg), rawText: "" };
+    }
+    const cleanPath = cls.pathOnly || "/mcp";
+    const queryObj = parseQueryObject(http.query || (cls.url.includes("?") ? cls.url.split("?")[1] : ""));
+    const rawObj = {
+      method: http.method || cls.method,
+      endpoint: cleanPath,
+      status: http.status || cls.status,
+      clientIp: http.ip || "127.0.0.1",
+      auth: http.auth || "None",
+      ...(http.userAgent ? { userAgent: http.userAgent } : {}),
+      ...(http.requestId ? { requestId: http.requestId } : {}),
+      ...(queryObj ? { query: queryObj } : {}),
+      ...(http.headers ? { requestHeaders: http.headers } : {}),
+      ...(http.responseHeaders ? { responseHeaders: http.responseHeaders } : {})
+    };
+    return createHighlightedJsonNode(rawObj);
   }
 
   function renderInspector() {
@@ -2997,7 +3644,7 @@
       : null;
 
     const resizer = document.getElementById('diag-resizer');
-    if (!state.inspectorOpen || !selected) {
+    if (stream !== 'mcp' || !state.inspectorOpen || !selected) {
       inspector.classList.add('is-hidden');
       resizer?.classList.add('is-hidden');
       return;
@@ -3008,52 +3655,70 @@
     metaEl.replaceChildren();
 
     const timeStr = selected.timestamp ? new Date(selected.timestamp).toLocaleTimeString() : '—';
-    let isErrTab = false;
+    const cls = classifyMcpEntry(selected);
+    const methodBadge = document.createElement('span');
+    methodBadge.className = formatMethodBadgeClass(cls.method);
+    methodBadge.textContent = cls.method;
 
-    if (stream === 'mcp') {
-      const cls = classifyMcpEntry(selected);
-      const methodBadge = document.createElement('span');
-      methodBadge.className = `badge-mono ${cls.method === 'GET' ? 'badge-get' : 'badge-post'}`;
-      methodBadge.textContent = cls.method;
+    const statusBadge = document.createElement('span');
+    statusBadge.className = formatStatusBadgeClass(cls);
+    statusBadge.textContent = String(cls.status);
 
-      const statusBadge = document.createElement('span');
-      statusBadge.className = `badge-mono ${cls.status >= 500 ? 'badge-5xx' : (cls.status >= 400 ? 'badge-4xx' : 'badge-2xx')}`;
-      statusBadge.textContent = String(cls.status);
-
-      const toolBadge = document.createElement('span');
-      toolBadge.className = `badge-mono ${cls.isCodemode ? 'badge-code' : 'badge-tool'}`;
-      toolBadge.textContent = cls.tool || (cls.isOauth ? 'OAuth' : 'HTTP');
-
-      const timing = document.createElement('span');
-      timing.textContent = `${selected.duration !== undefined ? `${selected.duration}ms · ` : ''}${timeStr}`;
-      metaEl.append(methodBadge, statusBadge, toolBadge, timing);
-      isErrTab = state.inspectorTab === 'output' && cls.isError;
+    metaEl.append(methodBadge, statusBadge);
+    if (cls.isCodemode) {
+      const mainBadge = document.createElement('span');
+      mainBadge.className = 'badge-mono badge-code';
+      mainBadge.textContent = 'codemode';
+      metaEl.appendChild(mainBadge);
+      for (const tName of cls.codemodeTools.slice(0, 4)) {
+        const b = document.createElement('span');
+        b.className = 'badge-mono badge-subtool';
+        b.textContent = tName;
+        metaEl.appendChild(b);
+      }
     } else {
-      const cls = classifySystemEntry(selected);
-      const levelBadge = document.createElement('span');
-      levelBadge.className = `badge-mono ${cls.level === 'error' ? 'badge-5xx' : (cls.level === 'warn' ? 'badge-warn' : 'badge-get')}`;
-      levelBadge.textContent = cls.level.toUpperCase();
-
-      const sourceBadge = document.createElement('span');
-      sourceBadge.className = 'badge-mono badge-muted';
-      sourceBadge.textContent = String(selected.source || (stream === 'tunnel' ? 'Tunnel' : 'App')).toUpperCase();
-
-      const timing = document.createElement('span');
-      timing.textContent = timeStr;
-      metaEl.append(levelBadge, sourceBadge, timing);
-      isErrTab = cls.level === 'error';
+      const toolBadge = document.createElement('span');
+      toolBadge.className = cls.tool ? 'badge-mono badge-tool' : (cls.isHealth ? 'badge-mono badge-health' : (cls.isOauth ? 'badge-mono badge-oauth' : 'badge-mono badge-muted'));
+      toolBadge.textContent = cls.badgeLabel;
+      metaEl.appendChild(toolBadge);
     }
 
-    // Update inspector tab buttons & slider
+    const compactSummary = cls.tool ? formatMcpSummary(selected, cls) : "";
+    if (compactSummary) {
+      const pathSpan = document.createElement('span');
+      pathSpan.className = 'inspector-meta-path';
+      pathSpan.textContent = compactSummary;
+      pathSpan.title = compactSummary;
+      metaEl.appendChild(pathSpan);
+    }
+
+    const timing = document.createElement('span');
+    timing.className = 'inspector-meta-time';
+    timing.textContent = `${selected.duration !== undefined ? `${selected.duration}ms · ` : ''}${timeStr}`;
+    metaEl.appendChild(timing);
+
+    // Context-aware dynamic tab labels
     document.querySelectorAll('#inspector-tabs .segmented-tab').forEach(tabBtn => {
-      const active = tabBtn.dataset.inspectorTab === state.inspectorTab;
+      const key = tabBtn.dataset.inspectorTab;
+      if (key === "args") {
+        tabBtn.textContent = t(cls.isCodemode ? "Script" : (cls.tool ? "Arguments" : "Request"));
+      } else if (key === "output") {
+        tabBtn.textContent = t(cls.isError ? "Error" : "Response");
+      } else {
+        tabBtn.textContent = t("HTTP Context");
+      }
+      const active = key === state.inspectorTab;
       tabBtn.classList.toggle('is-active', active);
       tabBtn.setAttribute('aria-selected', String(active));
     });
     requestAnimationFrame(() => updateSlider(document.getElementById('inspector-tabs')));
 
+    const isErrTab = state.inspectorTab === 'output' && cls.isError;
     preEl.classList.toggle('is-error', isErrTab);
-    preEl.textContent = formatSelectedEntryTab(stream, selected, state.inspectorTab);
+    preEl.replaceChildren();
+    const built = buildInspectorContent(selected, cls, state.inspectorTab);
+    preEl.appendChild(built.node);
+    preEl.dataset.copyText = built.rawText ?? preEl.textContent ?? "";
   }
 
   function prependStreamRow(stream, entry) {
@@ -3089,7 +3754,6 @@
     container.replaceChildren();
 
     const buffer = getActiveStreamBuffer(stream);
-    // Search across full in-memory buffer, then show newest MAX_DOM_LOG_ITEMS matches
     const matched = [];
     for (let i = buffer.length - 1; i >= 0; i -= 1) {
       const entry = buffer[i];
@@ -3113,12 +3777,20 @@
         empty.textContent = t(emptyMsg);
       }
       container.appendChild(empty);
-    } else {
+    } else if (stream === 'mcp') {
       const fragment = document.createDocumentFragment();
       for (const entry of matched) {
         fragment.appendChild(createStreamRowElement(stream, entry));
       }
       container.appendChild(fragment);
+    } else {
+      const chronological = matched.reverse();
+      const fragment = document.createDocumentFragment();
+      for (const entry of chronological) {
+        fragment.appendChild(createConsoleLineElement(entry));
+      }
+      container.appendChild(fragment);
+      container.scrollTop = container.scrollHeight;
     }
 
     renderInspector();
@@ -3155,7 +3827,7 @@
   }
 
   function redactSafeText(text) {
-    return String(text ?? '')
+    return cleanMcpUrl(String(text ?? ''))
       .replace(/mcp_[ar]t_[A-Za-z0-9_-]{20,}/g, '[mcp-token-redacted]')
       .replace(/\bBearer\s+[A-Za-z0-9._~-]{20,}\b/gi, 'Bearer [redacted]')
       .replace(/\/Users\/[^/\s"']+/g, '/Users/[username]')
@@ -3255,12 +3927,12 @@
       oauthClientSecret: document.getElementById('oauth-client-secret')?.value || '',
       codemode: state.codemode,
       piEnabled: isSwitchChecked('pi-enabled-toggle'),
-      piAllowModelTools: isSwitchChecked('pi-allow-model-tools-toggle'),
       clientAutoApprove: isSwitchChecked('client-auto-approve-toggle'),
       piBinaryPath: document.getElementById('pi-binary-path')?.value?.trim() || '',
       defaultCapabilitiesEnabled: isSwitchChecked('default-capabilities-toggle'),
       defaultTools: getSelectedDefaultToolNames(),
       piTools: getSelectedPiToolNames(),
+      piDisabledMcpServers: Array.from(disabledMcpServerSet).sort(),
       mcpInstructions: document.getElementById('mcp-instructions')?.value || '',
       fsRoot: document.getElementById('fs-root')?.value?.trim() || '~/',
       environmentPath: document.getElementById('environment-path')?.value || '',
@@ -3310,12 +3982,12 @@
 
     const capsDirty = cur.codemode !== savedSnapshot.codemode
       || cur.piEnabled !== savedSnapshot.piEnabled
-      || cur.piAllowModelTools !== savedSnapshot.piAllowModelTools
       || cur.clientAutoApprove !== savedSnapshot.clientAutoApprove
       || cur.piBinaryPath !== savedSnapshot.piBinaryPath
       || cur.defaultCapabilitiesEnabled !== savedSnapshot.defaultCapabilitiesEnabled
       || JSON.stringify(cur.defaultTools) !== JSON.stringify(savedSnapshot.defaultTools)
       || JSON.stringify(cur.piTools) !== JSON.stringify(getComparableSavedPiTools())
+      || JSON.stringify(cur.piDisabledMcpServers) !== JSON.stringify(savedSnapshot.piDisabledMcpServers || [])
       || cur.mcpInstructions !== savedSnapshot.mcpInstructions;
     if (capsDirty) dirty.push('capabilities');
 
@@ -3353,13 +4025,16 @@
 
   function captureSnapshot(config, providerConfig) {
     const mode = config.tunnelMode || 'cloudflare-named';
-    const codemode = ['off', 'hybrid', 'only'].includes(config.piCodemodeMode) ? config.piCodemodeMode : 'hybrid';
+    const codemode = config.piCodemodeMode === 'only' ? 'only' : 'hybrid';
     const shellAllowlistRaw = (config.shellAllowlist || []).join(', ');
     const shellDenylistRaw = (config.shellDenylist || []).join(', ');
     const isQuickPlaceholder = mode === 'cloudflare-quick'
       && !state.running
       && String(providerConfig.mcpUrl || '').includes('mcp.yourdomain.com');
 
+    if (!state.tunnelMode || state.tunnelMode === mode) {
+      window.currentMcpPath = providerConfig.mcpPath || '/mcp';
+    }
     savedSnapshot = {
       tunnelMode: mode,
       cfConfigPath: providerConfig.cfConfigPath || '',
@@ -3383,12 +4058,12 @@
         : !!savedSnapshot?.oauthClientSecretConfigured,
       codemode,
       piEnabled: config.piEnabled === true,
-      piAllowModelTools: config.piAllowModelTools === true,
       clientAutoApprove: config.clientAutoApprove !== false,
       piBinaryPath: config.piBinaryPath || '',
       defaultCapabilitiesEnabled: config.defaultCapabilitiesEnabled !== false,
       defaultTools: Array.isArray(config.defaultTools) ? [...config.defaultTools].sort() : [],
       piTools: Array.isArray(config.piTools) ? [...config.piTools].sort() : [],
+      piDisabledMcpServers: Array.isArray(config.piDisabledMcpServers) ? [...config.piDisabledMcpServers].sort() : [],
       mcpInstructions: typeof config.mcpInstructions === 'string'
         ? config.mcpInstructions
         : currentMcpInstructionDefault(config.piEnabled === true, codemode),
@@ -3413,7 +4088,6 @@
       btn.setAttribute('aria-checked', String(active));
     });
     setSwitchChecked('pi-enabled-toggle', savedSnapshot.piEnabled);
-    setSwitchChecked('pi-allow-model-tools-toggle', savedSnapshot.piAllowModelTools);
     setSwitchChecked('client-auto-approve-toggle', savedSnapshot.clientAutoApprove);
     setSwitchChecked('default-capabilities-toggle', savedSnapshot.defaultCapabilitiesEnabled);
 
@@ -3432,14 +4106,15 @@
     setVal('shell-allow', savedSnapshot.shellAllowlistRaw);
     setVal('shell-deny', savedSnapshot.shellDenylistRaw);
 
-    const defaultPanel = document.getElementById('default-tools-panel');
-    if (defaultPanel) defaultPanel.style.display = savedSnapshot.defaultCapabilitiesEnabled ? 'grid' : 'none';
+    disabledMcpServerSet = new Set(savedSnapshot.piDisabledMcpServers || []);
     renderDefaultCapabilityTools(defaultCapabilityTools, savedSnapshot.defaultTools);
+    syncCoreSupersededState();
+    renderSubMcpPills();
 
     if (piCapabilitiesLoaded) {
       const savedSet = new Set(savedSnapshot.piTools);
       document.querySelectorAll('#pi-tools-list .pi-tool-checkbox').forEach(cb => {
-        cb.checked = isPiToolSelectedInSet(savedSet, cb.value);
+        cb.checked = savedSet.has(cb.value);
       });
       updatePiToolsSummary();
     }
@@ -3535,12 +4210,13 @@
         Object.assign(payload, {
           piCodemodeMode: cur.codemode,
           piEnabled: cur.piEnabled,
-          piAllowModelTools: cur.piAllowModelTools,
           clientAutoApprove: cur.clientAutoApprove,
           piBinaryPath: cur.piBinaryPath,
           defaultCapabilitiesEnabled: cur.defaultCapabilitiesEnabled,
           defaultTools: cur.defaultTools,
           piTools: finalPiTools,
+          piMergeSubMcps: true,
+          piDisabledMcpServers: cur.piDisabledMcpServers,
           mcpInstructions: cur.mcpInstructions
         });
       }
@@ -3688,7 +4364,10 @@
       try {
         const refreshed = await window.api.regenerateMcpPath(state.tunnelMode);
         if (refreshed && typeof refreshed === 'object') {
-          captureSnapshot(refreshed, refreshed);
+          window.currentMcpPath = refreshed.mcpPath || '/mcp';
+          if (!savedSnapshot || state.tunnelMode === savedSnapshot.tunnelMode) {
+            captureSnapshot(refreshed, refreshed);
+          }
           renderConnectWorkspace();
         }
         showToast(t('Endpoint URL rotated'), 'success');
@@ -3738,7 +4417,8 @@
       const port = (document.getElementById('listen-port')?.value || savedSnapshot?.listenPort || '3000').trim() || '3000';
       const configYaml = [
         'tunnel: <TUNNEL-ID>',
-        'credentials-file: ~/.cloudflared/<TUNNEL-ID>.json',
+        'credentials-file: /Users/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json',
+        'protocol: http2',
         '',
         'ingress:',
         `  - hostname: ${host}`,
@@ -3760,7 +4440,7 @@
         {
           title: '3. 手动创建或编辑 ~/.cloudflared/config.yml',
           cmd: configYaml,
-          note: 'config.yml 不会自动生成。将下面的 <TUNNEL-ID> 替换为第 2 步输出的 UUID，保存后即可在上方「Cloudflare 配置」中选择该文件。'
+          note: 'config.yml 不会自动生成。请将 <TUNNEL-ID> 与 credentials-file 路径替换为第 2 步输出的实际绝对路径与 UUID，保存后在上方「Cloudflare 配置」中选择该文件。建议保留 protocol: http2（Aura 启动时也会默认附加 --protocol http2），避免代理/TUN 或防火墙拦截 UDP QUIC 导致连接超时。'
         },
         {
           title: '4. 绑定域名 DNS（CNAME 指向 Tunnel）',
@@ -3781,7 +4461,7 @@
         {
           title: '3. Manually create or edit ~/.cloudflared/config.yml',
           cmd: configYaml,
-          note: 'config.yml is not created automatically. Replace <TUNNEL-ID> with the UUID from Step 2, then select it above.'
+          note: 'config.yml is not created automatically. Replace <TUNNEL-ID> and credentials-file with the absolute path & UUID from Step 2, then select it above. Keep protocol: http2 (Aura also passes --protocol http2 by default) to avoid QUIC/UDP timeouts behind proxies, TUN adapters, or firewalls.'
         },
         {
           title: '4. Bind your domain DNS (CNAME to Tunnel)',
@@ -3902,7 +4582,7 @@
     document.querySelectorAll('#codemode-segmented .segmented-tab').forEach(btn => {
       btn.addEventListener('click', () => {
         const previousDefault = currentMcpInstructionDefault(isSwitchChecked('pi-enabled-toggle'), state.codemode);
-        const nextMode = ['off', 'hybrid', 'only'].includes(btn.dataset.codemode) ? btn.dataset.codemode : 'hybrid';
+        const nextMode = btn.dataset.codemode === 'only' ? 'only' : 'hybrid';
         state.codemode = nextMode;
         document.querySelectorAll('#codemode-segmented .segmented-tab').forEach(b => {
           const active = b === btn;
@@ -3917,6 +4597,7 @@
           instr.value = nextDefault;
         }
 
+        renderSubMcpPills();
         renderCodemodeMeter();
         renderConnectWorkspace();
         updateDirtyState();
@@ -3934,6 +4615,8 @@
         instr.value = nextDefault;
       }
 
+      syncCoreSupersededState();
+      renderSubMcpPills();
       renderCodemodeMeter();
       renderConnectWorkspace();
       updateDirtyState();
@@ -3942,12 +4625,6 @@
       }
     });
 
-    document.getElementById('pi-allow-model-tools-toggle')?.addEventListener('click', () => {
-      const next = !isSwitchChecked('pi-allow-model-tools-toggle');
-      setSwitchChecked('pi-allow-model-tools-toggle', next);
-      renderCodemodeMeter();
-      updateDirtyState();
-    });
 
     document.getElementById('client-auto-approve-toggle')?.addEventListener('click', () => {
       const next = !isSwitchChecked('client-auto-approve-toggle');
@@ -4219,7 +4896,8 @@
 
     document.getElementById('inspector-copy-btn')?.addEventListener('click', async () => {
       const btn = document.getElementById('inspector-copy-btn');
-      const text = document.getElementById('inspector-pre')?.textContent || '';
+      const pre = document.getElementById('inspector-pre');
+      const text = pre?.dataset?.copyText || pre?.textContent || '';
       try {
         await navigator.clipboard.writeText(text);
         btn.textContent = t('Copied ✓');
@@ -4275,25 +4953,9 @@
 
     const handleLanguageChange = async lang => {
       const prev = state.lang;
-      const instr = document.getElementById('mcp-instructions');
-      const prevDefault = currentMcpInstructionDefault();
-      const wasDefault = !!instr && (instr.value === prevDefault || isBuiltInInstructionPreset(instr.value));
-
       applyLanguage(lang);
       try {
-        const updatedConfig = await window.api.saveConfig({ language: state.lang });
-        mcpInstructionDefaults = {
-          basic: typeof updatedConfig?.mcpInstructionDefaults?.basic === 'string' ? updatedConfig.mcpInstructionDefaults.basic : '',
-          pi: typeof updatedConfig?.mcpInstructionDefaults?.pi === 'string' ? updatedConfig.mcpInstructionDefaults.pi : '',
-          codemodeOnly: updatedConfig?.mcpInstructionDefaults?.codemodeOnly || updatedConfig?.mcpInstructionDefaults?.only || '',
-          codemodeHybrid: updatedConfig?.mcpInstructionDefaults?.codemodeHybrid || updatedConfig?.mcpInstructionDefaults?.hybrid || ''
-        };
-        if (wasDefault && instr) {
-          instr.value = currentMcpInstructionDefault();
-          if (savedSnapshot && typeof updatedConfig?.mcpInstructions === 'string') {
-            savedSnapshot.mcpInstructions = updatedConfig.mcpInstructions;
-          }
-        }
+        await window.api.saveConfig({ language: state.lang });
         updateDirtyState();
       } catch (err) {
         applyLanguage(prev);
@@ -4329,7 +4991,7 @@
     bindStaticEvents();
 
     try {
-      state.appVersion = (await window.api.getAppVersion()) || '1.1.1';
+      state.appVersion = (await window.api.getAppVersion()) || '1.1.2';
     } catch (_) {}
     renderVersionReadouts();
 
@@ -4364,7 +5026,7 @@
 
     const currentMode = config.tunnelMode || 'cloudflare-named';
     state.tunnelMode = currentMode;
-    state.codemode = ['off', 'hybrid', 'only'].includes(config.piCodemodeMode) ? config.piCodemodeMode : 'hybrid';
+    state.codemode = config.piCodemodeMode === 'only' ? 'only' : 'hybrid';
     state.shellPolicy = config.shellPolicy || 'unrestricted';
 
     setSwitchChecked('auto-connect-toggle', config.autoConnect !== false);

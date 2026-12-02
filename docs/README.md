@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version" />
+    <img src="https://img.shields.io/badge/version-1.1.2-blue" alt="Version" />
     <img src="https://img.shields.io/badge/license-MIT-green" alt="License" />
     <img src="https://img.shields.io/badge/MCP-compatible-6f42c1" alt="MCP" />
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platform" />
@@ -46,20 +46,20 @@ Files  Shell   Skills   Pi 1.5+ (Codemode · Plugins · MCP)
                  Your Local Machine
 ```
 
-## 核心特性（v1.1.0）
+## 核心特性（v1.1.2）
 
 - **极简极轻（Tauri 2 + Rust + 纯原生 HTML/CSS/JS）**：零重型前端框架与 Node/Chromium 捆绑，安装包仅约 4–5 MB。
 - **Google Gemini 自定义连接器原生适配 + 保留 ChatGPT 完整兼容**：
   - 支持 **Stateless Streamable HTTP + JSON Response**、标准 **OAuth 2.1（PKCE `S256` + DCR + RFC 9728/8414/9207 `iss`）**，并支持可选静态预注册 `OAuth Client ID / Client Secret`；
-  - 完整保留 **ChatGPT** 回调、OpenAI Secure MCP Tunnel 以及 `request_capabilities → execute_pi_tool` 兼容路径；
-  - 一键 **更换新路径（Rotate URL）**，随时生成新的 64 位随机端点并自动重启生效。
+  - 完整保留 **ChatGPT** 回调与 OpenAI Secure MCP Tunnel 支持；
+  - 一键 **更换新路径（Rotate URL）**，随时生成新的 8 位随机端点并自动重启生效。
 - **深度集成 Pi 1.5+ 原生 `codemode` 与内置 MCP**：
   - 自动发现 pnpm（含 v10/v11 哈希全局目录与 cmd-shim）、npm、nvm、Homebrew、Bun、Volta、fnm、mise、asdf 及本机 Node；
-  - 支持 **`关闭（直连）` / `混合模式` / `仅 Codemode`** 三种暴露模式；
+  - 支持 **`混合模式（Hybrid）` / `仅 Codemode（Codemode-Only）`** 两种暴露模式；
   - 通过 `DefaultResourceLoader` 接入 Pi 原生 `codemode`（QuickJS 沙箱）与 `~/.pi/agent/mcp.json` 内置 MCP 工具，并通过反向 IPC `tool_call` 钩子将 Aura 的 allowlist、Filesystem Root、Shell Policy 与 `piAllowModelTools` 统一覆盖到沙箱内部。
 - **内置 Cloudflare Named Tunnel 配置指南 & 子进程防泄漏**：
-  - 内置 4 步可复制的 `cloudflared` 创建/配置 `config.yml`/绑定 DNS 引导；
-  - Quick Tunnel 自动使用 `--protocol http2 --config /dev/null` 与动态 `resource_url` 同步；
+  - 内置 4 步可复制的 `cloudflared` 创建/配置 `config.yml`（含 `protocol: http2`）/绑定 DNS 引导；
+  - Named Tunnel 与 Quick Tunnel 均默认使用 `--protocol http2`（避免代理/TUN 或防火墙阻断 UDP QUIC 导致握手超时），Quick Tunnel 另附 `--config /dev/null` 与动态 `resource_url` 同步；
   - 三重子进程生命周期清理（`RunEvent::Exit` + `SIGINT/SIGTERM` 信号捕获 + `aura-tunnel.pid` 崩溃孤儿清理），杜绝僵尸隧道进程堆积。
 - **工作室级桌面 UI 与控制台诊断**：
   - 暖纸白默认浅色外观（同步支持暖炭黑深色与中英双语），218px macOS 侧边栏 + 5 聚焦工作区；
@@ -81,9 +81,8 @@ Files  Shell   Skills   Pi 1.5+ (Codemode · Plugins · MCP)
 
 | 模式 | MCP `tools/list` 暴露内容 | 适用场景 |
 | :--- | :--- | :--- |
-| **仅 Codemode（`only`）** | 仅暴露 `codemode`（以及可选的 Aura 核心工具） | **推荐用于 Gemini 自定义连接器**：零多余激活步骤，单次脚本并行编排全部已授权 Pi 工具、插件与外部 MCP |
-| **混合模式（`hybrid`，默认）** | 同时暴露 `codemode` 与 `request_capabilities` / `execute_pi_tool` | 兼顾 Gemini Codemode 与 ChatGPT 动态/兼容路径 |
-| **关闭直连（`off`）** | 仅暴露 `request_capabilities` / `describe_pi_tool` / `execute_pi_tool` | 传统按需激活直连模式 |
+| **混合模式（`hybrid`，默认）** | 置顶暴露 `codemode` + 精准文件工具（`read` / `replace` / `replace_match` / `insert` / `write`） | **推荐日常首选**：单文件读写直连零摩擦，多步搜索/Shell/子 MCP 在 `codemode` 沙箱并发编排 |
+| **仅 Codemode（`only`）** | 仅暴露唯一 `codemode` 入口 | **极致省 Token**：全部已授权 Pi 工具、插件与外部 MCP 统一在 QuickJS 沙箱内调用 |
 
 > 全局指令严格通过标准 MCP `initialize.instructions` 下发，保持工具自身描述干净纯粹；所有工具均声明准确的 `ToolAnnotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）。
 
@@ -102,7 +101,7 @@ Files  Shell   Skills   Pi 1.5+ (Codemode · Plugins · MCP)
 - **Shell Policy**：支持 `unrestricted`、`allowlist`、`denylist`（含路径/引号/`env`/`command`/`exec` 包装与 `${...}` 展开防护）。
 - **沙箱双向门控**：Pi `codemode` 沙箱内部仅可见 Aura allowlist 放行的工具，每次嵌套调用均经反向 IPC 走 Rust `validate_authority` 校验。
 - **Host / Origin 防护**：严格校验 `Host` 与浏览器 `Origin` 白名单，防止 DNS Rebinding。
-- **随机 MCP Path 与一键轮换**：默认生成 64 字符高熵随机路径，支持在应用内一键 **更换新路径（Rotate URL）**。
+- **随机 MCP Path 与一键轮换**：默认生成 8 位随机路径，支持在应用内一键 **更换新路径（Rotate URL）**。
 - **OAuth 2.1 授权与独立会话撤销**：支持 PKCE `S256`、DCR、静态 Client ID/Secret、30 天独立 Refresh Token 与按 `token_family` 精细撤销；凭据直接保存在本地 `aura-config.json` 中，无系统密码库弹窗干扰。
 
 ## 快速开始

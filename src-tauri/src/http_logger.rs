@@ -223,8 +223,66 @@ fn redact_kv_key(input: &str, key: &str) -> String {
     result
 }
 
+fn is_mcp_boundary(rest: &str) -> bool {
+    rest.is_empty()
+        || matches!(
+            rest.as_bytes()[0],
+            b'/' | b'?' | b'#' | b'&' | b' ' | b'"' | b'\'' | b'\r' | b'\n' | b')'
+        )
+}
+
+pub fn strip_mcp_secret_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'/' {
+            let hex_start = idx + 1;
+            let mut hex_end = hex_start;
+            while hex_end < bytes.len() && bytes[hex_end].is_ascii_hexdigit() {
+                hex_end += 1;
+            }
+            let hex_len = hex_end - hex_start;
+            if (8..=64).contains(&hex_len) && input[hex_end..].starts_with("/mcp") {
+                let after_mcp = &input[hex_end + 4..];
+                if is_mcp_boundary(after_mcp) {
+                    idx = hex_end;
+                    continue;
+                }
+            }
+        }
+        if bytes[idx] == b'%'
+            && idx + 3 <= bytes.len()
+            && bytes[idx + 1] == b'2'
+            && matches!(bytes[idx + 2], b'f' | b'F')
+        {
+            let hex_start = idx + 3;
+            let mut hex_end = hex_start;
+            while hex_end < bytes.len() && bytes[hex_end].is_ascii_hexdigit() {
+                hex_end += 1;
+            }
+            let hex_len = hex_end - hex_start;
+            if (8..=64).contains(&hex_len) && hex_end + 7 <= bytes.len() {
+                let tail = &input[hex_end..];
+                if (tail.starts_with("%2fmcp") || tail.starts_with("%2Fmcp"))
+                    && (tail.len() == 6
+                        || tail[6..].starts_with('%')
+                        || is_mcp_boundary(&tail[6..]))
+                {
+                    idx = hex_end;
+                    continue;
+                }
+            }
+        }
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
 pub fn redact_sensitive_text(input: &str) -> String {
-    let mut redacted = redact_sk_tokens(input);
+    let mut redacted = strip_mcp_secret_path(&redact_sk_tokens(input));
     for key in [
         "client_secret",
         "authorization",
@@ -552,5 +610,19 @@ mod tests {
         assert_eq!(summarize_authorization("bearer abcdefghijklmnop"), "Bearer abcdefgh...");
         assert_eq!(summarize_authorization("Bearer sk-1234567890abcdef"), "Bearer [REDACTED]");
         assert_eq!(summarize_authorization("Basic dXNlcjpwYXNz"), "Basic [REDACTED]");
+
+        assert_eq!(redact_sensitive_text("/a1b2c3d4/mcp"), "/mcp");
+        assert_eq!(
+            redact_sensitive_text("/.well-known/oauth-protected-resource/a1b2c3d4/mcp"),
+            "/.well-known/oauth-protected-resource/mcp"
+        );
+        assert_eq!(
+            redact_sensitive_text("/a1b2c3d4/mcp/oauth/token"),
+            "/mcp/oauth/token"
+        );
+        assert_eq!(
+            redact_sensitive_text("Starting Aura MCP on 127.0.0.1:53453/a1b2c3d4/mcp"),
+            "Starting Aura MCP on 127.0.0.1:53453/mcp"
+        );
     }
 }

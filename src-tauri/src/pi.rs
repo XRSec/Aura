@@ -53,12 +53,18 @@ pub struct PiSkill {
     pub disable_model_invocation: bool,
 }
 
+fn default_mcp_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PiMcpServerSummary {
     pub namespace: String,
     pub server: String,
     pub tool_count: usize,
+    #[serde(default = "default_mcp_enabled")]
+    pub enabled: bool,
     #[serde(default)]
     pub summary: String,
 }
@@ -85,6 +91,10 @@ fn is_ignorable_schema_format_warning(line: &str) -> bool {
 #[derive(Clone)]
 struct AuthorityPolicy {
     allowed_tools: HashSet<String>,
+    merge_sub_mcps: bool,
+    disabled_mcp_servers: HashSet<String>,
+    core_tools: HashSet<String>,
+    allow_skill_tools: bool,
     allowed_mcp_prefixes: HashSet<String>,
     allow_model_tools: bool,
     fs_root: PathBuf,
@@ -102,13 +112,20 @@ struct WorkerInner {
 
 #[derive(Clone)]
 pub struct PiBridge {
-    inner: Arc<WorkerInner>,
+    inner: Arc<std::sync::RwLock<Arc<WorkerInner>>>,
+    respawn_lock: Arc<Mutex<()>>,
+    active_cache: Arc<Mutex<HashSet<String>>>,
+    init_config: Arc<Value>,
     pub version: String,
     pub node_version: String,
     pub tools: Arc<Vec<PiTool>>,
     pub skills: Arc<Vec<PiSkill>>,
     pub mcp_servers: Arc<Vec<PiMcpServerSummary>>,
     allowed_tools: Arc<HashSet<String>>,
+    merge_sub_mcps: bool,
+    disabled_mcp_servers: Arc<HashSet<String>>,
+    core_tools: Arc<HashSet<String>>,
+    allow_skill_tools: bool,
     allowed_mcp_prefixes: Arc<HashSet<String>>,
     codemode_mode: String,
     fs_root: PathBuf,
@@ -154,7 +171,6 @@ fn configured_environment_path(config: &Value) -> Option<&str> {
 
 fn parse_codemode_mode(config: &Value) -> String {
     match config.get("piCodemodeMode").and_then(Value::as_str) {
-        Some("off") => "off".to_string(),
         Some("only") => "only".to_string(),
         _ => "hybrid".to_string(),
     }
@@ -853,6 +869,21 @@ impl PiBridge {
             .to_string();
         let shell_allowlist = Arc::new(string_set(cfg.get("shellAllowlist")));
         let shell_denylist = Arc::new(string_set(cfg.get("shellDenylist")));
+        let merge_sub_mcps = cfg
+            .get("piMergeSubMcps")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let disabled_mcp_servers: HashSet<String> = string_set(cfg.get("piDisabledMcpServers"))
+            .into_iter()
+            .map(|item| item.trim().trim_start_matches("mcp__").to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        // Pi tools supersede Aura native core tools when Pi is enabled
+        let core_tools: HashSet<String> = HashSet::new();
+        let allow_skill_tools = cfg
+            .get("piSkillsBridge")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let worker = worker_path()?;
         let mut command = Command::new(&location.node_path);
@@ -876,12 +907,16 @@ impl PiBridge {
             .take()
             .ok_or("Pi worker stdout is unavailable.")?;
         let stderr = child.stderr.take();
-        let inner = Arc::new(WorkerInner {
+        let worker_inner = Arc::new(WorkerInner {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             pending: Mutex::new(HashMap::new()),
             policy: std::sync::RwLock::new(AuthorityPolicy {
                 allowed_tools: HashSet::new(),
+                merge_sub_mcps,
+                disabled_mcp_servers: disabled_mcp_servers.clone(),
+                core_tools: core_tools.clone(),
+                allow_skill_tools,
                 allowed_mcp_prefixes: HashSet::new(),
                 allow_model_tools,
                 fs_root: fs_root.clone(),
@@ -891,7 +926,7 @@ impl PiBridge {
             }),
         });
 
-        let pending = inner.clone();
+        let pending = worker_inner.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -967,6 +1002,16 @@ impl PiBridge {
                     _ => {}
                 }
             }
+            let drained: Vec<_> = pending
+                .pending
+                .lock()
+                .await
+                .drain()
+                .map(|(_, sender)| sender)
+                .collect();
+            for sender in drained {
+                let _ = sender.send(Err("Pi worker exited unexpectedly.".to_string()));
+            }
         });
         if let Some(stderr) = stderr {
             tokio::spawn(async move {
@@ -979,33 +1024,28 @@ impl PiBridge {
             });
         }
 
-        let temporary = Self {
-            inner,
-            version: location.version.clone(),
-            node_version: location.node_version.clone(),
-            tools: Arc::new(Vec::new()),
-            skills: Arc::new(Vec::new()),
-            mcp_servers: Arc::new(Vec::new()),
-            allowed_tools: Arc::new(HashSet::new()),
-            allowed_mcp_prefixes: Arc::new(HashSet::new()),
-            codemode_mode: codemode_mode.clone(),
-            fs_root,
-            shell_policy,
-            shell_allowlist,
-            shell_denylist,
-        };
-        let result = temporary
-            .request(
-                "initialize",
-                json!({
-                    "packageEntry": location.package_entry.to_string_lossy(),
-                    "cwd": temporary.fs_root.to_string_lossy(),
-                    "allowModelTools": allow_model_tools,
-                    "codemodeMode": codemode_mode,
-                    "authorizeViaHost": true,
-                }),
-            )
-            .await?;
+        let mut core_vec = core_tools.iter().cloned().collect::<Vec<_>>();
+        core_vec.sort();
+        let mut disabled_mcp_vec = disabled_mcp_servers.iter().cloned().collect::<Vec<_>>();
+        disabled_mcp_vec.sort();
+
+        let result = Self::request_on(
+            &worker_inner,
+            "initialize",
+            json!({
+                "packageEntry": location.package_entry.to_string_lossy(),
+                "cwd": fs_root.to_string_lossy(),
+                "mergeSubMcps": merge_sub_mcps,
+                "disabledMcpServers": disabled_mcp_vec,
+                "coreTools": core_vec,
+                "allowSkillTools": allow_skill_tools,
+                "allowModelTools": allow_model_tools,
+                "codemodeMode": codemode_mode,
+                "authorizeViaHost": true,
+            }),
+            std::time::Duration::from_secs(120),
+        )
+        .await?;
 
         let configured = string_set(cfg.get("piTools"));
         let mcp_prefixes = extract_mcp_wildcard_prefixes(&configured);
@@ -1034,11 +1074,15 @@ impl PiBridge {
             .collect::<Vec<_>>();
         skills.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let effective_skill_bridge = allow_skill_tools && !skills.is_empty();
         let allowed = tools
             .iter()
             .filter(|tool| {
                 tool.name != "codemode"
                     && (configured.contains(&tool.name)
+                        || core_tools.contains(&tool.name)
+                        || (effective_skill_bridge
+                            && matches!(tool.name.as_str(), "list_skills" | "read_skill"))
                         || matches_mcp_prefix(&tool.name, &mcp_prefixes))
                     && (allow_model_tools || !tool.uses_pi_default_model)
             })
@@ -1046,12 +1090,12 @@ impl PiBridge {
             .collect::<HashSet<_>>();
 
         {
-            let mut policy = temporary
-                .inner
+            let mut policy = worker_inner
                 .policy
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             policy.allowed_tools = allowed.clone();
+            policy.allow_skill_tools = effective_skill_bridge;
             policy.allowed_mcp_prefixes = mcp_prefixes.clone();
         }
 
@@ -1070,19 +1114,39 @@ impl PiBridge {
             .into_iter()
             .filter_map(|v| serde_json::from_value::<PiMcpServerSummary>(v).ok())
             .collect::<Vec<_>>();
+        let mut initial_active: HashSet<String> = result
+            .get("active")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
 
-        if let Ok(policy_result) = temporary
-            .request(
-                "setPolicy",
-                json!({
-                    "allowedTools": allowed_vec,
-                    "allowModelTools": allow_model_tools,
-                    "codemodeMode": codemode_mode,
-                    "authorizeViaHost": true,
-                }),
-            )
-            .await
+        if let Ok(policy_result) = Self::request_on(
+            &worker_inner,
+            "setPolicy",
+            json!({
+                "allowedTools": allowed_vec,
+                "mergeSubMcps": merge_sub_mcps,
+                "disabledMcpServers": disabled_mcp_vec,
+                "coreTools": core_vec,
+                "allowSkillTools": effective_skill_bridge,
+                "allowModelTools": allow_model_tools,
+                "codemodeMode": codemode_mode,
+                "authorizeViaHost": true,
+            }),
+            std::time::Duration::from_secs(30),
+        )
+        .await
         {
+            if let Some(active_arr) = policy_result.get("active").and_then(Value::as_array) {
+                initial_active = active_arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect();
+            }
             if let Some(updated_mcp) = policy_result.get("mcpServers").and_then(Value::as_array) {
                 mcp_servers = updated_mcp
                     .iter()
@@ -1090,7 +1154,17 @@ impl PiBridge {
                     .filter_map(|v| serde_json::from_value::<PiMcpServerSummary>(v).ok())
                     .collect();
             }
-            if let Some(description) = policy_result
+            if let Some(desc_map) = policy_result.get("descriptions").and_then(Value::as_object) {
+                for tool in tools.iter_mut() {
+                    if let Some(desc) = desc_map
+                        .get(&tool.name)
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        tool.description = desc.to_string();
+                    }
+                }
+            } else if let Some(description) = policy_result
                 .get("codemodeDescription")
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
@@ -1102,29 +1176,119 @@ impl PiBridge {
         }
 
         Ok(Self {
+            inner: Arc::new(std::sync::RwLock::new(worker_inner)),
+            respawn_lock: Arc::new(Mutex::new(())),
+            active_cache: Arc::new(Mutex::new(initial_active)),
+            init_config: Arc::new(cfg.clone()),
+            version: location.version,
+            node_version: location.node_version,
             tools: Arc::new(tools),
             skills: Arc::new(skills),
             mcp_servers: Arc::new(mcp_servers),
             allowed_tools: Arc::new(allowed),
+            merge_sub_mcps,
+            disabled_mcp_servers: Arc::new(disabled_mcp_servers),
+            core_tools: Arc::new(core_tools),
+            allow_skill_tools: effective_skill_bridge,
             allowed_mcp_prefixes: Arc::new(mcp_prefixes),
-            ..temporary
+            codemode_mode,
+            fs_root,
+            shell_policy,
+            shell_allowlist,
+            shell_denylist,
         })
     }
 
-    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_with_timeout(method, params, std::time::Duration::from_secs(120))
-            .await
+    fn current_worker(&self) -> Arc<WorkerInner> {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
-    async fn request_with_timeout(
-        &self,
+    async fn ensure_worker_alive(&self) -> Result<Arc<WorkerInner>, String> {
+        let worker = self.current_worker();
+        let exited = worker
+            .child
+            .lock()
+            .await
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some();
+        if !exited {
+            return Ok(worker);
+        }
+
+        let _guard = self.respawn_lock.lock().await;
+        let current = self.current_worker();
+        let still_exited = current
+            .child
+            .lock()
+            .await
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some();
+        if !still_exited {
+            return Ok(current);
+        }
+
+        let rebuilt = Box::pin(Self::initialize(&self.init_config)).await?;
+        let fresh_worker = rebuilt.current_worker();
+        let cached_active: Vec<String> = self
+            .active_cache
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        if !cached_active.is_empty() {
+            let _ = Self::request_on(
+                &fresh_worker,
+                "enableTools",
+                json!({ "names": cached_active }),
+                std::time::Duration::from_secs(15),
+            )
+            .await;
+        }
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh_worker.clone();
+        Ok(fresh_worker)
+    }
+
+    async fn send_cancel(worker: &Arc<WorkerInner>, id: &str) {
+        if let Ok(line) = serde_json::to_string(&json!({
+            "type": "cancel",
+            "id": id,
+        })) {
+            let mut stdin = worker.stdin.lock().await;
+            let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
+            let _ = stdin.flush().await;
+        }
+    }
+
+    async fn request_on(
+        worker: &Arc<WorkerInner>,
         method: &str,
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Value, String> {
+        Self::request_on_cancellable(worker, method, params, timeout, None).await
+    }
+
+    async fn request_on_cancellable(
+        worker: &Arc<WorkerInner>,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, String> {
         let id = Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
-        self.inner.pending.lock().await.insert(id.clone(), sender);
+        worker.pending.lock().await.insert(id.clone(), sender);
         let line = serde_json::to_string(&json!({
             "type": "request",
             "id": id.clone(),
@@ -1132,21 +1296,45 @@ impl PiBridge {
             "params": params
         }))
         .map_err(|error| error.to_string())?;
-        {
-            let mut stdin = self.inner.stdin.lock().await;
+        let write_result = async {
+            let mut stdin = worker.stdin.lock().await;
             stdin
                 .write_all(format!("{line}\n").as_bytes())
                 .await
                 .map_err(|error| error.to_string())?;
-            stdin.flush().await.map_err(|error| error.to_string())?;
+            stdin.flush().await.map_err(|error| error.to_string())
         }
-        match tokio::time::timeout(timeout, receiver).await {
+        .await;
+        if let Err(error) = write_result {
+            worker.pending.lock().await.remove(&id);
+            return Err(error);
+        }
+        let timed = tokio::time::timeout(timeout, receiver);
+        let outcome = if let Some(ct) = cancel {
+            tokio::select! {
+                _ = ct.cancelled() => {
+                    worker.pending.lock().await.remove(&id);
+                    Self::send_cancel(worker, &id).await;
+                    return Err(format!("Pi worker request '{method}' cancelled by client."));
+                }
+                res = timed => res,
+            }
+        } else {
+            timed.await
+        };
+        match outcome {
             Ok(result) => result.map_err(|_| "Pi worker stopped before responding.".to_string())?,
             Err(_) => {
-                self.inner.pending.lock().await.remove(&id);
+                worker.pending.lock().await.remove(&id);
+                Self::send_cancel(worker, &id).await;
                 Err(format!("Pi worker request '{method}' timed out."))
             }
         }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let worker = self.ensure_worker_alive().await?;
+        Self::request_on(&worker, method, params, std::time::Duration::from_secs(120)).await
     }
 
     pub fn codemode_mode(&self) -> &str {
@@ -1154,30 +1342,49 @@ impl PiBridge {
     }
 
     pub fn codemode_tool(&self) -> Option<PiTool> {
-        if self.codemode_mode == "off" {
-            return None;
-        }
         self.tools
             .iter()
             .find(|tool| tool.name == "codemode")
             .cloned()
     }
 
+    pub fn is_mcp_tool_allowed(&self, name: &str) -> bool {
+        let Some(rest) = name.strip_prefix("mcp__") else {
+            return false;
+        };
+        let Some((server, _)) = rest.split_once("__") else {
+            return false;
+        };
+        if self.disabled_mcp_servers.contains(server) {
+            return false;
+        }
+        self.merge_sub_mcps
+            || self.allowed_tools.contains(name)
+            || matches_mcp_prefix(name, &self.allowed_mcp_prefixes)
+    }
+
     pub fn is_tool_allowed(&self, name: &str) -> bool {
-        name != "codemode"
-            && (self.allowed_tools.contains(name)
-                || matches_mcp_prefix(name, &self.allowed_mcp_prefixes))
+        if name == "codemode" {
+            return false;
+        }
+        if name.starts_with("mcp__") {
+            return self.is_mcp_tool_allowed(name);
+        }
+        self.allowed_tools.contains(name)
+            || self.core_tools.contains(name)
+            || (self.allow_skill_tools && matches!(name, "list_skills" | "read_skill"))
     }
 
     pub fn mcp_instructions_appendix(&self) -> Option<String> {
-        if self.mcp_servers.is_empty() {
+        let enabled_servers: Vec<_> = self.mcp_servers.iter().filter(|s| s.enabled).collect();
+        if enabled_servers.is_empty() {
             return None;
         }
         let mut lines = vec![
             "Connected Pi MCP namespaces (available directly in `codemode` via `tools.<tool>(...)`; inspect with `describeNamespace('<ns>')` or `searchTools('', { namespace: '<ns>' })`):"
                 .to_string(),
         ];
-        for item in self.mcp_servers.iter() {
+        for item in enabled_servers {
             let count_label = if item.tool_count == 1 {
                 "1 tool".to_string()
             } else {
@@ -1276,10 +1483,25 @@ impl PiBridge {
         activation.enabled = strings("enabled");
         activation.already_active = strings("alreadyActive");
         activation.unknown.extend(strings("unknown"));
+        if !activation.enabled.is_empty() || !activation.already_active.is_empty() {
+            let mut cache = self.active_cache.lock().await;
+            for item in activation.enabled.iter().chain(activation.already_active.iter()) {
+                cache.insert(item.clone());
+            }
+        }
         Ok(activation)
     }
 
     pub async fn execute(&self, name: &str, args: Value) -> Result<Value, String> {
+        self.execute_cancellable(name, args, None).await
+    }
+
+    pub async fn execute_cancellable(
+        &self,
+        name: &str,
+        args: Value,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, String> {
         let is_codemode = name == "codemode"
             && self.codemode_mode != "off"
             && self.codemode_tool().is_some();
@@ -1293,7 +1515,15 @@ impl PiBridge {
         if is_codemode {
             payload["directExecute"] = json!(true);
         }
-        self.request("execute", payload).await
+        let worker = self.ensure_worker_alive().await?;
+        Self::request_on_cancellable(
+            &worker,
+            "execute",
+            payload,
+            std::time::Duration::from_secs(120),
+            cancel,
+        )
+        .await
     }
 
     fn validate_authority(&self, name: &str, args: &Value) -> Result<(), String> {
@@ -1336,14 +1566,130 @@ impl PiBridge {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self
-            .request_with_timeout("shutdown", json!({}), std::time::Duration::from_secs(2))
-            .await;
-        let mut child = self.inner.child.lock().await;
+        let worker = self.current_worker();
+        let _ = Self::request_on(
+            &worker,
+            "shutdown",
+            json!({}),
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let mut child = worker.child.lock().await;
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
+        }
         if child.try_wait().ok().flatten().is_none() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
         }
     }
+}
+
+fn has_glob_meta(component: &str) -> bool {
+    component.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+fn validate_scoped_path_or_glob(fs_root: &Path, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let normalized = security::normalize_pi_path_input(Path::new(trimmed))?;
+    let mut prefix = PathBuf::new();
+    let mut saw_glob = false;
+    for comp in normalized.components() {
+        let comp_str = comp.as_os_str().to_string_lossy();
+        if !saw_glob && has_glob_meta(&comp_str) {
+            saw_glob = true;
+        }
+        if saw_glob {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(
+                    "Access denied: Path resolves outside the configured Filesystem Root.".into(),
+                );
+            }
+        } else {
+            prefix.push(comp.as_os_str());
+        }
+    }
+    if !saw_glob {
+        security::resolve_write_path(fs_root, &normalized)?;
+    } else {
+        let check_base = if prefix.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            prefix
+        };
+        security::resolve_write_path(fs_root, &check_base)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_str_field(
+    fs_root: &Path,
+    args: &Value,
+    field: &str,
+) -> Result<(), String> {
+    if let Some(val) = args.get(field) {
+        if !val.is_null() {
+            let text = val
+                .as_str()
+                .ok_or_else(|| format!("Tool '{field}' argument must be a string."))?;
+            validate_scoped_path_or_glob(fs_root, text)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_optional_str_array_field(
+    fs_root: &Path,
+    args: &Value,
+    field: &str,
+) -> Result<(), String> {
+    if let Some(val) = args.get(field) {
+        if !val.is_null() {
+            let items = val
+                .as_array()
+                .ok_or_else(|| format!("Tool '{field}' argument must be an array of strings."))?;
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| format!("Tool '{field}' entries must be strings."))?;
+                validate_scoped_path_or_glob(fs_root, text)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn uses_model_in_call(name: &str, args: &Value) -> bool {
+    if uses_pi_default_model(name) {
+        return true;
+    }
+    let non_empty = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if matches!(name, "web_search" | "mcp__pi_web_access__web_search") {
+        if non_empty("model")
+            || matches!(
+                args.get("workflow").and_then(Value::as_str),
+                Some("auto-summary" | "summary-review")
+            )
+        {
+            return true;
+        }
+    }
+    if matches!(name, "fetch_content" | "mcp__pi_web_access__fetch_content") {
+        if args.get("mode").and_then(Value::as_str) == Some("answer")
+            || non_empty("model")
+            || non_empty("answerModel")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_tool_authority(
@@ -1354,22 +1700,56 @@ fn validate_tool_authority(
     name: &str,
     args: &Value,
 ) -> Result<(), String> {
-    if matches!(name, "read" | "edit" | "write" | "grep" | "find" | "ls") {
+    if matches!(
+        name,
+        "read" | "read_file" | "edit" | "write" | "write_file" | "grep" | "find" | "ls"
+    ) {
         if let Some(raw_path) = args.get("path") {
             if !raw_path.is_null() {
                 let path = raw_path
                     .as_str()
                     .ok_or_else(|| "Tool 'path' argument must be a string.".to_string())?;
                 let target = Path::new(path);
-                if name == "write" {
+                if matches!(name, "write" | "write_file") {
                     security::resolve_write_path(fs_root, target)?;
+                } else if has_glob_meta(path) {
+                    validate_scoped_path_or_glob(fs_root, path)?;
                 } else {
                     security::resolve_existing_path(fs_root, target)?;
                 }
             }
         }
     }
-    if matches!(name, "bash" | "powershell") {
+    if matches!(
+        name,
+        "ffgrep"
+            | "fffind"
+            | "outline"
+            | "undo_last_change"
+            | "module_report"
+            | "read_symbol"
+            | "read_enclosing"
+            | "effective_config"
+            | "lens_diagnostics"
+            | "lens_diagnostic_mark"
+            | "lsp_navigation"
+            | "ast_grep_search"
+            | "ast_grep_replace"
+            | "ast_grep_outline"
+            | "symbol_search"
+    ) {
+        for key in ["path", "file", "filePath", "newFilePath", "analysisRoot"] {
+            validate_optional_str_field(fs_root, args, key)?;
+        }
+        validate_optional_str_array_field(fs_root, args, "paths")?;
+    }
+    if name.starts_with("mcp__cua_driver__") {
+        for key in ["screenshot_out_file", "debug_image_out", "output_dir"] {
+            validate_optional_str_field(fs_root, args, key)?;
+        }
+        validate_optional_str_array_field(fs_root, args, "files")?;
+    }
+    if matches!(name, "bash" | "powershell" | "execute_shell") {
         let command = args
             .get("command")
             .and_then(Value::as_str)
@@ -1401,14 +1781,26 @@ fn authorize_tool_call(policy: &AuthorityPolicy, name: &str, args: &Value) -> Re
     if name == "codemode" {
         return Err("Nested codemode calls are not allowed.".into());
     }
-    if !policy.allowed_tools.contains(name)
-        && !matches_mcp_prefix(name, &policy.allowed_mcp_prefixes)
-    {
+    let bridged_allowed = policy.core_tools.contains(name)
+        || (policy.allow_skill_tools && matches!(name, "list_skills" | "read_skill"));
+    let mcp_allowed = if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some((server, _)) = rest.split_once("__") {
+            !policy.disabled_mcp_servers.contains(server)
+                && (policy.merge_sub_mcps
+                    || policy.allowed_tools.contains(name)
+                    || matches_mcp_prefix(name, &policy.allowed_mcp_prefixes))
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !bridged_allowed && !mcp_allowed && !policy.allowed_tools.contains(name) {
         return Err(format!(
             "Capability '{name}' is not enabled in Aura Settings."
         ));
     }
-    if !policy.allow_model_tools && uses_pi_default_model(name) {
+    if !policy.allow_model_tools && uses_model_in_call(name, args) {
         return Err(format!(
             "Capability '{name}' requires piAllowModelTools in Aura Settings."
         ));
@@ -1673,7 +2065,7 @@ export async function createAgentSession() {
             parse_codemode_mode(&json!({"piCodemodeMode": "invalid"})),
             "hybrid"
         );
-        assert_eq!(parse_codemode_mode(&json!({"piCodemodeMode": "off"})), "off");
+        assert_eq!(parse_codemode_mode(&json!({"piCodemodeMode": "off"})), "hybrid");
         assert_eq!(
             parse_codemode_mode(&json!({"piCodemodeMode": "hybrid"})),
             "hybrid"
@@ -1750,7 +2142,16 @@ export async function createAgentSession() {
                 "read".to_string(),
                 "bash".to_string(),
                 "subagent".to_string(),
+                "ffgrep".to_string(),
+                "ast_grep_replace".to_string(),
+                "lsp_navigation".to_string(),
+                "fetch_content".to_string(),
+                "web_search".to_string(),
             ]),
+            merge_sub_mcps: false,
+            disabled_mcp_servers: HashSet::new(),
+            core_tools: HashSet::new(),
+            allow_skill_tools: true,
             allowed_mcp_prefixes: extract_mcp_wildcard_prefixes(&HashSet::from([
                 "mcp__cua_driver__*".to_string(),
             ])),
@@ -1764,6 +2165,15 @@ export async function createAgentSession() {
         assert!(authorize_tool_call(&policy, "codemode", &json!({})).is_err());
         assert!(authorize_tool_call(&policy, "mcp__secret__ping", &json!({})).is_err());
         assert!(authorize_tool_call(&policy, "mcp__cua_driver__health_report", &json!({})).is_ok());
+        assert!(authorize_tool_call(&policy, "list_skills", &json!({})).is_ok());
+        assert!(authorize_tool_call(&policy, "ffgrep", &json!({"path": "*.txt", "pattern": "hello"})).is_ok());
+        assert!(authorize_tool_call(&policy, "ffgrep", &json!({"path": "/etc/**/*.conf", "pattern": "x"})).is_err());
+        assert!(authorize_tool_call(&policy, "ast_grep_replace", &json!({"paths": ["/tmp/escape.rs"]})).is_err());
+        assert!(authorize_tool_call(&policy, "lsp_navigation", &json!({"newFilePath": "~/../outside.rs"})).is_err());
+        assert!(authorize_tool_call(&policy, "mcp__cua_driver__get_window_state", &json!({"screenshot_out_file": "/tmp/leak.png"})).is_err());
+        assert!(authorize_tool_call(&policy, "fetch_content", &json!({"url": "https://example.com", "mode": "readable"})).is_ok());
+        assert!(authorize_tool_call(&policy, "fetch_content", &json!({"url": "https://example.com", "mode": "answer"})).is_err());
+        assert!(authorize_tool_call(&policy, "web_search", &json!({"query": "rust", "workflow": "auto-summary"})).is_err());
         assert!(authorize_tool_call(&policy, "subagent", &json!({})).is_err());
         assert!(authorize_tool_call(&policy, "read", &json!({"path": "ok.txt"})).is_ok());
         assert!(authorize_tool_call(&policy, "read", &json!({"path": "@/tmp/x"})).is_err());

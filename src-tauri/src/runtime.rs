@@ -354,6 +354,38 @@ struct ClientRecord {
     token_endpoint_auth_method: String,
     #[serde(default)]
     client_secret_hash: Option<String>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<u64>,
+}
+
+const PENDING_DCR_CLIENT_TTL_MS: u64 = 15 * 60 * 1000;
+
+fn prune_expired_auth_data(data: &mut AuthData, now: u64) -> bool {
+    let codes_before = data.codes.len();
+    data.codes.retain(|_, code| code.expires_at > now);
+
+    let tokens_before = data.tokens.len();
+    data.tokens
+        .retain(|_, record| record.expires_at.is_none_or(|expiry| expiry > now));
+
+    let active_client_ids: HashSet<String> = data
+        .tokens
+        .values()
+        .map(|record| record.client_id.clone())
+        .chain(data.codes.values().map(|code| code.client_id.clone()))
+        .collect();
+
+    let clients_before = data.clients.len();
+    data.clients.retain(|client_id, client| {
+        active_client_ids.contains(client_id)
+            || client
+                .created_at
+                .is_some_and(|created| now.saturating_sub(created) < PENDING_DCR_CLIENT_TTL_MS)
+    });
+
+    data.codes.len() != codes_before
+        || data.tokens.len() != tokens_before
+        || data.clients.len() != clients_before
 }
 
 #[derive(Debug, Clone)]
@@ -387,16 +419,36 @@ pub struct AuthStore {
 
 impl AuthStore {
     pub fn load_from(path: PathBuf) -> Self {
+        let existed = path.exists();
         let persisted = fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<PersistedAuth>(&text).ok())
             .unwrap_or_default();
+        let mut auth_data = AuthData {
+            tokens: persisted.tokens.into_iter().collect(),
+            clients: persisted.clients.into_iter().collect(),
+            codes: HashMap::new(),
+        };
+        let pruned = prune_expired_auth_data(&mut auth_data, now_ms());
+        if existed && pruned {
+            let cleaned = PersistedAuth {
+                tokens: auth_data
+                    .tokens
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                clients: auth_data
+                    .clients
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&cleaned) {
+                let _ = fs::write(&path, bytes);
+            }
+        }
         Self {
-            data: RwLock::new(AuthData {
-                tokens: persisted.tokens.into_iter().collect(),
-                clients: persisted.clients.into_iter().collect(),
-                codes: HashMap::new(),
-            }),
+            data: RwLock::new(auth_data),
             path,
         }
     }
@@ -468,6 +520,7 @@ impl AuthStore {
         let refresh_duration = format_token_duration(refresh_ttl_seconds);
         {
             let mut data = self.data.write().await;
+            prune_expired_auth_data(&mut data, issued_at);
             data.tokens.insert(
                 access_token.clone(),
                 TokenRecord {
@@ -502,6 +555,14 @@ impl AuthStore {
     }
 
     pub async fn active_tokens(&self) -> Vec<Value> {
+        let now = now_ms();
+        let pruned = {
+            let mut data = self.data.write().await;
+            prune_expired_auth_data(&mut data, now)
+        };
+        if pruned {
+            let _ = self.persist().await;
+        }
         let fallback_duration = token_validity_seconds() * 1000;
         let data = self.data.read().await;
         let mut tokens = data
@@ -512,6 +573,9 @@ impl AuthStore {
                     return None;
                 }
                 let expires_at = record.expires_at.unwrap_or_default();
+                if expires_at <= now {
+                    return None;
+                }
                 Some(json!({
                     "token": token,
                     "client_id": record.client_id,
@@ -544,12 +608,13 @@ impl AuthStore {
                     item.token_family.is_some() || item.client_id != record.client_id
                 });
             }
-            data.tokens.len() != before
+            let pruned = prune_expired_auth_data(&mut data, now_ms());
+            (data.tokens.len() != before, pruned)
         };
-        if deleted {
+        if deleted.0 || deleted.1 {
             let _ = self.persist().await;
         }
-        deleted
+        deleted.0
     }
 }
 
@@ -719,6 +784,7 @@ async fn register_client(State(state): State<Arc<WebState>>, Json(body): Json<Va
                 redirect_uris: redirects.clone(),
                 token_endpoint_auth_method: auth_method.to_string(),
                 client_secret_hash: secret_hash,
+                created_at: Some(now_ms()),
             },
         );
     }
@@ -1359,11 +1425,23 @@ fn sanitize_schema_value(value: &mut Value) {
     match value {
         Value::Object(map) => {
             map.remove("$schema");
+            if map.get("additionalProperties") == Some(&Value::Bool(true)) {
+                map.remove("additionalProperties");
+            }
             if matches!(
                 map.get("format").and_then(Value::as_str),
                 Some("uint32" | "uint64")
             ) {
                 map.remove("format");
+            }
+            for union_key in ["anyOf", "oneOf"] {
+                if let Some(Value::Array(variants)) = map.get_mut(union_key) {
+                    for variant in variants.iter_mut() {
+                        if let Value::Object(vmap) = variant {
+                            vmap.remove("default");
+                        }
+                    }
+                }
             }
             for child in map.values_mut() {
                 sanitize_schema_value(child);
@@ -1449,8 +1527,22 @@ impl AuraMcpServer {
         error: Option<String>,
         duration: u64,
     ) {
+        self.log_execution_with_sub_tools(tool, params, result, output, error, duration, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log_execution_with_sub_tools(
+        &self,
+        tool: &str,
+        params: serde_json::Value,
+        result: &str,
+        output: Option<String>,
+        error: Option<String>,
+        duration: u64,
+        sub_tools: Option<serde_json::Value>,
+    ) {
         if let Some(app) = &self.app {
-            let entry = serde_json::json!({
+            let mut entry = serde_json::json!({
                 "timestamp": crate::runtime::now_ms(),
                 "mcpMethod": "tools/call",
                 "tool": tool,
@@ -1467,6 +1559,9 @@ impl AuraMcpServer {
                 "duration": duration,
                 "http": crate::http_logger::current_http_context().unwrap_or(serde_json::Value::Null)
             });
+            if let (Some(sub), Some(obj)) = (sub_tools, entry.as_object_mut()) {
+                obj.insert("subTools".into(), sub);
+            }
             if !crate::http_logger::defer_mcp_log(entry.clone()) {
                 crate::runtime::emit_mcp_log(app, entry);
             }
@@ -1501,6 +1596,7 @@ impl AuraMcpServer {
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();
+        let pi_active = pi.is_some();
         for name in [
             "read_file",
             "write_file",
@@ -1508,59 +1604,15 @@ impl AuraMcpServer {
             "list_skills",
             "read_skill",
         ] {
-            if !enabled || !selected.contains(name) {
+            // Aura native system tools act as default fallback and are superseded when Pi is enabled
+            if pi_active || !enabled || !selected.contains(name) {
                 tool_router.disable_route(name.to_string());
             }
         }
-        if pi.is_none() {
-            tool_router.disable_route("request_capabilities".to_string());
-            tool_router.disable_route("describe_pi_tool".to_string());
-            tool_router.disable_route("execute_pi_tool".to_string());
-        } else if let Some(bridge) = pi.as_ref() {
-            if bridge.codemode_mode() == "only" && bridge.codemode_tool().is_some() {
-                tool_router.disable_route("request_capabilities".to_string());
-                tool_router.disable_route("describe_pi_tool".to_string());
-                tool_router.disable_route("execute_pi_tool".to_string());
-            } else {
-                if bridge.allowed_tool_count() == 0 {
-                    tool_router.disable_route("describe_pi_tool".to_string());
-                    tool_router.disable_route("execute_pi_tool".to_string());
-                }
-                let catalog = bridge
-                    .tools
-                    .iter()
-                    .filter(|tool| {
-                        tool.name != "codemode" && bridge.allowed_tool(&tool.name).is_some()
-                    })
-                    .map(|tool| {
-                        let one_line = tool
-                            .description
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let mut description = one_line.chars().take(120).collect::<String>();
-                        if one_line.chars().count() > 120 {
-                            description.push('…');
-                        }
-                        if description.is_empty() {
-                            format!("- {}", tool.name)
-                        } else {
-                            format!("- {}: {}", tool.name, description)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if let Some(route) = tool_router.map.get_mut("request_capabilities") {
-                    route.attr.description = Some(
-                        format!(
-                            "Enable selected Pi tools or load Pi Skills on demand. Pi tools selected in Aura Settings are allowed but start inactive; successfully requested tools remain active for the current Pi session. Request only exact names that are missing from the current tool list.\n\nAllowed Pi tools:\n{}",
-                            if catalog.is_empty() { "(none)" } else { &catalog }
-                        )
-                        .into(),
-                    );
-                }
-            }
-        }
+        // Legacy on-demand compatibility routes are retired; Pi always operates via Codemode (Hybrid or Codemode-Only).
+        tool_router.disable_route("request_capabilities".to_string());
+        tool_router.disable_route("describe_pi_tool".to_string());
+        tool_router.disable_route("execute_pi_tool".to_string());
 
         Self {
             app,
@@ -1689,21 +1741,28 @@ impl AuraMcpServer {
             .open_world(open_world)
     }
 
-    fn pi_tool_definition(&self, bridge: &PiBridge, pi_tool: &crate::pi::PiTool) -> Tool {
-        let description = format!(
-            "{}\n\nSource: Pi {}{}",
-            if pi_tool.description.is_empty() {
-                "Pi tool."
-            } else {
-                &pi_tool.description
-            },
-            bridge.version,
-            if pi_tool.uses_pi_default_model {
-                " · May invoke the Pi default model."
-            } else {
-                " · Direct tool execution; no Pi agent turn."
+    fn pi_tool_definition(&self, _bridge: &PiBridge, pi_tool: &crate::pi::PiTool) -> Tool {
+        let mut description = if pi_tool.description.is_empty() {
+            "Pi tool.".to_string()
+        } else if pi_tool.uses_pi_default_model {
+            format!("{}\n\nNote: May invoke the Pi default model.", pi_tool.description)
+        } else {
+            pi_tool.description.clone()
+        };
+        if pi_tool.name == "codemode" {
+            if let Some(instructions) = self
+                .config
+                .get("mcpInstructions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                description = format!(
+                    "Host Instructions:\n{instructions}\n\n---\n\n{}",
+                    description.trim_start()
+                );
             }
-        );
+        }
         let schema = pi_tool
             .parameters
             .as_object()
@@ -1714,6 +1773,15 @@ impl AuraMcpServer {
     }
 
     async fn invoke_pi_tool(&self, name: &str, args: Value) -> CallToolResult {
+        self.invoke_pi_tool_cancellable(name, args, None).await
+    }
+
+    async fn invoke_pi_tool_cancellable(
+        &self,
+        name: &str,
+        args: Value,
+        cancel: Option<&CancellationToken>,
+    ) -> CallToolResult {
         let started = std::time::Instant::now();
         let log_params = args.clone();
         let Some(bridge) = self.pi.as_ref() else {
@@ -1729,7 +1797,7 @@ impl AuraMcpServer {
             return CallToolResult::error(vec![ContentBlock::text(error)]);
         };
 
-        match bridge.execute(name, args).await {
+        match bridge.execute_cancellable(name, args, cancel).await {
             Ok(result) => {
                 let is_error = result
                     .get("isError")
@@ -1740,13 +1808,15 @@ impl AuraMcpServer {
                     .and_then(Value::as_str)
                     .map(bounded_log_text)
                     .unwrap_or_else(|| "(Non-text Pi result)".into());
-                self.log_execution(
+                let sub_tools = result.get("subTools").filter(|v| v.is_array()).cloned();
+                self.log_execution_with_sub_tools(
                     name,
                     log_params,
                     if is_error { "Error" } else { "Success" },
                     (!is_error).then(|| log_text.clone()),
                     is_error.then(|| log_text.clone()),
                     started.elapsed().as_millis() as u64,
+                    sub_tools,
                 );
                 let mut content = result
                     .get("content")
@@ -2437,23 +2507,24 @@ impl ServerHandler for AuraMcpServer {
             }
 
             if let Some(pi) = self.pi.as_ref() {
+                let ct = context.ct.clone();
                 if name == "codemode" {
-                    if pi.codemode_mode() == "off" || self.codemode_mode() == "off" {
-                        return Err(rmcp::ErrorData::invalid_params(
-                            "codemode is disabled",
-                            None,
-                        ));
-                    }
                     if pi.codemode_tool().is_some() {
                         let args = Value::Object(request.arguments.unwrap_or_default());
-                        return Ok(self.invoke_pi_tool(&name, args).await.into());
+                        return Ok(self
+                            .invoke_pi_tool_cancellable(&name, args, Some(&ct))
+                            .await
+                            .into());
                     }
                 }
                 if pi.allowed_tool(&name).is_some()
                     && !(pi.codemode_mode() == "only" && pi.codemode_tool().is_some())
                 {
                     let args = Value::Object(request.arguments.unwrap_or_default());
-                    return Ok(self.invoke_pi_tool(&name, args).await.into());
+                    return Ok(self
+                        .invoke_pi_tool_cancellable(&name, args, Some(&ct))
+                        .await
+                        .into());
                 }
             }
 
@@ -2467,6 +2538,16 @@ impl ServerHandler for AuraMcpServer {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let started = std::time::Instant::now();
+        let collector = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| {
+                parts
+                    .extensions
+                    .get::<crate::http_logger::McpLogCollector>()
+            })
+            .cloned();
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
@@ -2480,9 +2561,7 @@ impl ServerHandler for AuraMcpServer {
             let codemode_tool = pi.codemode_tool();
             let codemode_only = pi.codemode_mode() == "only" && codemode_tool.is_some();
             if let Some(codemode) = codemode_tool.as_ref() {
-                if self.codemode_mode() != "off" {
-                    tools.push(self.pi_tool_definition(pi, codemode));
-                }
+                tools.push(self.pi_tool_definition(pi, codemode));
             }
             if !codemode_only {
                 let active = pi.visible_tools().await.map_err(|error| {
@@ -2499,7 +2578,37 @@ impl ServerHandler for AuraMcpServer {
                 );
             }
         }
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools.sort_by(|a, b| {
+            (a.name != "codemode")
+                .cmp(&(b.name != "codemode"))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        if let Some(app) = &self.app {
+            let sync_summary = format!(
+                "Synced {} tools ({})",
+                tools.len(),
+                tools.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>().join(", ")
+            );
+            let entry = serde_json::json!({
+                "timestamp": crate::runtime::now_ms(),
+                "mcpMethod": "tools/list",
+                "category": "health",
+                "tool": serde_json::Value::Null,
+                "params": serde_json::Value::Null,
+                "result": "Success",
+                "output": sync_summary,
+                "error": serde_json::Value::Null,
+                "duration": started.elapsed().as_millis() as u64,
+                "http": crate::http_logger::current_http_context().unwrap_or(serde_json::Value::Null)
+            });
+            let app_clone = app.clone();
+            crate::http_logger::scope_mcp_log_collector(collector, async move {
+                if !crate::http_logger::defer_mcp_log(entry.clone()) {
+                    crate::runtime::emit_mcp_log(&app_clone, entry);
+                }
+            })
+            .await;
+        }
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
             tools,
@@ -2516,9 +2625,6 @@ impl ServerHandler for AuraMcpServer {
         }
         let pi = self.pi.as_ref()?;
         if name == "codemode" {
-            if self.codemode_mode() == "off" {
-                return None;
-            }
             return pi
                 .codemode_tool()
                 .map(|tool| self.pi_tool_definition(pi, &tool));
@@ -3328,6 +3434,7 @@ fn pi_capabilities_value(pi: &PiBridge) -> Value {
         "available": true,
         "version": pi.version,
         "tools": pi.tools.as_ref(),
+        "mcpServers": pi.mcp_servers.as_ref(),
         "error": null
     })
 }
@@ -3398,16 +3505,15 @@ pub(crate) fn emit_runtime(app: &AppHandle, level: &str, message: &str) {
 }
 
 fn emit_tunnel(app: &AppHandle, level: &str, message: &str) {
-    let _ = app.emit(
-        "tunnel-log",
-        json!({
-            "timestamp": now_ms(),
-            "level": level,
-            "source": "Tunnel",
-            "message": crate::http_logger::redact_sensitive_text(message),
-            "detail": null
-        }),
-    );
+    let entry = json!({
+        "timestamp": now_ms(),
+        "level": level,
+        "source": "Tunnel",
+        "message": crate::http_logger::redact_sensitive_text(message),
+        "detail": null
+    });
+    push_recent_log("tunnel", &entry);
+    let _ = app.emit("tunnel-log", entry);
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -3574,6 +3680,18 @@ fn tunnel_line_is_ready(mode: &str, line: &str) -> bool {
     }
 }
 
+fn format_recent_tunnel_output(recent: &std::collections::VecDeque<String>) -> String {
+    if recent.is_empty() {
+        return String::new();
+    }
+    let joined = recent
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!(" Last output: {joined}")
+}
+
 async fn wait_for_tunnel_ready(
     child: &mut Child,
     mode: &str,
@@ -3581,17 +3699,20 @@ async fn wait_for_tunnel_ready(
 ) -> Result<(), String> {
     let timeout = match mode {
         "cloudflare-quick" => Duration::from_secs(20),
-        "cloudflare-named" => Duration::from_secs(15),
+        "cloudflare-named" => Duration::from_secs(20),
         "openai" => Duration::from_secs(5),
         _ => Duration::from_secs(2),
     };
     let started = tokio::time::Instant::now();
     let openai_stable_after = Duration::from_millis(1800);
+    let mut recent_lines: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(5);
 
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             return Err(format!(
-                "{mode} tunnel exited before becoming ready: {status}"
+                "{mode} tunnel exited before becoming ready: {status}.{}",
+                format_recent_tunnel_output(&recent_lines)
             ));
         }
 
@@ -3602,18 +3723,29 @@ async fn wait_for_tunnel_ready(
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(format!(
-                "{mode} tunnel did not become ready within {} seconds.",
-                timeout.as_secs()
+                "{mode} tunnel did not become ready within {} seconds.{}",
+                timeout.as_secs(),
+                format_recent_tunnel_output(&recent_lines)
             ));
         }
 
         match tokio::time::timeout(Duration::from_millis(200), startup_rx.recv()).await {
             Ok(Some(line)) if tunnel_line_is_ready(mode, &line) => return Ok(()),
-            Ok(Some(_)) | Err(_) => {}
+            Ok(Some(line)) => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if recent_lines.len() >= 5 {
+                        recent_lines.pop_front();
+                    }
+                    recent_lines.push_back(trimmed.to_string());
+                }
+            }
+            Err(_) => {}
             Ok(None) => {
                 if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
                     return Err(format!(
-                        "{mode} tunnel exited before becoming ready: {status}"
+                        "{mode} tunnel exited before becoming ready: {status}.{}",
+                        format_recent_tunnel_output(&recent_lines)
                     ));
                 }
             }
@@ -3729,7 +3861,7 @@ async fn start_tunnel(
                     &format!("Cloudflare ingress update skipped: {error}"),
                 );
             }
-            command.arg("tunnel");
+            command.args(["tunnel", "--protocol", "http2"]);
             let config_path = effective
                 .get("cfConfigPath")
                 .and_then(Value::as_str)
@@ -4892,13 +5024,15 @@ mod tests {
         assert_eq!(status, 200, "s2={s2_body}");
         let s2: Value = serde_json::from_str(&s2_body).expect("json");
 
-        // Refresh token has independent 30-day TTL > access token TTL
+        // Refresh token has independent >=30-day TTL and never expires before the access token
         {
             let data = auth_store.data.read().await;
             let at_rec = &data.tokens[s1["access_token"].as_str().unwrap()];
             let rt_rec = &data.tokens[s1["refresh_token"].as_str().unwrap()];
+            assert!(rt_rec.expires_at.unwrap() >= at_rec.expires_at.unwrap());
             assert!(
-                rt_rec.expires_at.unwrap() > at_rec.expires_at.unwrap() + 20 * 24 * 60 * 60 * 1000
+                rt_rec.expires_at.unwrap()
+                    >= rt_rec.issued_at.unwrap() + REFRESH_TOKEN_TTL_SECONDS * 1000
             );
         }
 
@@ -5232,12 +5366,31 @@ pub fn emit_mcp_log(app: &tauri::AppHandle, entry: serde_json::Value) {
 pub fn emit_http_log(app: &tauri::AppHandle, entry: serde_json::Value) {
     push_recent_log("http", &entry);
     let _ = tauri::Emitter::emit(app, "http-log", entry.clone());
+    let status = entry.get("status").and_then(|s| s.as_u64()).unwrap_or(200);
+    let method = entry.get("method").and_then(|m| m.as_str()).unwrap_or("GET");
+    let url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("");
+    let auth = entry.get("auth").and_then(|a| a.as_str()).unwrap_or("None");
+    let path_only = url.split('?').next().unwrap_or("");
+    let is_oauth = path_only.contains("/oauth/") || path_only.contains("/.well-known/");
+    let is_mcp_ep = path_only == "/mcp" || path_only.ends_with("/mcp") || path_only == "/";
+    let benign_probe = is_mcp_ep
+        && ((status == 405 && matches!(method, "GET" | "HEAD"))
+            || (status == 401 && (method == "HEAD" || auth == "None")));
+    let is_err = status >= 400 && !benign_probe;
+    let category = if is_oauth {
+        serde_json::json!("oauth")
+    } else if !is_err && is_mcp_ep {
+        serde_json::json!("health")
+    } else {
+        serde_json::Value::Null
+    };
     let formatted = serde_json::json!({
         "timestamp": entry.get("timestamp").cloned().unwrap_or(serde_json::json!(crate::runtime::now_ms())),
         "mcpMethod": serde_json::Value::Null,
+        "category": category,
         "tool": serde_json::Value::Null,
         "params": serde_json::Value::Null,
-        "result": if entry.get("status").and_then(|s| s.as_u64()).unwrap_or(200) >= 400 { "Error" } else { "Success" },
+        "result": if is_err { "Error" } else { "Success" },
         "output": serde_json::Value::Null,
         "error": serde_json::Value::Null,
         "duration": entry.get("duration").cloned().unwrap_or(serde_json::json!(0)),

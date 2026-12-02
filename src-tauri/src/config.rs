@@ -8,11 +8,9 @@ use uuid::Uuid;
 const PROVIDERS: [&str; 4] = ["cloudflare-named", "cloudflare-quick", "openai", "custom"];
 const DEFAULT_PROVIDER: &str = "cloudflare-named";
 
-fn create_mcp_path() -> String {
-    format!(
-        "/{}/mcp",
-        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-    )
+pub(crate) fn create_mcp_path() -> String {
+    let hex = Uuid::new_v4().simple().to_string();
+    format!("/{}/mcp", &hex[..8])
 }
 
 fn provider_defaults(mode: &str) -> Value {
@@ -31,101 +29,32 @@ fn provider_defaults(mode: &str) -> Value {
 }
 
 fn instruction_defaults() -> Value {
-    let en_basic = [
-        "You are connected to the Aura local MCP server. This provides you with capabilities to interact with the local filesystem, execute shell commands, and access local Skills.",
-        "Please follow these principles:",
-        "1. Prefer dedicated tools: Always use specific tools like read_file or write_file when available, rather than simulating them via execute_shell (e.g. using cat or echo).",
-        "2. Respect security boundaries: Strictly follow the configured Filesystem Root and Shell Policy. If an operation is blocked or rejected, state the reason truthfully and never fabricate success.",
-        "3. Leverage Skills: If a task matches a specific domain and list_skills/read_skill are enabled, use them to read the SKILL.md and understand the required workflow constraints.",
-        "4. Transparent feedback: If a tool or command fails, carefully read the stderr or error message, and either attempt to fix the root cause or ask for clarification. Do not blindly retry failing commands."
+    let basic = [
+        "Aura local MCP bridge (Core mode).",
+        "- Dedicated file tools first: Use `read_file` and `write_file` directly instead of `cat`, `echo`, or `sed` via `execute_shell`.",
+        "- Skills on demand: Call `list_skills` and `read_skill` to load domain `SKILL.md` specifications before executing specialized workflows.",
+        "- Sandbox boundaries: Every call enforces `Filesystem Root` and `Shell Policy`. Report policy rejections or stderr verbatim; never fabricate outputs or blindly retry rejected commands."
     ].join("\n");
-    let en_pi = [
-        "You are connected to the Aura-Pi local MCP hybrid capability engine. Aura exposes only the Pi tools that are currently active; tools selected in Aura Settings form the allowed capability catalog.",
-        "Please strictly adhere to the following execution rules:",
-        "1. Dynamic capability activation: If a required Pi tool is missing from the current tool list, call request_capabilities with its exact name from the allowed-tool catalog in that tool's description. Do not guess names or request wildcards.",
-        "2. ChatGPT compatibility: request_capabilities returns the original input schema for newly enabled and already-active Pi tools. If an activated tool does not appear as a direct Tool Schema, use that embedded schema with execute_pi_tool. describe_pi_tool remains an optional read-only helper for clients that support it. Never use this compatibility path for an inactive or unlisted tool.",
-        "3. Monotonic session state: Successfully requested Pi tools are added to the current active set and remain active for the lifetime of the current Pi session. Do not re-request a tool that is already available.",
-        "4. Skills on demand: request_capabilities can also load selected Skills into the current context. Use list_skills/read_skill when you need to inspect Skill documentation directly.",
-        "5. Semantic search first: For code exploration, prioritize semantic and AST-level tools (e.g., symbol_search, ast_grep_search, module_report) over fragile plain-text searches.",
-        "6. No inception / agent nesting: Aura only bridges local tool execution and will not invoke external Pi models or initiate secondary session.prompt() loops for you. You must drive the reasoning yourself.",
-        "7. Precise editing: When modifying code, use the `edit` or AST refactoring tools for targeted replacements to avoid overwriting entire large files. Use lsp_diagnostics to catch errors before building."
+    let codemode_hybrid = [
+        "Aura local MCP bridge (Hybrid mode: QuickJS `codemode` + direct file tools).",
+        "- `codemode` first for orchestration, direct tools for single-file edits: Prioritize `codemode` to batch parallel calls (`Promise.allSettled`), chain multi-step searches/inspections, filter large outputs, and run sandbox tools (`bash`, `fffind`, `ffgrep`, `lens_diagnostics`, `list_skills`, `read_skill`). Use top-level file tools (`read`, `replace`, `replace_match`, `insert`, `write`) for direct single-file reads and targeted edits (`write` only for new files or full rewrites).",
+        "- Code intelligence first: Prefer `fffind`, `ffgrep`, `symbol_search`, `ast_grep_search`, and `module_report` over raw shell text scans; verify modified files with `lens_diagnostics` (`source: \"lsp\", scope: \"paths\"`).",
+        "- Sub-MCPs & GUI automation: Connected Pi MCP tools (`mcp__<server>__<tool>`) run inside `codemode` (`describeNamespace('<ns>')` or `searchTools('', { namespace: '<ns>' })`). For `cua-driver`, keep control flow in top-level `codemode` JS, batch UI actions via `mcp__cua_driver__run_steps` (avoid nested `run_script`), and emit screenshots via `image(block)` instead of raw base64.",
+        "- Sandbox boundaries: Aura executes tools directly with no secondary agent loop, enforcing `Filesystem Root` and `Shell Policy` on every direct and nested `tools.*()` call. Never fabricate outputs."
     ].join("\n");
-    let en_codemode = [
-        "You are connected to the Aura local MCP engine (Codemode). Aura surfaces the `codemode` tool so you can compose and execute multiple local Pi tools and Skills in a single JavaScript/TypeScript call, plus any active direct tools.",
-        "Please strictly adhere to the following execution rules:",
-        "1. Prefer `codemode` for multi-step work: Chain searches, file inspections, diagnostics, and edits inside a single `codemode` snippet instead of making sequential round-trips, keeping intermediate outputs concise.",
-        "2. Respect security boundaries: Every tool called directly or from `codemode` enforces Aura's Filesystem Root and Shell Policy. Never fabricate outputs or bypass blocked operations.",
-        "3. Hybrid direct capabilities: In `hybrid` mode, you may also use direct tools or `request_capabilities` when a direct MCP tool schema is preferred, and `list_skills`/`read_skill` to inspect Skill documentation.",
-        "4. Semantic search first: Prioritize semantic and AST-level tools (e.g., symbol_search, ast_grep_search, module_report) over fragile plain-text searches when available.",
-        "5. No inception / agent nesting: Aura only bridges local tool execution and will not invoke external Pi models or secondary session loops for you. Drive all reasoning yourself.",
-        "6. Precise editing: Prefer targeted `edit` or AST refactoring tools over overwriting entire files, and verify with `lsp_diagnostics` before building.",
-        "7. Connected Pi MCP & GUI automation: Connected Pi MCP tools (`mcp__<server>__<tool>`) are directly callable inside `codemode` (inspect via `describeNamespace('<server>')` or `searchTools('', { namespace: '<server>' })`). For `cua-driver`, keep loops/branches in top-level `codemode` JS and batch UI actions via `mcp__cua_driver__run_steps` (avoid nested `run_script`), and pass screenshot blocks to `image(block)` instead of returning raw base64."
-    ].join("\n");
-    let en_codemode_only = [
-        "You are connected to the Aura local MCP engine (Codemode-Only mode). Aura exposes a unified `codemode` tool entry point bridging all allowed Core and Pi tools via `tools.*()` inside a QuickJS sandbox.",
-        "Please strictly adhere to the following execution rules:",
-        "1. Compose multi-step workflows in `codemode`: Chain searches, reads, diagnostics, and edits inside a single `codemode` JavaScript/TypeScript snippet and return concise summaries.",
-        "2. Respect security boundaries: Every `tools.*()` call enforces Aura's Filesystem Root and Shell Policy. Report blocked or failed operations truthfully and never fabricate outputs.",
-        "3. Semantic search first: Prioritize semantic and AST-level tools (e.g., symbol_search, ast_grep_search, module_report) inside `codemode` when available.",
-        "4. No inception / agent nesting: Aura only bridges local tool execution and will not invoke external Pi models or secondary session loops for you. Drive all reasoning yourself.",
-        "5. Precise editing: Prefer targeted `edit` or AST refactoring tools over overwriting entire files, and verify with `lsp_diagnostics` before building.",
-        "6. Connected Pi MCP & GUI automation: Connected Pi MCP tools (`mcp__<server>__<tool>`) are directly callable inside `codemode` (inspect via `describeNamespace('<server>')` or `searchTools('', { namespace: '<server>' })`). For `cua-driver`, keep loops/branches in top-level `codemode` JS and batch UI actions via `mcp__cua_driver__run_steps` (avoid nested `run_script`), and pass screenshot blocks to `image(block)` instead of returning raw base64."
-    ].join("\n");
-    let zh_basic = [
-        "你已连接 Aura 本地 MCP 服务器。这为你提供了直接操作本地宿主机文件系统、执行 Shell 命令、以及访问本地技能字典（Skills）的能力。",
-        "在与我交互时，请遵循以下原则：",
-        "1. 优先使用专用工具：如果存在针对性的操作工具（如 read_file, write_file 等），请直接使用，不要尝试通过 execute_shell 使用诸如 cat/echo/sed 来绕过。",
-        "2. 遵守安全边界：严格遵守已配置的 Filesystem Root 与 Shell Policy 限制。当操作越界被拒绝时，请如实告知我原因，绝不伪造执行结果。",
-        "3. 善用技能系统：当我的诉求与某项业务或开发流强相关时，如果有 list_skills/read_skill 能力，你可以先调用它们以加载相关的上下文与执行规范 (SKILL.md)。",
-        "4. 透明反馈：如果遇到命令执行失败或文件不存在，请仔细阅读返回的 stderr 或错误信息，并根据错误提示尝试修正或向我确认，不要盲目重试相同的错误操作。"
-    ].join("\n");
-    let zh_pi = [
-        "你已接入 Aura-Pi 本地 MCP 混合能力引擎。Aura 只向当前上下文暴露已经激活的 Pi 工具；Aura 设置中勾选的 Pi Tools 构成允许申请的能力目录。",
-        "请严格遵守以下执行规范：",
-        "1. 动态申请能力：如果任务需要的 Pi 工具没有出现在当前工具列表中，请根据 request_capabilities 描述里的允许工具目录，使用准确工具名申请。不要猜测工具名，也不要使用通配符。",
-        "2. ChatGPT 兼容路径：request_capabilities 会为新激活及已激活的 Pi 工具返回原始输入 Schema。若 direct Tool Schema 仍未出现，请使用该内嵌 Schema 构造 execute_pi_tool 参数；describe_pi_tool 仅作为支持它的客户端可选只读辅助。不得通过兼容路径执行未激活或未勾选的工具。",
-        "3. 会话内只增不减：成功申请的 Pi 工具会加入当前 active 集，并在当前 Pi 会话生命周期内持续可用。已经可用的工具不要重复申请。",
-        "4. Skill 按需加载：request_capabilities 也可以把指定 Skill 加载进当前上下文；如需直接查看 Skill 文档，可使用 list_skills / read_skill。",
-        "5. 语义搜索优先：进行代码搜索时，优先使用语义和 AST 级工具（如 symbol_search, ast_grep_search, module_report 等）来替代脆弱的纯文本搜索。",
-        "6. 禁止循环套娃：Aura 仅负责本地工具执行桥接，不会替你调用外部 Pi 模型或发起次级 session.prompt() 会话。你必须自己完成思考并决策。",
-        "7. 精准编辑：修改代码时优先使用 edit 或 AST 重构工具进行局部精准替换，避免覆写整个大文件；构建前优先使用 lsp_diagnostics 检查错误。"
-    ].join("\n");
-    let zh_codemode = [
-        "你已接入 Aura 本地 MCP 引擎（Codemode 模式）。Aura 暴露了 `codemode` 工具，支持在单次 JavaScript/TypeScript 调用中编排执行多个本地 Pi 工具与 Skills，并保留已激活的直连工具。",
-        "请严格遵守以下执行规范：",
-        "1. 多步任务优先使用 `codemode`：将搜索、读取、诊断与编辑等步骤组合在单次 `codemode` 脚本中执行，避免多次来回调用与上下文膨胀，并精简返回结果。",
-        "2. 遵守安全边界：无论直接调用还是通过 `codemode` 调用底层工具，均严格受限于 Aura 的 Filesystem Root 与 Shell Policy；被拦截或失败时请如实反馈，绝不伪造结果。",
-        "3. 混合直连能力：在 `hybrid` 模式下，如需要直连工具 Schema，仍可通过 `request_capabilities` 激活对应工具；如需查看 Skill 文档，可使用 `list_skills` / `read_skill`。",
-        "4. 语义搜索优先：可用时优先使用语义与 AST 级工具（如 symbol_search, ast_grep_search, module_report），替代脆弱的纯文本搜索。",
-        "5. 禁止循环套娃：Aura 仅负责本地工具执行桥接，不会替你调用外部 Pi 模型或发起次级会话循环。请由你独立完成推理与决策。",
-        "6. 精准编辑：修改代码时优先使用局部精准编辑或 AST 重构工具，避免整文件覆写；构建前优先使用 `lsp_diagnostics` 检查错误。",
-        "7. 已连接 Pi MCP 与桌面自动化：已接入的 Pi MCP 工具（`mcp__<server>__<tool>`）可在 `codemode` 内直接调用（按需通过 `describeNamespace('<server>')` 或 `searchTools('', { namespace: '<server>' })` 查看）。调用 `cua-driver` 时，请在顶层 `codemode` 脚本内编写分支与循环，优先用 `mcp__cua_driver__run_steps` 批量执行动作（避免套娃 `run_script`），截图请调用 `image(block)` 回传而非直接返回原始 Base64。"
-    ].join("\n");
-    let zh_codemode_only = [
-        "你已接入 Aura 本地 MCP 引擎（仅 Codemode 极简模式）。Aura 仅暴露统一的 `codemode` 入口，并在 QuickJS 沙箱内通过 `tools.*()` 桥接全部已授权的核心与 Pi 工具。",
-        "请严格遵守以下执行规范：",
-        "1. 在 `codemode` 中编排多步任务：在单次 JavaScript/TypeScript 脚本内串联搜索、读取、诊断与编辑操作，并精简返回摘要。",
-        "2. 遵守安全边界：沙箱内每一次 `tools.*()` 调用均严格受限于 Aura 的 Filesystem Root 与 Shell Policy；被拦截或失败时请如实反馈，绝不伪造结果。",
-        "3. 语义搜索优先：可用时在 `codemode` 内优先调用语义与 AST 级工具（如 symbol_search, ast_grep_search, module_report）。",
-        "4. 禁止循环套娃：Aura 仅负责本地工具执行桥接，不会替你调用外部 Pi 模型或发起次级会话循环。请由你独立完成推理与决策。",
-        "5. 精准编辑：修改代码时优先使用局部精准编辑或 AST 重构工具，避免整文件覆写；构建前优先使用 `lsp_diagnostics` 检查错误。",
-        "6. 已连接 Pi MCP 与桌面自动化：已接入的 Pi MCP 工具（`mcp__<server>__<tool>`）可在 `codemode` 内直接调用（按需通过 `describeNamespace('<server>')` 或 `searchTools('', { namespace: '<server>' })` 查看）。调用 `cua-driver` 时，请在顶层 `codemode` 脚本内编写分支与循环，优先用 `mcp__cua_driver__run_steps` 批量执行动作（避免套娃 `run_script`），截图请调用 `image(block)` 回传而非直接返回原始 Base64。"
+    let codemode_only = [
+        "Aura local MCP bridge (Codemode-Only mode: unified QuickJS `codemode` sandbox).",
+        "- `codemode` for all workflows: Chain searches, reads (`tools.read({ path, anchors: true })`), targeted edits (`replace`, `replace_match`, `insert`, `ast_grep_replace`), shell commands (`bash`), and Skills (`list_skills`, `read_skill`) in compact `codemode` scripts; return distilled summaries instead of raw dumps.",
+        "- Code intelligence first: Prefer `fffind`, `ffgrep`, `symbol_search`, `ast_grep_search`, and `module_report` over raw text scans; verify modified files with `lens_diagnostics` (`source: \"lsp\", scope: \"paths\"`).",
+        "- Sub-MCPs & GUI automation: Call `mcp__<server>__<tool>` directly in `codemode` (`describeNamespace('<ns>')` or `searchTools('', { namespace: '<ns>' })`). For `cua-driver`, batch UI actions via `mcp__cua_driver__run_steps` (avoid nested `run_script`) and emit screenshots via `image(block)` instead of raw base64.",
+        "- Sandbox boundaries: Aura executes tools directly with no secondary agent loop, enforcing `Filesystem Root` and `Shell Policy` on every `tools.*()` call. Never fabricate outputs."
     ].join("\n");
     json!({
-        "en": {
-            "basic": en_basic,
-            "pi": en_pi,
-            "codemode": en_codemode,
-            "codemodeHybrid": en_codemode,
-            "codemodeOnly": en_codemode_only
-        },
-        "zh-CN": {
-            "basic": zh_basic,
-            "pi": zh_pi,
-            "codemode": zh_codemode,
-            "codemodeHybrid": zh_codemode,
-            "codemodeOnly": zh_codemode_only
-        }
+        "basic": basic,
+        "pi": codemode_hybrid,
+        "codemode": codemode_hybrid,
+        "codemodeHybrid": codemode_hybrid,
+        "codemodeOnly": codemode_only
     })
 }
 
@@ -139,8 +68,7 @@ fn preset_key_for_config(config: &Value) -> &'static str {
     }
     match normalize_codemode_mode(config.get("piCodemodeMode")).as_str() {
         "only" => "codemodeOnly",
-        "hybrid" => "codemodeHybrid",
-        _ => "pi",
+        _ => "codemodeHybrid",
     }
 }
 
@@ -149,27 +77,24 @@ fn is_known_builtin_instruction(text: &str, defaults: &Value) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    for lang in ["en", "zh-CN"] {
-        for key in ["basic", "pi", "codemode", "codemodeHybrid", "codemodeOnly"] {
-            if let Some(preset) = defaults
-                .get(lang)
-                .and_then(|v| v.get(key))
-                .and_then(Value::as_str)
-            {
-                if trimmed == preset.trim() {
-                    return true;
-                }
-                if let Some((without_last, _)) = preset.trim().rsplit_once('\n') {
-                    if (key == "codemode" || key == "codemodeHybrid" || key == "codemodeOnly")
-                        && trimmed == without_last.trim()
-                    {
-                        return true;
-                    }
-                }
-            }
+    for key in ["basic", "pi", "codemode", "codemodeHybrid", "codemodeOnly"] {
+        if defaults
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|preset| trimmed == preset.trim())
+        {
+            return true;
         }
     }
-    false
+    // Recognize previous built-in EN / zh-CN templates so they migrate cleanly to en-US
+    (trimmed.starts_with("Aura local MCP bridge (") && trimmed.contains("- Sandbox boundaries:"))
+        || (trimmed.starts_with("You are connected to the Aura")
+        && (trimmed.contains("Please follow these principles:")
+            || trimmed.contains("Please strictly adhere to the following execution rules:")))
+        || ((trimmed.starts_with("你已连接 Aura 本地 MCP 服务器。")
+            || trimmed.starts_with("你已接入 Aura"))
+            && (trimmed.contains("在与我交互时，请遵循以下原则：")
+                || trimmed.contains("请严格遵守以下执行规范：")))
 }
 
 fn migrate_legacy_pi_instructions(config: &mut Value) {
@@ -180,35 +105,14 @@ fn migrate_legacy_pi_instructions(config: &mut Value) {
     else {
         return;
     };
-    let legacy_en = current.contains(
-        "All Pi Tools selected in Aura Settings have their schemas directly available in this context.",
-    ) && current.contains(
-        "request_capabilities is reserved only for activating special underlying skill sets on demand.",
-    );
-    let legacy_zh = current
-        .contains("所有在 Aura 设置中勾选的 Pi Tools，其 Schema 已在当前上下文中直接可用。")
-        && current.contains("request_capabilities 工具仅保留用于按需激活特殊的底层技能组合。");
-
     let defaults = instruction_defaults();
-    let is_builtin = is_known_builtin_instruction(&current, &defaults);
-    if !legacy_en && !legacy_zh && !is_builtin {
+    if !is_known_builtin_instruction(&current, &defaults) {
         return;
     }
-
-    let language = config
-        .get("language")
-        .and_then(Value::as_str)
-        .unwrap_or(if legacy_zh { "zh-CN" } else { "en" });
     let target_key = preset_key_for_config(config);
     let replacement = defaults
-        .get(language)
-        .and_then(|value| value.get(target_key))
+        .get(target_key)
         .and_then(Value::as_str)
-        .or_else(|| {
-            defaults
-                .pointer(&format!("/en/{target_key}"))
-                .and_then(Value::as_str)
-        })
         .unwrap_or_default()
         .to_string();
     if !replacement.is_empty() && current != replacement {
@@ -220,7 +124,6 @@ fn migrate_legacy_pi_instructions(config: &mut Value) {
 
 fn normalize_codemode_mode(value: Option<&Value>) -> String {
     match value.and_then(Value::as_str).map(str::trim) {
-        Some("off") => "off".into(),
         Some("only") => "only".into(),
         _ => "hybrid".into(),
     }
@@ -238,12 +141,14 @@ pub fn default_config() -> Value {
         "debugMode": false,
         "language": "en",
         "appearance": "light",
-        "mcpInstructions": defaults["en"]["basic"],
+        "mcpInstructions": defaults["basic"],
         "defaultCapabilitiesEnabled": true,
         "defaultTools": ["read_file", "write_file", "execute_shell", "list_skills", "read_skill"],
         "piEnabled": false,
         "piBinaryPath": "",
         "piTools": [],
+        "piMergeSubMcps": true,
+        "piDisabledMcpServers": [],
         "piAllowModelTools": false,
         "clientAutoApprove": true,
         "piCodemodeMode": "hybrid",
@@ -391,16 +296,7 @@ pub fn effective(config: &Value, requested: Option<&str>) -> Value {
                 object.insert(key.clone(), value.clone());
             }
         }
-        object.insert("mcpInstructionDefaults".into(), {
-            let language = config
-                .get("language")
-                .and_then(Value::as_str)
-                .unwrap_or("en");
-            instruction_defaults()
-                .get(language)
-                .cloned()
-                .unwrap_or_else(|| instruction_defaults()["en"].clone())
-        });
+        object.insert("mcpInstructionDefaults".into(), instruction_defaults());
         object.insert("defaultCapabilitiesCatalog".into(), json!([
             {"name":"read_file","description":"Read a UTF-8 file inside Aura Filesystem Root."},
             {"name":"write_file","description":"Create or overwrite a UTF-8 file inside Aura Filesystem Root."},
@@ -428,6 +324,8 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
         "piEnabled",
         "piBinaryPath",
         "piTools",
+        "piMergeSubMcps",
+        "piDisabledMcpServers",
         "piAllowModelTools",
         "clientAutoApprove",
         "piCodemodeMode",
@@ -546,24 +444,41 @@ mod tests {
             normalized.get("piCodemodeMode").and_then(Value::as_str),
             Some("hybrid")
         );
+
+        let generated_path = create_mcp_path();
+        let parts: Vec<&str> = generated_path.split('/').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "");
+        assert_eq!(parts[1].len(), 8);
+        assert!(parts[1].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(parts[2], "mcp");
     }
 
     #[test]
-    fn instruction_defaults_include_bilingual_codemode_and_preserve_legacy_keys() {
+    fn instruction_defaults_are_english_only_and_migrate_legacy_bilingual_presets() {
         let defaults = instruction_defaults();
-        for lang in ["en", "zh-CN"] {
-            assert!(defaults[lang]["basic"].as_str().is_some_and(|s| !s.is_empty()));
-            assert!(defaults[lang]["pi"].as_str().is_some_and(|s| !s.is_empty()));
-            assert!(defaults[lang]["codemode"]
-                .as_str()
-                .is_some_and(|s| s.contains("codemode")));
-            assert!(defaults[lang]["codemodeHybrid"]
-                .as_str()
-                .is_some_and(|s| s.contains("codemode")));
-            assert!(defaults[lang]["codemodeOnly"]
-                .as_str()
-                .is_some_and(|s| s.contains("codemode")));
-        }
+        assert!(defaults.get("en").is_none() && defaults.get("zh-CN").is_none());
+        assert!(defaults["basic"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(defaults["pi"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(defaults["codemode"].as_str().is_some_and(|s| s.contains("codemode")));
+        assert!(defaults["codemodeHybrid"]
+            .as_str()
+            .is_some_and(|s| s.contains("replace_match") && s.contains("lens_diagnostics")));
+        assert!(defaults["codemodeOnly"]
+            .as_str()
+            .is_some_and(|s| s.contains("codemode") && s.contains("lens_diagnostics")));
+
+        let mut legacy_zh_cfg = json!({
+            "language": "zh-CN",
+            "piEnabled": true,
+            "piCodemodeMode": "hybrid",
+            "mcpInstructions": "你已接入 Aura 本地 MCP 引擎（Codemode 模式）。\n请严格遵守以下执行规范：\n1. 多步任务优先使用"
+        });
+        migrate_legacy_pi_instructions(&mut legacy_zh_cfg);
+        assert_eq!(
+            legacy_zh_cfg.get("mcpInstructions").and_then(Value::as_str),
+            defaults["codemodeHybrid"].as_str()
+        );
     }
 
     #[test]

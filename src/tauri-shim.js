@@ -147,7 +147,8 @@
     piCodemodeMode: 'hybrid',
     piBinaryPath: '',
     piTools: [],
-    piAllowModelTools: false,
+    piMergeSubMcps: true,
+    piDisabledMcpServers: [],
     clientAutoApprove: true,
     fsRoot: '~/',
     environmentPath: '',
@@ -185,12 +186,14 @@
       available: false,
       version: null,
       tools: [],
+      mcpServers: [],
       error: 'Tauri runtime unavailable'
     }),
     reloadPiWorker: async () => ({
       available: false,
       version: null,
       tools: [],
+      mcpServers: [],
       error: 'Tauri runtime unavailable'
     }),
     getCfHostnames: async customPath => ({ path: customPath || '', exists: false, hostnames: [], error: null }),
@@ -238,8 +241,8 @@
     },
     regenerateMcpPath: async mode => {
       const target = mode || stubConfig.tunnelMode || 'cloudflare-named';
-      const rand = () => Math.random().toString(16).slice(2).padEnd(16, '0').slice(0, 16);
-      const nextPath = `/${rand()}${rand()}${rand()}${rand()}/mcp`;
+      const rand = () => Math.random().toString(16).slice(2).padEnd(8, '0').slice(0, 8);
+      const nextPath = `/${rand()}/mcp`;
       if (stubProviderConfigs[target]) {
         stubProviderConfigs[target].mcpPath = nextPath;
       }
@@ -247,7 +250,7 @@
     },
     getTokens: async () => [],
     getActiveTokens: async () => [],
-    getAppVersion: async () => '1.1.1',
+    getAppVersion: async () => '1.1.2',
     logRuntime: async () => {},
     getRecentLogs: async () => ({ mcpLogs: [], tunnelLogs: [], appRuntimeLogs: [], httpLogs: [] }),
     clearLogs: async () => ({ ok: true }),

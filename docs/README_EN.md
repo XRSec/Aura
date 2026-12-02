@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version" />
+    <img src="https://img.shields.io/badge/version-1.1.2-blue" alt="Version" />
     <img src="https://img.shields.io/badge/license-MIT-green" alt="License" />
     <img src="https://img.shields.io/badge/MCP-compatible-6f42c1" alt="MCP" />
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="Platform" />
@@ -44,20 +44,20 @@ Files  Shell   Skills   Pi 1.5+ (Codemode · Plugins · MCP)
                  Your Local Machine
 ```
 
-## Highlights (v1.1.0)
+## Highlights (v1.1.2)
 
 - **Ultra Lightweight (Tauri 2 + Rust + Vanilla HTML/CSS/JS)**: ~4–5 MB desktop bundle with zero bundled Node/Chromium or heavy frontend frameworks.
 - **First-Class Google Gemini Custom Connectors + Full ChatGPT Compatibility**:
   - **Stateless Streamable HTTP + JSON Response**, full **OAuth 2.1 (PKCE `S256`, DCR, RFC 9728/8414/9207 `iss`)**, and optional static pre-registered `OAuth Client ID / Client Secret`;
-  - Preserves ChatGPT callbacks, OpenAI Secure MCP Tunnel, and `request_capabilities → execute_pi_tool` compatibility;
-  - 1-click **Rotate URL** generates a fresh 64-char random endpoint path and restarts cleanly.
+  - Preserves ChatGPT callbacks and OpenAI Secure MCP Tunnel support;
+  - 1-click **Rotate URL** generates a fresh 8-char random endpoint path and restarts cleanly.
 - **Pi 1.5+ Native `codemode` & Built-in MCP Integration**:
   - Auto-discovers Pi & Node across pnpm (including v10/v11 hashed global stores & cmd-shims), npm, nvm, Homebrew, Bun, Volta, fnm, mise, and asdf;
-  - Supports **`Off (Direct)`**, **`Hybrid`**, and **`Codemode-Only`** exposure modes;
+  - Supports **`Hybrid`** (`codemode` first + direct file tools) and **`Codemode-Only`** exposure modes;
   - Loads Pi's native `codemode` (QuickJS sandbox) and `~/.pi/agent/mcp.json` servers via `DefaultResourceLoader`, enforcing Aura's allowlist, Filesystem Root, Shell Policy, and `piAllowModelTools` via reverse IPC `tool_call` hooks.
 - **Built-in Cloudflare Named Tunnel Guide & Zero Orphan Processes**:
-  - Collapsible 4-step `cloudflared` setup guide with live-templated `config.yml` and 1-click copy;
-  - Quick Tunnel uses `--protocol http2 --config /dev/null` with live dynamic `resource_url` updates;
+  - Collapsible 4-step `cloudflared` setup guide with live-templated `config.yml` (including `protocol: http2`) and 1-click copy;
+  - Both Named Tunnel and Quick Tunnel default to `--protocol http2` (avoiding UDP QUIC timeouts behind proxies/TUN/firewalls), with `--config /dev/null` and live dynamic `resource_url` updates for Quick Tunnel;
   - Triple-layer child process cleanup (`RunEvent::Exit`, `SIGINT`/`SIGTERM` handlers, and `aura-tunnel.pid` stale-process cleanup).
 - **Studio-Grade Desktop UI & Resizable Diagnostics Inspector**:
   - Warm editorial light theme by default (plus warm charcoal dark mode & EN/ZH i18n);

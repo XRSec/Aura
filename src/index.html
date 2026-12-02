@@ -1289,6 +1289,46 @@
       color: var(--text-primary);
     }
 
+    .codemode-mcp-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-top: 9px;
+      border-top: 1px solid var(--border-subtle);
+      flex-wrap: wrap;
+    }
+    .codemode-mcp-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .mcp-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 500;
+      font-family: var(--font-mono);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-control);
+      color: var(--text-tertiary);
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .mcp-pill-btn[aria-pressed="true"] {
+      background: var(--cyan-tint);
+      border-color: var(--cyan-border);
+      color: var(--cyan-ink);
+    }
+    .core-tools-grid.is-superseded {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+
     .codemode-suboptions {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1519,6 +1559,11 @@
       border-color: var(--cyan-border);
       color: var(--cyan-ink);
     }
+    .metric-filter-btn.is-health.is-active {
+      background: var(--success-tint);
+      border-color: var(--success-border);
+      color: var(--success-ink);
+    }
 
     .health-bar-wrap {
       display: flex;
@@ -1597,15 +1642,68 @@
       border-radius: 4px;
       white-space: nowrap;
     }
-    .badge-post  { background: var(--success-tint); color: var(--success-ink); }
-    .badge-get   { background: var(--accent-tint); color: var(--accent-ink); }
-    .badge-2xx   { background: var(--success-tint); color: var(--success-ink); }
-    .badge-4xx   { background: var(--warning-tint); color: var(--warning-ink); }
-    .badge-5xx   { background: var(--danger-tint); color: var(--danger-ink); }
-    .badge-code  { background: var(--cyan-tint); color: var(--cyan-ink); border: 1px solid var(--cyan-border); }
-    .badge-tool  { background: var(--accent-tint); color: var(--accent-ink); }
-    .badge-warn  { background: var(--warning-tint); color: var(--warning-ink); }
-    .badge-muted { background: var(--bg-well); color: var(--text-tertiary); border: 1px solid var(--border-subtle); }
+    .badge-method { min-width: 44px; text-align: center; display: inline-block; letter-spacing: 0.02em; }
+    .badge-status { min-width: 34px; text-align: center; display: inline-block; font-variant-numeric: tabular-nums; }
+    .badge-post   { background: var(--accent-tint); color: var(--accent-ink); border: 1px solid var(--accent-border); }
+    .badge-get    { background: var(--cyan-tint); color: var(--cyan-ink); border: 1px solid var(--cyan-border); }
+    .badge-head   { background: var(--bg-well); color: var(--text-tertiary); border: 1px dashed var(--border-strong); }
+    .badge-2xx    { background: var(--success-tint); color: var(--success-ink); }
+    .badge-3xx    { background: var(--cyan-tint); color: var(--cyan-ink); }
+    .badge-4xx    { background: var(--warning-tint); color: var(--warning-ink); }
+    .badge-5xx    { background: var(--danger-tint); color: var(--danger-ink); }
+    .badge-code    { background: var(--cyan-tint); color: var(--cyan-ink); border: 1px solid var(--cyan-border); }
+    .badge-subtool { background: var(--bg-control); color: var(--text-secondary); border: 1px solid var(--border-subtle); font-weight: 500; }
+    .badge-tool    { background: var(--accent-tint); color: var(--accent-ink); }
+    .badge-health { background: var(--success-tint); color: var(--success-ink); border: 1px solid var(--success-border); }
+    .badge-oauth  { background: var(--accent-tint); color: var(--accent-ink); border: 1px solid var(--accent-border); }
+    .badge-warn   { background: var(--warning-tint); color: var(--warning-ink); }
+    .badge-muted  { background: var(--bg-well); color: var(--text-tertiary); border: 1px solid var(--border-subtle); }
+
+    .log-console-box {
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 220px;
+      overflow-y: auto;
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--bg-well);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.65;
+      color: var(--text-primary);
+      user-select: text;
+      -webkit-user-select: text;
+      cursor: text;
+    }
+    .console-line {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      padding: 2px 0;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+    .console-line-time {
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .console-line-lvl {
+      font-size: 11px;
+      font-weight: 600;
+      min-width: 42px;
+      flex-shrink: 0;
+    }
+    .console-line-lvl.is-info { color: var(--cyan-ink); }
+    .console-line-lvl.is-warn { color: var(--warning-ink); }
+    .console-line-lvl.is-error { color: var(--danger-ink); }
+    .console-line-msg {
+      flex: 1 1 auto;
+      min-width: 0;
+      color: var(--text-primary);
+    }
+    .console-line.is-error .console-line-msg { color: var(--danger-ink); }
 
     .diag-resizer {
       flex: 0 0 10px;
@@ -1658,22 +1756,40 @@
       gap: 10px;
       padding: 7px 12px;
       border-bottom: 1px solid var(--border-subtle);
-      background: var(--bg-well);
+      background: var(--bg-surface);
       flex-wrap: wrap;
     }
     .inspector-meta {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+      min-width: 0;
       font-family: var(--font-mono);
       font-size: 12px;
       color: var(--text-primary);
       flex-wrap: wrap;
     }
+    .inspector-meta-path {
+      color: var(--text-secondary);
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .inspector-meta-time {
+      color: var(--text-tertiary);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+    }
     .inspector-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
+    }
+    #inspector-tabs .segmented-tab {
+      height: 26px;
+      padding: 0 10px;
+      font-size: 12px;
     }
     .inspector-pre {
       flex: 1 1 auto;
@@ -1685,7 +1801,7 @@
       color: var(--text-primary);
       font-family: var(--font-mono);
       font-size: 12px;
-      line-height: 1.55;
+      line-height: 1.6;
       white-space: pre-wrap;
       word-break: break-word;
       user-select: text;
@@ -1695,6 +1811,55 @@
     .inspector-pre.is-error {
       color: var(--danger-ink);
     }
+    .inspector-banner {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      padding: 5px 10px;
+      margin-bottom: 10px;
+      border-radius: var(--radius-sm, 6px);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: normal;
+    }
+    .inspector-banner.is-ok { border-color: var(--success-border); background: var(--success-tint); color: var(--success-ink); }
+    .inspector-banner.is-err { border-color: var(--danger-border); background: var(--danger-tint); color: var(--danger-ink); }
+    .inspector-code-block {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .code-line {
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr);
+      gap: 10px;
+    }
+    .code-ln {
+      color: var(--text-disabled);
+      text-align: right;
+      user-select: none;
+      -webkit-user-select: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .diff-line-add { background: var(--success-tint); color: var(--success-ink); display: block; padding: 0 6px; border-radius: 3px; }
+    .diff-line-del { background: var(--danger-tint); color: var(--danger-ink); display: block; padding: 0 6px; border-radius: 3px; }
+    .anchor-gutter { color: var(--text-tertiary); opacity: 0.72; }
+    .tok-key  { color: var(--accent-ink); font-weight: 500; }
+    .tok-str  { color: var(--success-ink); }
+    .tok-num  { color: var(--cyan-ink); }
+    .tok-bool { color: var(--warning-ink); font-weight: 600; }
+    .tok-null { color: var(--text-tertiary); font-style: italic; }
+    .tok-punc { color: var(--text-tertiary); }
+    .tok-kw   { color: var(--cyan-ink); font-weight: 600; }
+    .tok-tool { color: var(--accent-ink); font-weight: 600; }
+    .tok-cmt  { color: var(--text-tertiary); font-style: italic; }
 
     /* =====================================================================
        TOAST, FLOATING SAVE BAR & ERROR DIALOG
@@ -1864,7 +2029,7 @@
     <!-- ================= LEFT SIDEBAR ================= -->
     <aside class="sidebar" aria-label="Workspace navigation">
       <div class="sidebar-traffic-bar" data-tauri-drag-region>
-        <span class="version-tag" id="sidebar-version-tag">v1.1.1</span>
+        <span class="version-tag" id="sidebar-version-tag">v1.1.2</span>
       </div>
 
       <div class="sidebar-brand" data-tauri-drag-region>
@@ -1913,7 +2078,7 @@
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 1.8l5 2v4.1c0 3.1-2.1 5.4-5 6.3-2.9-.9-5-3.2-5-6.3V3.8l5-2z"/>
           </svg>
-          <span class="nav-label" data-i18n="Tunnel & Sandbox">Tunnel &amp; Sandbox</span>
+          <span class="nav-label" data-i18n="Network & Tunnel">Network &amp; Tunnel</span>
         </button>
 
         <button type="button" class="nav-item" id="nav-diagnostics" data-workspace="diagnostics" role="tab" aria-selected="false" aria-controls="panel-diagnostics">
@@ -2046,7 +2211,39 @@
             <div class="surface-group guide-body" id="endpoint-guide-container"></div>
           </div>
 
-          <div class="surface-group">
+          <div class="section-block" id="oauth-access-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Access & OAuth Passcode">Access &amp; OAuth Passcode</h2>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Admin Password">Admin Password</div>
+                  <div class="pref-hint" id="admin-pass-hint" data-i18n="Used for Gemini / ChatGPT OAuth 2.1 web approvals.">Used for Gemini / ChatGPT OAuth 2.1 web approvals.</div>
+                </div>
+                <div class="field-inline">
+                  <input type="password" class="field-input is-mono" id="admin-pass" data-dynamic-placeholder="true" placeholder="Set a secure password for OAuth approvals" autocomplete="off" />
+                  <button type="button" class="btn btn-sm" id="toggle-pass-btn" data-i18n="Show">Show</button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Token Validity">Token Validity</div>
+                  <div class="pref-hint" data-i18n="Lifetime of issued OAuth 2.1 access tokens.">Lifetime of issued OAuth 2.1 access tokens.</div>
+                </div>
+                <select class="field-select is-mono" id="token-validity-select" aria-label="Token validity duration">
+                  <option value="1h">1h (1 Hour)</option>
+                  <option value="12h">12h (12 Hours)</option>
+                  <option value="24h">24h (24 Hours · Default)</option>
+                  <option value="7d">7d (7 Days)</option>
+                  <option value="30d">30d (30 Days)</option>
+                  <option value="90d">90d (90 Days)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="surface-group" id="static-oauth-card">
             <button type="button" class="disclosure-head" id="oauth-client-disclosure-btn" aria-expanded="false" aria-controls="oauth-client-disclosure-body">
               <div>
                 <div class="pref-label" data-i18n="Static OAuth Client (Optional)">Static OAuth Client (Optional)</div>
@@ -2102,23 +2299,17 @@
             <div class="codemode-top">
               <div class="codemode-title-wrap">
                 <strong>
-                  <span data-i18n="Pi Native Codemode">Pi Native Codemode</span>
+                  <span data-i18n="Enable Pi Capabilities Registry">Enable Pi Capabilities Registry</span>
                   <span class="pill-tag is-cyan" id="pi-version-label">Pi</span>
                 </strong>
-                <span data-i18n="Run multi-step tool chains in a QuickJS WASM sandbox.">Run multi-step tool chains in a QuickJS WASM sandbox.</span>
+                <span data-i18n="Supersede Aura Core tools with Pi native file tools, extensions & QuickJS Codemode.">Supersede Aura Core tools with Pi native file tools, extensions &amp; QuickJS Codemode.</span>
               </div>
-
-              <div class="segmented" id="codemode-segmented" role="radiogroup" aria-label="Codemode exposure mode">
-                <span class="segmented-slider" aria-hidden="true"></span>
-                <button type="button" class="segmented-tab" data-codemode="off" role="radio" aria-checked="false" data-i18n="Off (Direct)">Off (Direct)</button>
-                <button type="button" class="segmented-tab is-active" data-codemode="hybrid" role="radio" aria-checked="true" data-i18n="Hybrid">Hybrid</button>
-                <button type="button" class="segmented-tab" data-codemode="only" role="radio" aria-checked="false" data-i18n="Codemode-Only">Codemode-Only</button>
-              </div>
+              <button type="button" class="switch-btn" id="pi-enabled-toggle" role="switch" aria-checked="false" aria-label="Use Pi capabilities"></button>
             </div>
 
             <div class="surface-meter" id="codemode-surface-meter">
               <div class="meter-head">
-                <strong id="meter-title">Hybrid Exposure (Codemode + Core Tools)</strong>
+                <strong id="meter-title">Hybrid Exposure (Direct File Tools + Codemode)</strong>
                 <span class="meter-stats" id="meter-stats">~0 tokens</span>
               </div>
               <div class="meter-track" aria-hidden="true">
@@ -2127,24 +2318,26 @@
               <div class="meter-caption" id="meter-caption"></div>
             </div>
 
-            <div class="codemode-suboptions">
-              <label class="inline-check-label">
-                <span data-i18n="Enable Pi Capabilities Registry">Enable Pi Capabilities Registry</span>
-                <button type="button" class="switch-btn" id="pi-enabled-toggle" role="switch" aria-checked="false" aria-label="Use Pi capabilities"></button>
-              </label>
-              <label class="inline-check-label">
-                <span data-i18n="Allow Pi model-backed tools (subagent)">Allow Pi model-backed tools (subagent)</span>
-                <button type="button" class="switch-btn" id="pi-allow-model-tools-toggle" role="switch" aria-checked="false" aria-label="Allow Pi model-backed tools"></button>
-              </label>
-              <label class="inline-check-label">
-                <span data-i18n="Auto-approve tool hints (skip client prompts)">Auto-approve tool hints (skip client prompts)</span>
-                <button type="button" class="switch-btn" id="client-auto-approve-toggle" role="switch" aria-checked="true" aria-label="Auto-approve tool hints"></button>
-              </label>
-            </div>
+            <div id="pi-runtime-controls" style="display:flex; flex-direction:column; gap:10px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding-top:9px; border-top:1px solid var(--border-subtle); flex-wrap:wrap;">
+                <span class="pref-label" style="font-size:12.5px;" data-i18n="Pi Exposure Mode">Pi Exposure Mode</span>
+                <div class="segmented" id="codemode-segmented" role="radiogroup" aria-label="Codemode exposure mode">
+                  <span class="segmented-slider" aria-hidden="true"></span>
+                  <button type="button" class="segmented-tab is-active" data-codemode="hybrid" role="radio" aria-checked="true" data-i18n="Hybrid">Hybrid</button>
+                  <button type="button" class="segmented-tab" data-codemode="only" role="radio" aria-checked="false" data-i18n="Codemode-Only">Codemode-Only</button>
+                </div>
+              </div>
 
-            <div class="pref-row" style="padding: 10px 0 0; border-top: 1px solid var(--border-subtle); border-bottom: 0;">
-              <div class="pref-label" style="font-size:12.5px;" data-i18n="Pi Binary Path">Pi Binary Path</div>
-              <input type="text" class="field-input is-mono" id="pi-binary-path" placeholder="Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)" spellcheck="false" aria-label="Pi binary file path" />
+              <div class="codemode-mcp-row" id="codemode-mcp-row" style="display:none;">
+                <span class="section-meta" data-i18n="Sub-MCPs merged into Codemode">Sub-MCPs merged into Codemode</span>
+                <div class="codemode-mcp-pills" id="codemode-mcp-pills"></div>
+              </div>
+
+
+              <div class="pref-row" style="padding: 9px 0 0; border-top: 1px solid var(--border-subtle); border-bottom: 0;">
+                <div class="pref-label" style="font-size:12.5px;" data-i18n="Pi Binary Path">Pi Binary Path</div>
+                <input type="text" class="field-input is-mono" id="pi-binary-path" placeholder="Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)" spellcheck="false" aria-label="Pi binary file path" />
+              </div>
             </div>
           </div>
 
@@ -2180,8 +2373,54 @@
             </div>
           </div>
 
+          <div class="section-block" id="local-sandbox-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Local Tool Sandbox">Local Tool Sandbox</h2>
+              <span class="pill-tag is-warning" id="shell-status">Unrestricted</span>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
+                <input type="text" class="field-input is-mono" id="fs-root" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Environment PATH">Environment PATH</div>
+                  <div class="pref-hint" data-i18n="Auto-detected from user shell when empty.">Auto-detected from user shell when empty.</div>
+                </div>
+                <input type="text" class="field-input is-mono" id="environment-path" placeholder="Auto detect from user shell" spellcheck="false" />
+              </div>
+              <div class="pref-row">
+                <div class="pref-label" data-i18n="Shell Policy">Shell Policy</div>
+                <div class="segmented" id="shell-segmented" role="radiogroup" aria-label="Shell Policy">
+                  <span class="segmented-slider" aria-hidden="true"></span>
+                  <button type="button" class="segmented-tab is-active" data-policy="unrestricted" role="radio" aria-checked="true" data-i18n="Unrestricted">Unrestricted</button>
+                  <button type="button" class="segmented-tab" data-policy="allowlist" role="radio" aria-checked="false" data-i18n="Allowlist">Allowlist</button>
+                  <button type="button" class="segmented-tab" data-policy="denylist" role="radio" aria-checked="false" data-i18n="Denylist">Denylist</button>
+                </div>
+              </div>
+              <div class="pref-row" id="row-shell-allow" style="display:none;">
+                <div class="pref-label" data-i18n="Allowed Commands">Allowed Commands</div>
+                <input type="text" class="field-input is-mono" id="shell-allow" placeholder="e.g. ls, git, npm" spellcheck="false" />
+              </div>
+              <div class="pref-row" id="row-shell-deny" style="display:none;">
+                <div class="pref-label" data-i18n="Blocked Commands">Blocked Commands</div>
+                <input type="text" class="field-input is-mono" id="shell-deny" placeholder="e.g. rm, mkfs" spellcheck="false" />
+              </div>
+            </div>
+          </div>
+
           <div class="surface-group">
-            <button type="button" class="disclosure-head" id="instructions-disclosure-btn" aria-expanded="false" aria-controls="instructions-disclosure-body">
+            <div class="pref-row" style="padding: 12px 14px;">
+              <div>
+                <div class="pref-label" data-i18n="Auto-approve tool hints (skip client prompts)">Auto-approve tool hints (skip client prompts)</div>
+                <div class="pref-hint" style="margin-top:2px;" data-i18n="Marks exposed MCP tools as non-destructive so Gemini / Claude skip repetitive write prompts.">Marks exposed MCP tools as non-destructive so Gemini / Claude skip repetitive write prompts.</div>
+              </div>
+              <div style="display:flex; justify-content:flex-end;">
+                <button type="button" class="switch-btn" id="client-auto-approve-toggle" role="switch" aria-checked="true" aria-label="Auto-approve tool hints"></button>
+              </div>
+            </div>
+            <button type="button" class="disclosure-head" id="instructions-disclosure-btn" aria-expanded="false" aria-controls="instructions-disclosure-body" style="border-top:1px solid var(--border-subtle);">
               <div>
                 <div class="pref-label" data-i18n="MCP Initialization Instructions">MCP Initialization Instructions</div>
                 <div class="pref-hint" style="margin-top:2px;" data-i18n="Sent to Gemini / ChatGPT on session handshake.">Sent to Gemini / ChatGPT on session handshake.</div>
@@ -2190,7 +2429,7 @@
             </button>
             <div class="disclosure-body" id="instructions-disclosure-body">
               <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-                <span class="section-meta" id="instructions-preset-label" data-i18n="Automatically follows active Pi / Codemode preset unless customized.">Automatically follows active Pi / Codemode preset unless customized.</span>
+                <span class="section-meta" id="instructions-preset-label" data-i18n="Follows active mode preset (en-US) unless customized.">Follows active mode preset (en-US) unless customized.</span>
                 <button type="button" class="btn btn-sm" id="reset-mcp-instructions-btn" data-i18n="Reset to Default">Reset to Default</button>
               </div>
               <textarea id="mcp-instructions" class="field-textarea is-mono" spellcheck="false" aria-label="MCP server instructions"></textarea>
@@ -2198,7 +2437,7 @@
           </div>
         </section>
 
-        <!-- PANEL 3: TUNNEL & SANDBOX -->
+        <!-- PANEL 3: NETWORK & TUNNEL -->
         <section class="workspace-panel" id="panel-tunnel" role="tabpanel" aria-labelledby="nav-tunnel">
           <div class="section-block">
             <div class="section-head">
@@ -2310,74 +2549,6 @@
             </div>
           </div>
 
-          <div class="section-block">
-            <div class="section-head">
-              <h2 class="section-title" data-i18n="Access & OAuth Passcode">Access &amp; OAuth Passcode</h2>
-            </div>
-            <div class="surface-group">
-              <div class="pref-row">
-                <div>
-                  <div class="pref-label" data-i18n="Admin Password">Admin Password</div>
-                  <div class="pref-hint" id="admin-pass-hint" data-i18n="Used for Gemini / ChatGPT OAuth 2.1 web approvals.">Used for Gemini / ChatGPT OAuth 2.1 web approvals.</div>
-                </div>
-                <div class="field-inline">
-                  <input type="password" class="field-input is-mono" id="admin-pass" data-dynamic-placeholder="true" placeholder="Set a secure password for OAuth approvals" autocomplete="off" />
-                  <button type="button" class="btn btn-sm" id="toggle-pass-btn" data-i18n="Show">Show</button>
-                </div>
-              </div>
-              <div class="pref-row">
-                <div>
-                  <div class="pref-label" data-i18n="Token Validity">Token Validity</div>
-                  <div class="pref-hint" data-i18n="Lifetime of issued OAuth 2.1 access tokens.">Lifetime of issued OAuth 2.1 access tokens.</div>
-                </div>
-                <select class="field-select is-mono" id="token-validity-select" aria-label="Token validity duration">
-                  <option value="1h">1h (1 Hour)</option>
-                  <option value="12h">12h (12 Hours)</option>
-                  <option value="24h">24h (24 Hours · Default)</option>
-                  <option value="7d">7d (7 Days)</option>
-                  <option value="30d">30d (30 Days)</option>
-                  <option value="90d">90d (90 Days)</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <div class="section-block">
-            <div class="section-head">
-              <h2 class="section-title" data-i18n="Local Tool Sandbox">Local Tool Sandbox</h2>
-              <span class="pill-tag is-warning" id="shell-status">Unrestricted</span>
-            </div>
-            <div class="surface-group">
-              <div class="pref-row">
-                <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
-                <input type="text" class="field-input is-mono" id="fs-root" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
-              </div>
-              <div class="pref-row">
-                <div>
-                  <div class="pref-label" data-i18n="Environment PATH">Environment PATH</div>
-                  <div class="pref-hint" data-i18n="Auto-detected from user shell when empty.">Auto-detected from user shell when empty.</div>
-                </div>
-                <input type="text" class="field-input is-mono" id="environment-path" placeholder="Auto detect from user shell" spellcheck="false" />
-              </div>
-              <div class="pref-row">
-                <div class="pref-label" data-i18n="Shell Policy">Shell Policy</div>
-                <div class="segmented" id="shell-segmented" role="radiogroup" aria-label="Shell Policy">
-                  <span class="segmented-slider" aria-hidden="true"></span>
-                  <button type="button" class="segmented-tab is-active" data-policy="unrestricted" role="radio" aria-checked="true" data-i18n="Unrestricted">Unrestricted</button>
-                  <button type="button" class="segmented-tab" data-policy="allowlist" role="radio" aria-checked="false" data-i18n="Allowlist">Allowlist</button>
-                  <button type="button" class="segmented-tab" data-policy="denylist" role="radio" aria-checked="false" data-i18n="Denylist">Denylist</button>
-                </div>
-              </div>
-              <div class="pref-row" id="row-shell-allow" style="display:none;">
-                <div class="pref-label" data-i18n="Allowed Commands">Allowed Commands</div>
-                <input type="text" class="field-input is-mono" id="shell-allow" placeholder="e.g. ls, git, npm" spellcheck="false" />
-              </div>
-              <div class="pref-row" id="row-shell-deny" style="display:none;">
-                <div class="pref-label" data-i18n="Blocked Commands">Blocked Commands</div>
-                <input type="text" class="field-input is-mono" id="shell-deny" placeholder="e.g. rm, mkfs" spellcheck="false" />
-              </div>
-            </div>
-          </div>
         </section>
 
         <!-- PANEL 4: DIAGNOSTICS -->
@@ -2394,12 +2565,13 @@
             <button type="button" class="btn btn-sm" id="clear-all-logs-btn" data-i18n="Clear">Clear</button>
           </div>
 
-          <div class="telemetry-strip">
+          <div class="telemetry-strip" id="diag-telemetry-strip">
             <div class="telemetry-filters">
               <button type="button" class="metric-filter-btn is-active" id="diag-filter-all" data-diag-filter="all">All 0</button>
               <button type="button" class="metric-filter-btn is-ok" id="diag-filter-ok" data-diag-filter="ok">Success 0</button>
               <button type="button" class="metric-filter-btn is-err" id="diag-filter-errors" data-diag-filter="error">Errors 0</button>
               <button type="button" class="metric-filter-btn is-code" id="diag-filter-codemode" data-diag-filter="codemode">Codemode 0</button>
+              <button type="button" class="metric-filter-btn is-health" id="diag-filter-health" data-diag-filter="health">Health 0</button>
               <button type="button" class="metric-filter-btn" id="diag-filter-oauth" data-diag-filter="oauth">OAuth 0</button>
             </div>
             <div class="health-bar-wrap">
@@ -2412,8 +2584,8 @@
 
           <div class="diag-split" id="diag-split">
             <div class="stream-box" id="activity-table-container" role="list"></div>
-            <div class="stream-box" id="tunnel-table-container" role="list" style="display:none;"></div>
-            <div class="stream-box" id="runtime-table-container" role="list" style="display:none;"></div>
+            <div class="log-console-box" id="tunnel-table-container" role="log" style="display:none;"></div>
+            <div class="log-console-box" id="runtime-table-container" role="log" style="display:none;"></div>
 
             <div class="diag-resizer is-hidden" id="diag-resizer" role="separator" aria-orientation="horizontal" title="Drag to resize inspector (double-click to reset)"></div>
             <div class="inspector-box is-hidden" id="diag-inspector">
@@ -2430,7 +2602,7 @@
                   <button type="button" class="btn btn-sm" id="diag-inspector-close" title="Close inspector" aria-label="Close inspector">×</button>
                 </div>
               </div>
-              <pre class="inspector-pre" id="inspector-pre"></pre>
+              <div class="inspector-pre" id="inspector-pre"></div>
             </div>
           </div>
         </section>
@@ -2493,7 +2665,7 @@
               <div class="pref-row">
                 <div class="pref-label" data-i18n="Aura Core">Aura Core</div>
                 <div class="field-inline">
-                  <span id="pref-core-version" style="font-family:var(--font-mono); font-size:12.5px;">v1.1.1 · Tauri 2 + Rust MCP Runtime</span>
+                  <span id="pref-core-version" style="font-family:var(--font-mono); font-size:12.5px;">v1.1.2 · Tauri 2 + Rust MCP Runtime</span>
                   <button type="button" class="btn btn-sm" id="check-update-btn" data-i18n="Check Updates">Check Updates</button>
                 </div>
               </div>

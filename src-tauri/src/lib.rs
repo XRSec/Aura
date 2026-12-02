@@ -502,11 +502,7 @@ async fn regenerate_mcp_path(
         })
         .unwrap_or_else(|| "cloudflare-named".into());
 
-    let new_path = format!(
-        "/{}{}/mcp",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let new_path = config::create_mcp_path();
     let updated = config::update_provider(loaded, &target_mode, &json!({ "mcpPath": new_path }));
     config::write(&updated).map_err(|error| error.to_string())?;
 

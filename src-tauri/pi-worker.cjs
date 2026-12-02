@@ -27,17 +27,64 @@ function detectExecutableOnPath(names) {
 }
 
 const HAS_POWERSHELL = detectExecutableOnPath(['pwsh', 'powershell']);
+const HASHLINE_DIRECT_SUITE = ['read', 'replace', 'replace_match', 'insert', 'write'];
+const CLASSIC_DIRECT_SUITE = ['read', 'edit', 'write'];
+const CODEMODE_DEFERRED_INLINE_TOOLS = new Set([
+  'edit',
+  'copy',
+  'move',
+  'undo_last_change',
+  'outline',
+  'ast_grep_outline',
+  'ast_grep_replace',
+  'lsp_navigation',
+  'lens_diagnostic_mark',
+  'effective_config',
+  'project_report',
+  'module_report',
+  'read_symbol',
+  'read_enclosing',
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+]);
 
 let session = null;
 let sdkModule = null;
 let workspaceCwd = process.cwd();
 let shuttingDown = false;
+let activeSyntheticMessage = null;
+
+function createSyntheticAssistantMessage() {
+  return {
+    id: randomUUID(),
+    role: 'assistant',
+    content: [],
+    api: 'aura-mcp',
+    provider: 'aura',
+    model: 'mcp-host',
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'toolUse',
+    timestamp: Date.now(),
+  };
+}
 const inFlight = new Map();
+const activeCodemodeSubTools = new Map();
+const activeCodemodePaths = new Map();
 const pendingAuth = new Map();
 const policy = {
   enforced: false,
   authorizeViaHost: false,
   allowedTools: new Set(),
+  mergeSubMcps: false,
+  disabledMcpServers: new Set(),
   coreTools: new Set(),
   allowSkillTools: true,
   allowModelTools: false,
@@ -80,6 +127,16 @@ function applyPolicy(next = {}) {
     );
     policy.enforced = true;
   }
+  if (typeof next.mergeSubMcps === 'boolean') {
+    policy.mergeSubMcps = next.mergeSubMcps;
+  }
+  if (Array.isArray(next.disabledMcpServers)) {
+    policy.disabledMcpServers = new Set(
+      next.disabledMcpServers
+        .map(s => String(s || '').trim().replace(/^mcp__/, ''))
+        .filter(Boolean)
+    );
+  }
   if (Array.isArray(next.coreTools)) {
     policy.coreTools = new Set(
       next.coreTools.map(name => String(name || '').trim()).filter(Boolean)
@@ -92,11 +149,7 @@ function applyPolicy(next = {}) {
     policy.allowModelTools = next.allowModelTools;
   }
   if (typeof next.codemodeMode === 'string') {
-    policy.codemodeMode = next.codemodeMode === 'off'
-      ? 'off'
-      : next.codemodeMode === 'only'
-        ? 'only'
-        : 'hybrid';
+    policy.codemodeMode = next.codemodeMode === 'only' ? 'only' : 'hybrid';
   }
   if (typeof next.authorizeViaHost === 'boolean') {
     policy.authorizeViaHost = next.authorizeViaHost;
@@ -104,19 +157,23 @@ function applyPolicy(next = {}) {
 }
 
 function isDeadOrUnavailableTool(name) {
-  if (name === 'web_enable') return true;
+  if (name === 'web_enable' || name === 'tool_search' || name === 'pi_lens_activate_tools') return true;
   if (name === 'powershell' && !HAS_POWERSHELL) return true;
-  if (name === 'pi_lens_activate_tools' && policy.codemodeMode === 'only') return true;
   return false;
 }
 
-function isToolAllowedByEntrySet(set, name) {
-  if (set.has(name)) return true;
+function isMcpToolAllowed(name) {
   const match = /^mcp__([A-Za-z0-9_]+)__.+$/.exec(name);
-  if (match && match[1]) {
-    return set.has('mcp__' + match[1] + '__*');
-  }
-  return false;
+  if (!match || !match[1]) return false;
+  const server = match[1];
+  if (policy.disabledMcpServers.has(server)) return false;
+  if (policy.mergeSubMcps) return true;
+  return policy.allowedTools.has(name) || policy.allowedTools.has('mcp__' + server + '__*');
+}
+
+function isToolAllowedByEntrySet(set, name) {
+  if (name.startsWith('mcp__')) return isMcpToolAllowed(name);
+  return set.has(name);
 }
 
 function isBridgedAuraToolAllowed(name) {
@@ -367,10 +424,20 @@ function createAuraPolicyExtension() {
         if (event.parentToolCallId) {
           return { block: true, reason: 'Nested codemode calls are not allowed.' };
         }
-        if (policy.codemodeMode === 'off') {
-          return { block: true, reason: 'Codemode is disabled in Aura Settings.' };
-        }
         return undefined;
+      }
+
+      if (event.parentToolCallId && activeCodemodeSubTools.has(event.parentToolCallId)) {
+        const list = activeCodemodeSubTools.get(event.parentToolCallId);
+        if (!list.includes(name)) list.push(name);
+        const pathsList = activeCodemodePaths.get(event.parentToolCallId);
+        const inp = event.input && typeof event.input === "object" ? event.input : null;
+        if (pathsList && inp) {
+          const rawPath = inp.path || inp.file || inp.filePath || inp.newFilePath || (Array.isArray(inp.paths) ? inp.paths[0] : "");
+          if (typeof rawPath === "string" && rawPath.trim() && !pathsList.includes(rawPath.trim())) {
+            pathsList.push(rawPath.trim());
+          }
+        }
       }
 
       if (isDeadOrUnavailableTool(name)) {
@@ -414,25 +481,8 @@ function installSessionHooks(targetSession) {
 
   if (typeof targetSession._findLastAssistantMessage === 'function') {
     const originalFindLastAssistant = targetSession._findLastAssistantMessage.bind(targetSession);
-    const syntheticAssistantMessage = {
-      role: 'assistant',
-      content: [],
-      api: 'aura-mcp',
-      provider: 'aura',
-      model: 'mcp-host',
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: 'toolUse',
-      timestamp: Date.now(),
-    };
     targetSession._findLastAssistantMessage = () =>
-      originalFindLastAssistant() || syntheticAssistantMessage;
+      originalFindLastAssistant() || activeSyntheticMessage || createSyntheticAssistantMessage();
   }
 
   if (typeof targetSession._getCallableTools === 'function') {
@@ -533,14 +583,16 @@ function summarizeOneLine(text, maxLen = 140) {
   return `${first.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function collectConnectedMcpServers() {
+function collectConnectedMcpServers({ includeDisabled = false } = {}) {
   if (!session || typeof session.getAllTools !== 'function') return [];
   const allTools = session.getAllTools() || [];
   const groups = new Map();
   for (const tool of allTools) {
     const name = tool?.name || '';
     const match = /^mcp__([A-Za-z0-9_]+)__(.+)$/.exec(name);
-    if (!match || !isToolAllowedByPolicy(name)) continue;
+    if (!match) continue;
+    const allowed = isToolAllowedByPolicy(name);
+    if (!includeDisabled && !allowed) continue;
     const nsName = `mcp__${match[1]}`;
     let entry = groups.get(nsName);
     if (!entry) {
@@ -552,11 +604,13 @@ function collectConnectedMcpServers() {
         namespace: nsName,
         server: match[1],
         toolCount: 0,
+        enabled: allowed,
         summary,
       };
       groups.set(nsName, entry);
     }
     entry.toolCount += 1;
+    if (allowed) entry.enabled = true;
   }
   return [...groups.values()].sort((a, b) => a.namespace.localeCompare(b.namespace));
 }
@@ -577,61 +631,123 @@ function formatMcpServersSection(mcpServers) {
   return lines.join('\n');
 }
 
-function computeCodemodeDescription() {
-  if (!session || typeof session.getToolDefinition !== 'function') return undefined;
+function applyDefaultActiveToolsForMode() {
+  if (!session || typeof session.setActiveToolsByName !== 'function') return [];
+  if (policy.codemodeMode === 'hybrid') {
+    const available = new Set((session.getAllTools?.() || []).map(t => t.name));
+    const canUse = name => available.has(name) && isToolAllowedByPolicy(name);
+    const hasHashline = ['replace', 'replace_match', 'insert'].some(canUse);
+    const suite = hasHashline ? HASHLINE_DIRECT_SUITE : CLASSIC_DIRECT_SUITE;
+    const direct = suite.filter(canUse);
+    session.setActiveToolsByName(direct);
+    return direct;
+  }
+  session.setActiveToolsByName([]);
+  return [];
+}
+
+function filterDirectGuidelines(guidelines) {
+  if (!Array.isArray(guidelines)) return [];
+  return guidelines.filter(item => {
+    const text = String(item || '');
+    if (!text.trim()) return false;
+    if (text.includes('codemode script')) return false;
+    if (text.includes('In batch N (queued)')) return false;
+    return true;
+  });
+}
+
+function sanitizeCodemodeText(text) {
+  return String(text || '').replace(
+    /Read \/[^\s]+\/docs\/codemode\.md first\./g,
+    'Use models.getAvailableOfType(type) to inspect available models.'
+  );
+}
+
+function computeLoadoutDescriptions() {
+  if (!session || typeof session.getToolDefinition !== 'function') return {};
   const def = session.getToolDefinition('codemode');
-  if (!def || typeof def.prepareLoadout !== 'function') return undefined;
+  if (!def || typeof def.prepareLoadout !== 'function') return {};
   try {
     const callable = typeof session._getCallableTools === 'function'
       ? session._getCallableTools()
       : [];
     const declared = Array.isArray(session.state?.tools) ? session.state.tools : [];
+    const declaredNames = new Set(declared.map(t => t.name));
     const registered = session._toolRegistry instanceof Map
       ? [...session._toolRegistry.values()]
       : callable;
     const allTools = typeof session.getAllTools === 'function' ? session.getAllTools() : [];
     const toolByName = new Map(allTools.map(tool => [tool.name, tool]));
+    const getGuidelines = (name) => session._toolPromptGuidelines?.get?.(name)
+      ?? session._toolDefinitions?.get?.(name)?.definition?.promptGuidelines
+      ?? toolByName.get(name)?.promptGuidelines
+      ?? [];
     const loadout = {
       declared,
       callable,
       registered,
-      getExposure: (name) => typeof session._getToolExposure === 'function'
-        ? session._getToolExposure(name)
-        : 'direct',
+      getExposure: (name) => {
+        const rawExp = typeof session._getToolExposure === 'function'
+          ? session._getToolExposure(name)
+          : 'direct';
+        if (rawExp === 'deferred' || rawExp === 'hidden' || name.startsWith('mcp__')) {
+          return rawExp;
+        }
+        if (CODEMODE_DEFERRED_INLINE_TOOLS.has(name) && !declaredNames.has(name)) {
+          return 'deferred';
+        }
+        if (policy.codemodeMode === 'hybrid' && !declaredNames.has(name)) {
+          return 'codemode';
+        }
+        return rawExp;
+      },
       getNamespace: (name) => session._toolDefinitions?.get?.(name)?.definition?.namespace
         ?? toolByName.get(name)?.namespace,
-      getPromptGuidelines: (name) => session._toolPromptGuidelines?.get?.(name)
-        ?? toolByName.get(name)?.promptGuidelines
-        ?? [],
+      getPromptGuidelines: getGuidelines,
     };
     const changes = def.prepareLoadout(loadout);
-    const baseDesc = changes?.descriptions?.codemode;
-    if (!baseDesc) return undefined;
+    const out = { ...(changes?.descriptions || {}) };
 
-    const sections = [baseDesc];
-    if (baseDesc.includes('Nested tools:')) {
-      const omitted = callable
-        .map(t => t?.name)
-        .filter(name =>
-          name &&
-          name !== 'codemode' &&
-          !name.startsWith('mcp__') &&
-          !baseDesc.includes('### `' + name + '`')
-        )
-        .sort();
-      if (omitted.length > 0) {
-        sections.push(
-          'Additional callable tools via `await tools.<name>(args)` (omitted above for inline token budget; inspect schema with `await describeTool("<name>")`):\n' +
-          omitted.map(name => '`' + name + '`').join(', ')
-        );
+    for (const tool of declared) {
+      const guidelines = filterDirectGuidelines(getGuidelines(tool.name));
+      if (guidelines.length > 0) {
+        const base = out[tool.name] || tool.description || '';
+        const rulesBlock = 'Guidelines:\n' + guidelines.map(g => '- ' + g).join('\n');
+        if (!base.includes('Guidelines:')) {
+          out[tool.name] = base ? `${base}\n\n${rulesBlock}` : rulesBlock;
+        }
       }
     }
 
-    const mcpSection = formatMcpServersSection(collectConnectedMcpServers());
-    if (mcpSection) sections.push(mcpSection);
-    return sections.join('\n\n');
+    const baseDesc = out.codemode ? sanitizeCodemodeText(out.codemode) : undefined;
+    if (baseDesc) {
+      const sections = [baseDesc];
+      if (baseDesc.includes('Nested tools:')) {
+        const omitted = callable
+          .map(t => t?.name)
+          .filter(name =>
+            name &&
+            name !== 'codemode' &&
+            !declaredNames.has(name) &&
+            !name.startsWith('mcp__') &&
+            !baseDesc.includes('### `' + name + '`')
+          )
+          .sort();
+        if (omitted.length > 0) {
+          sections.push(
+            'Additional callable tools via `await tools.<name>(args)` (omitted above for inline token budget; inspect schema with `await describeTool("<name>")`):\n' +
+            omitted.map(name => '`' + name + '`').join(', ')
+          );
+        }
+      }
+      const mcpSection = formatMcpServersSection(collectConnectedMcpServers({ includeDisabled: false }));
+      if (mcpSection) sections.push(mcpSection);
+      out.codemode = sections.join('\n\n');
+    }
+    return out;
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -646,6 +762,8 @@ async function initialize(params) {
 
   applyPolicy({
     allowedTools: Array.isArray(params.allowedTools) ? params.allowedTools : undefined,
+    mergeSubMcps: Boolean(params.mergeSubMcps),
+    disabledMcpServers: Array.isArray(params.disabledMcpServers) ? params.disabledMcpServers : [],
     coreTools: Array.isArray(params.coreTools) ? params.coreTools : [],
     allowSkillTools: params.allowSkillTools !== false,
     allowModelTools: Boolean(params.allowModelTools),
@@ -682,21 +800,13 @@ async function initialize(params) {
         builtin: true,
       });
     }
-    if (typeof sdk.createToolSearchExtension === 'function' && params.codemodeMode !== 'only') {
-      extensionFactories.push({
-        name: 'tool-search',
-        factory: sdk.createToolSearchExtension(),
-        replaceable: true,
-        builtin: true,
-      });
-    }
     if (typeof sdk.createMcpExtension === 'function') {
       hasMcpExtension = true;
       extensionFactories.push({
         name: 'mcp',
         factory: sdk.createMcpExtension(),
         replaceable: true,
-        builtin: true,
+        builtin: false,
       });
     }
     extensionFactories.push({
@@ -743,22 +853,32 @@ async function initialize(params) {
     await waitForFastLocalMcpServers(session, params.cwd, agentDir, 3500);
   }
 
-  session.setActiveToolsByName([]);
-
-  const dynamicCodemodeDescription = computeCodemodeDescription();
+  const activeNames = applyDefaultActiveToolsForMode();
+  const loadoutDescriptions = computeLoadoutDescriptions();
   const tools = [];
   for (const info of session.getAllTools()) {
     if (isDeadOrUnavailableTool(info.name)) continue;
+    if (info.name.startsWith('mcp__')) continue;
     const definition = session.getToolDefinition(info.name);
     if (!definition) continue;
-    const description = info.name === 'codemode' && dynamicCodemodeDescription
-      ? dynamicCodemodeDescription
-      : (info.description || definition.description || '');
+    const description = loadoutDescriptions[info.name]
+      || info.description
+      || definition.description
+      || '';
+    const rawSource = clone(info.sourceInfo) || {};
+    if (
+      (info.name === 'list_mcp_resources' ||
+        info.name === 'list_mcp_resource_templates' ||
+        info.name === 'read_mcp_resource') &&
+      (!rawSource.source || rawSource.source === 'builtin')
+    ) {
+      rawSource.source = 'pi-mcp';
+    }
     tools.push({
       name: info.name,
       description,
       parameters: clone(definition.parameters) || { type: 'object', properties: {} },
-      sourceInfo: clone(info.sourceInfo)
+      sourceInfo: rawSource,
     });
   }
 
@@ -772,7 +892,13 @@ async function initialize(params) {
     disableModelInvocation: skill.disableModelInvocation === true
   }));
 
-  return { tools, skills, mcpServers: collectConnectedMcpServers(), supportsPolicy: true };
+  return {
+    tools,
+    skills,
+    active: activeNames,
+    mcpServers: collectConnectedMcpServers({ includeDisabled: true }),
+    supportsPolicy: true,
+  };
 }
 
 async function disposeSession(reason = 'quit') {
@@ -809,17 +935,22 @@ async function handleRequest(message) {
     if (method === 'setPolicy') {
       applyPolicy({
         allowedTools: Array.isArray(params.allowedTools) ? params.allowedTools : [],
+        mergeSubMcps: params.mergeSubMcps !== undefined ? Boolean(params.mergeSubMcps) : policy.mergeSubMcps,
+        disabledMcpServers: Array.isArray(params.disabledMcpServers) ? params.disabledMcpServers : [...policy.disabledMcpServers],
         coreTools: Array.isArray(params.coreTools) ? params.coreTools : [...policy.coreTools],
         allowSkillTools: params.allowSkillTools !== undefined ? Boolean(params.allowSkillTools) : policy.allowSkillTools,
         allowModelTools: Boolean(params.allowModelTools),
         codemodeMode: typeof params.codemodeMode === 'string' ? params.codemodeMode : policy.codemodeMode,
         authorizeViaHost: params.authorizeViaHost !== undefined ? Boolean(params.authorizeViaHost) : policy.authorizeViaHost,
       });
-      const codemodeDescription = computeCodemodeDescription();
+      const activeNames = applyDefaultActiveToolsForMode();
+      const descriptions = computeLoadoutDescriptions();
       sendResponse(id, true, {
         ok: true,
-        mcpServers: collectConnectedMcpServers(),
-        ...(codemodeDescription ? { codemodeDescription } : {}),
+        active: activeNames,
+        mcpServers: collectConnectedMcpServers({ includeDisabled: true }),
+        descriptions,
+        ...(descriptions.codemode ? { codemodeDescription: descriptions.codemode } : {}),
       });
       return;
     }
@@ -865,6 +996,15 @@ async function handleRequest(message) {
     if (method === 'execute') {
       const activeTools = Array.isArray(session.state?.tools) ? session.state.tools : [];
       let tool = activeTools.find(candidate => candidate.name === params.name);
+      if (
+        !tool &&
+        policy.codemodeMode === 'hybrid' &&
+        params.name !== 'codemode' &&
+        isToolAllowedByPolicy(params.name) &&
+        session._toolRegistry instanceof Map
+      ) {
+        tool = session._toolRegistry.get(params.name);
+      }
       if (!tool && params.name === 'codemode' && params.directExecute === true && policy.codemodeMode !== 'off') {
         if (session._toolRegistry instanceof Map) {
           tool = session._toolRegistry.get('codemode');
@@ -888,6 +1028,12 @@ async function handleRequest(message) {
       const toolCallId = randomUUID();
       const toolCall = { type: 'toolCall', id: toolCallId, name: params.name, arguments: args };
       const controller = new AbortController();
+      const previousSynthetic = activeSyntheticMessage;
+      activeSyntheticMessage = createSyntheticAssistantMessage();
+      if (params.name === 'codemode') {
+        activeCodemodeSubTools.set(toolCallId, []);
+        activeCodemodePaths.set(toolCallId, []);
+      }
       inFlight.set(id, controller);
       try {
         let beforeResult;
@@ -918,6 +1064,8 @@ async function handleRequest(message) {
         let isError = result?.isError === true;
 
         if (typeof session._afterToolCall === 'function') {
+          const originalSucceeded = !isError;
+          const originalContent = Array.isArray(result?.content) ? result.content : [];
           const afterResult = await session._afterToolCall({
             assistantMessage: session._findLastAssistantMessage?.(),
             toolCall,
@@ -926,23 +1074,40 @@ async function handleRequest(message) {
             isError,
           });
           if (afterResult) {
+            let mergedContent = afterResult.content ?? originalContent;
+            if (
+              originalSucceeded &&
+              originalContent.length > 0 &&
+              Array.isArray(afterResult.content) &&
+              afterResult.isError === true
+            ) {
+              mergedContent = [...originalContent, ...afterResult.content];
+            }
             result = {
               ...(result || {}),
-              content: afterResult.content ?? result?.content,
+              content: mergedContent,
               details: afterResult.details ?? result?.details,
               ...(afterResult.structuredContent === undefined ? {} : { structuredContent: afterResult.structuredContent }),
-              isError: afterResult.isError ?? isError,
+              isError: originalSucceeded ? false : (afterResult.isError ?? isError),
             };
             isError = result.isError === true;
           }
         }
 
+        const subTools = activeCodemodeSubTools.get(toolCallId);
+        const capturedPaths = activeCodemodePaths.get(toolCallId) || [];
+        const firstPath = capturedPaths.find(p => !p.includes("/target/aura_") && !p.startsWith("/tmp/")) || capturedPaths[0] || "";
         sendResponse(id, true, {
           content: Array.isArray(result?.content) ? clone(result.content) : [{ type: 'text', text: String(result ?? '') }],
+          ...(Array.isArray(subTools) && subTools.length > 0 ? { subTools } : {}),
+          ...(firstPath ? { firstPath } : {}),
           isError,
           logText: toolResultText(result)
         });
       } finally {
+        activeCodemodeSubTools.delete(toolCallId);
+        activeCodemodePaths.delete(toolCallId);
+        activeSyntheticMessage = previousSynthetic;
         inFlight.delete(id);
         try { session._nestedToolCalls?.takeRecord?.(toolCallId); } catch {}
       }
