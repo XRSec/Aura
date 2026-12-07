@@ -163,7 +163,7 @@
       color: inherit;
     }
 
-    :where(button, a, input, select, textarea):focus-visible {
+    :where(button, a, input, select, textarea, [role="button"]):focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
@@ -1504,6 +1504,12 @@
       gap: 10px;
     }
     .disclosure-body.is-open { display: flex; }
+    .disclosure-body > .surface-group,
+    #core-tools-disclosure-body > #default-tools-panel {
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+    }
 
     /* =====================================================================
        WORKSPACE 4: DIAGNOSTICS
@@ -2360,71 +2366,99 @@
             </div>
           </div>
 
-          <div class="section-block">
-            <div class="section-head">
-              <div style="display:flex; align-items:center; gap:10px;">
-                <h2 class="section-title" data-i18n="Aura Core Tools">Aura Core Tools</h2>
-                <span class="section-meta" id="default-tools-summary">Loading default tools...</span>
+          <div class="surface-group" id="pi-install-guide-card">
+            <button type="button" class="disclosure-head" id="pi-install-guide-btn" aria-expanded="false" aria-controls="pi-install-guide-body">
+              <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0;">
+                <span class="section-title" data-i18n="Pi CLI Installation Guide">Pi CLI Installation Guide</span>
+                <span class="section-meta" data-i18n="Requires Node.js >= 22.19 · npm / pnpm global install">Requires Node.js &gt;= 22.19 · npm / pnpm global install</span>
               </div>
-              <button type="button" class="switch-btn" id="default-capabilities-toggle" role="switch" aria-checked="true" aria-label="Use default Aura capabilities"></button>
-            </div>
-            <div class="surface-group core-tools-grid" id="default-tools-panel">
-              <div id="default-tools-list" style="display:contents;"></div>
+              <span class="pill-tag" id="pi-install-guide-toggle-label" data-i18n="Expand">Expand</span>
+            </button>
+            <div class="disclosure-body" id="pi-install-guide-body"></div>
+          </div>
+
+          <div class="section-block" id="core-tools-block">
+            <div class="surface-group">
+              <div class="disclosure-head" id="core-tools-disclosure-btn" role="button" tabindex="0" aria-expanded="false" aria-controls="core-tools-disclosure-body">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0;">
+                  <h2 class="section-title" data-i18n="Aura Core Tools">Aura Core Tools</h2>
+                  <span class="section-meta" id="default-tools-summary">Loading default tools...</span>
+                </div>
+                <div style="display:flex; align-items:center; gap:10px; flex-shrink:0;">
+                  <span class="pill-tag" id="core-tools-toggle-label" data-i18n="Expand">Expand</span>
+                  <button type="button" class="switch-btn" id="default-capabilities-toggle" role="switch" aria-checked="true" aria-label="Use default Aura capabilities"></button>
+                </div>
+              </div>
+              <div class="disclosure-body" id="core-tools-disclosure-body" style="padding:0;">
+                <div class="core-tools-grid" id="default-tools-panel">
+                  <div id="default-tools-list" style="display:contents;"></div>
+                </div>
+              </div>
             </div>
           </div>
 
           <div class="section-block" id="pi-tools-panel">
-            <div class="section-head">
-              <h2 class="section-title" data-i18n="Pi Extensions & Tool Allowlist">Pi Extensions &amp; Tool Allowlist</h2>
-              <span class="section-meta" id="pi-tools-summary">Loading Pi tools...</span>
-            </div>
             <div class="surface-group">
-              <div class="pi-toolbar">
-                <input type="search" class="field-input is-mono" id="pi-tools-search" placeholder="Search tools or plugins..." autocomplete="off" spellcheck="false" aria-label="Search Pi tools" />
-                <select class="field-select" id="pi-tools-plugin-select" aria-label="Filter Pi tools by plugin">
-                  <option value="all">All plugins</option>
-                </select>
-                <button type="button" class="btn btn-sm" id="pi-tools-reload-btn" data-i18n="Reload">Reload</button>
-                <button type="button" class="btn btn-sm" id="pi-tools-select-visible-btn" data-i18n="Select visible">Select visible</button>
-                <button type="button" class="btn btn-sm" id="pi-tools-clear-visible-btn" data-i18n="Clear visible">Clear visible</button>
+              <button type="button" class="disclosure-head" id="pi-tools-disclosure-btn" aria-expanded="false" aria-controls="pi-tools-disclosure-body">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0;">
+                  <h2 class="section-title" data-i18n="Pi Extensions & Tool Allowlist">Pi Extensions &amp; Tool Allowlist</h2>
+                  <span class="section-meta" id="pi-tools-summary">Loading Pi tools...</span>
+                </div>
+                <span class="pill-tag" id="pi-tools-toggle-label" data-i18n="Expand">Expand</span>
+              </button>
+              <div class="disclosure-body" id="pi-tools-disclosure-body" style="padding:0; gap:0;">
+                <div class="pi-toolbar">
+                  <input type="search" class="field-input is-mono" id="pi-tools-search" placeholder="Search tools or plugins..." autocomplete="off" spellcheck="false" aria-label="Search Pi tools" />
+                  <select class="field-select" id="pi-tools-plugin-select" aria-label="Filter Pi tools by plugin">
+                    <option value="all">All plugins</option>
+                  </select>
+                  <button type="button" class="btn btn-sm" id="pi-tools-reload-btn" data-i18n="Reload">Reload</button>
+                  <button type="button" class="btn btn-sm" id="pi-tools-select-visible-btn" data-i18n="Select visible">Select visible</button>
+                  <button type="button" class="btn btn-sm" id="pi-tools-clear-visible-btn" data-i18n="Clear visible">Clear visible</button>
+                </div>
+                <div class="pi-tools-list" id="pi-tools-list"></div>
               </div>
-              <div class="pi-tools-list" id="pi-tools-list"></div>
             </div>
           </div>
 
           <div class="section-block" id="local-sandbox-block">
-            <div class="section-head">
-              <h2 class="section-title" data-i18n="Local Tool Sandbox">Local Tool Sandbox</h2>
-              <span class="pill-tag is-warning" id="shell-status">Unrestricted</span>
-            </div>
             <div class="surface-group">
-              <div class="pref-row">
-                <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
-                <input type="text" class="field-input is-mono" id="fs-root" data-dynamic-placeholder="true" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
-              </div>
-              <div class="pref-row">
-                <div>
-                  <div class="pref-label" data-i18n="Environment PATH">Environment PATH</div>
-                  <div class="pref-hint" data-i18n="Auto-detected from user shell when empty.">Auto-detected from user shell when empty.</div>
+              <button type="button" class="disclosure-head" id="local-sandbox-disclosure-btn" aria-expanded="false" aria-controls="local-sandbox-disclosure-body">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0;">
+                  <h2 class="section-title" data-i18n="Local Tool Sandbox">Local Tool Sandbox</h2>
+                  <span class="pill-tag is-warning" id="shell-status">Unrestricted</span>
                 </div>
-                <input type="text" class="field-input is-mono" id="environment-path" placeholder="Auto detect from user shell" spellcheck="false" />
-              </div>
-              <div class="pref-row">
-                <div class="pref-label" data-i18n="Shell Policy">Shell Policy</div>
-                <div class="segmented" id="shell-segmented" role="radiogroup" aria-label="Shell Policy">
-                  <span class="segmented-slider" aria-hidden="true"></span>
-                  <button type="button" class="segmented-tab is-active" data-policy="unrestricted" role="radio" aria-checked="true" data-i18n="Unrestricted">Unrestricted</button>
-                  <button type="button" class="segmented-tab" data-policy="allowlist" role="radio" aria-checked="false" data-i18n="Allowlist">Allowlist</button>
-                  <button type="button" class="segmented-tab" data-policy="denylist" role="radio" aria-checked="false" data-i18n="Denylist">Denylist</button>
+                <span class="pill-tag" id="local-sandbox-toggle-label" data-i18n="Expand">Expand</span>
+              </button>
+              <div class="disclosure-body" id="local-sandbox-disclosure-body" style="padding:0; gap:0;">
+                <div class="pref-row">
+                  <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
+                  <input type="text" class="field-input is-mono" id="fs-root" data-dynamic-placeholder="true" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
                 </div>
-              </div>
-              <div class="pref-row" id="row-shell-allow" style="display:none;">
-                <div class="pref-label" data-i18n="Allowed Commands">Allowed Commands</div>
-                <input type="text" class="field-input is-mono" id="shell-allow" data-dynamic-placeholder="true" placeholder="e.g. ls, git, npm" spellcheck="false" />
-              </div>
-              <div class="pref-row" id="row-shell-deny" style="display:none;">
-                <div class="pref-label" data-i18n="Blocked Commands">Blocked Commands</div>
-                <input type="text" class="field-input is-mono" id="shell-deny" data-dynamic-placeholder="true" placeholder="e.g. rm, mkfs" spellcheck="false" />
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-label" data-i18n="Environment PATH">Environment PATH</div>
+                    <div class="pref-hint" data-i18n="Auto-detected from user shell when empty.">Auto-detected from user shell when empty.</div>
+                  </div>
+                  <input type="text" class="field-input is-mono" id="environment-path" placeholder="Auto detect from user shell" spellcheck="false" />
+                </div>
+                <div class="pref-row">
+                  <div class="pref-label" data-i18n="Shell Policy">Shell Policy</div>
+                  <div class="segmented" id="shell-segmented" role="radiogroup" aria-label="Shell Policy">
+                    <span class="segmented-slider" aria-hidden="true"></span>
+                    <button type="button" class="segmented-tab is-active" data-policy="unrestricted" role="radio" aria-checked="true" data-i18n="Unrestricted">Unrestricted</button>
+                    <button type="button" class="segmented-tab" data-policy="allowlist" role="radio" aria-checked="false" data-i18n="Allowlist">Allowlist</button>
+                    <button type="button" class="segmented-tab" data-policy="denylist" role="radio" aria-checked="false" data-i18n="Denylist">Denylist</button>
+                  </div>
+                </div>
+                <div class="pref-row" id="row-shell-allow" style="display:none;">
+                  <div class="pref-label" data-i18n="Allowed Commands">Allowed Commands</div>
+                  <input type="text" class="field-input is-mono" id="shell-allow" data-dynamic-placeholder="true" placeholder="e.g. ls, git, npm" spellcheck="false" />
+                </div>
+                <div class="pref-row" id="row-shell-deny" style="display:none;">
+                  <div class="pref-label" data-i18n="Blocked Commands">Blocked Commands</div>
+                  <input type="text" class="field-input is-mono" id="shell-deny" data-dynamic-placeholder="true" placeholder="e.g. rm, mkfs" spellcheck="false" />
+                </div>
               </div>
             </div>
           </div>
@@ -2493,10 +2527,16 @@
                 </div>
               </div>
               <div class="pref-row" id="row-cf-config">
-                <div class="pref-label" data-i18n="Cloudflare Config">Cloudflare Config</div>
+                <div>
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span class="pref-label" data-i18n="Cloudflare Config">Cloudflare Config</span>
+                    <span class="pill-tag is-warning" id="cf-config-required-badge" data-i18n="Required">Required</span>
+                  </div>
+                  <div class="pref-hint" id="cf-config-required-hint" data-i18n="Required in Named Tunnel mode (config.yml).">Required in Named Tunnel mode (config.yml).</div>
+                </div>
                 <div class="field-inline">
                   <div class="input-combobox" id="cf-config-combobox-wrapper">
-                    <input type="text" class="field-input is-mono" id="cf-config-path" data-dynamic-placeholder="true" placeholder="~/.cloudflared/config.yml" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-config-dropdown-menu" aria-expanded="false" aria-label="Cloudflare config file path" />
+                    <input type="text" class="field-input is-mono" id="cf-config-path" data-dynamic-placeholder="true" placeholder="~/.cloudflared/config.yml" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-config-dropdown-menu" aria-expanded="false" aria-required="true" aria-label="Cloudflare config file path" />
                     <button type="button" class="combobox-arrow-btn" id="cf-config-arrow" title="Choose from detected cloudflared config files" aria-label="Choose detected Cloudflare config file" aria-controls="cf-config-dropdown-menu" aria-expanded="false">
                       <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
                     </button>

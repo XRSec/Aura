@@ -214,3 +214,191 @@ test('integration checks: pi-worker windowsHide and index.html platform CSS/scri
   assert.match(htmlSrc, /id="fs-root"[^>]*data-dynamic-placeholder="true"/);
   assert.match(htmlSrc, /id="pi-binary-path"[^>]*data-dynamic-placeholder="true"/);
 });
+
+test('Capabilities panel: 3 collapsible sections default collapsed with switch stopPropagation, slider sync & i18n', () => {
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'src/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer.js'), 'utf8');
+
+  // 1. Aura Core Tools
+  assert.match(
+    htmlSrc,
+    /<div class="section-block" id="core-tools-block">[\s\S]*?<div class="disclosure-head" id="core-tools-disclosure-btn" role="button" tabindex="0" aria-expanded="false" aria-controls="core-tools-disclosure-body">/
+  );
+  assert.match(htmlSrc, /id="default-tools-summary"/);
+  assert.match(htmlSrc, /id="core-tools-toggle-label"[^>]*data-i18n="Expand"/);
+  assert.match(htmlSrc, /id="default-capabilities-toggle"[^>]*role="switch"/);
+  assert.match(
+    htmlSrc,
+    /<div class="disclosure-body" id="core-tools-disclosure-body"[^>]*>\s*<div class="core-tools-grid" id="default-tools-panel">/
+  );
+  assert.doesNotMatch(htmlSrc, /id="core-tools-disclosure-body"[^>]*class="[^"]*is-open/);
+
+  // 2. Pi Extensions & Tool Allowlist
+  assert.match(
+    htmlSrc,
+    /<div class="section-block" id="pi-tools-panel">[\s\S]*?<button type="button" class="disclosure-head" id="pi-tools-disclosure-btn" aria-expanded="false" aria-controls="pi-tools-disclosure-body">/
+  );
+  assert.match(htmlSrc, /id="pi-tools-summary"/);
+  assert.match(htmlSrc, /id="pi-tools-toggle-label"[^>]*data-i18n="Expand"/);
+  assert.match(htmlSrc, /<div class="disclosure-body" id="pi-tools-disclosure-body"/);
+  assert.doesNotMatch(htmlSrc, /id="pi-tools-disclosure-body"[^>]*class="[^"]*is-open/);
+
+  // 3. Local Tool Sandbox
+  assert.match(
+    htmlSrc,
+    /<div class="section-block" id="local-sandbox-block">[\s\S]*?<button type="button" class="disclosure-head" id="local-sandbox-disclosure-btn" aria-expanded="false" aria-controls="local-sandbox-disclosure-body">/
+  );
+  assert.match(htmlSrc, /id="shell-status"/);
+  assert.match(htmlSrc, /id="local-sandbox-toggle-label"[^>]*data-i18n="Expand"/);
+  assert.match(htmlSrc, /<div class="disclosure-body" id="local-sandbox-disclosure-body"/);
+  assert.doesNotMatch(htmlSrc, /id="local-sandbox-disclosure-body"[^>]*class="[^"]*is-open/);
+
+  // Nested core-tools-grid CSS avoids double borders while preserving 2-column grid & superseded state
+  assert.match(htmlSrc, /#core-tools-disclosure-body > #default-tools-panel\s*\{[^}]*border:\s*0/);
+  assert.match(rendererSrc, /function syncCoreSupersededState\(\)/);
+  assert.match(rendererSrc, /panel\.style\.display\s*=\s*coreEnabled\s*\?\s*'grid'\s*:\s*'none'/);
+
+  // Switch stopPropagation & ignoreSelector, slider sync on local sandbox expand, i18n label sync
+  assert.match(
+    rendererSrc,
+    /document\.getElementById\('default-capabilities-toggle'\)\?\.addEventListener\('click',\s*e\s*=>\s*\{\s*e\.stopPropagation\(\);/
+  );
+  assert.match(
+    rendererSrc,
+    /bindDisclosureToggle\('core-tools-disclosure-btn',\s*'core-tools-disclosure-body',\s*'core-tools-toggle-label',\s*\{\s*ignoreSelector:\s*'#default-capabilities-toggle'\s*\}\)/
+  );
+  assert.match(
+    rendererSrc,
+    /bindDisclosureToggle\('pi-tools-disclosure-btn',\s*'pi-tools-disclosure-body',\s*'pi-tools-toggle-label'\)/
+  );
+  assert.match(
+    rendererSrc,
+    /bindDisclosureToggle\('local-sandbox-disclosure-btn',\s*'local-sandbox-disclosure-body',\s*'local-sandbox-toggle-label',\s*\{\s*onToggle:\s*open\s*=>\s*\{\s*if\s*\(open\)\s*requestAnimationFrame\(updateAllSliders\);\s*\}\s*\}\)/
+  );
+  assert.match(rendererSrc, /function applyLanguage\(lang\)[\s\S]*syncDisclosureToggleLabels\(\)/);
+  assert.match(rendererSrc, /'core-tools-disclosure-btn',\s*'core-tools-toggle-label'/);
+  assert.match(rendererSrc, /'pi-tools-disclosure-btn',\s*'pi-tools-toggle-label'/);
+  assert.match(rendererSrc, /'local-sandbox-disclosure-btn',\s*'local-sandbox-toggle-label'/);
+});
+
+test('Pi install guide disclosure card matches #cf-named-guide-card: default collapsed, 3 steps, copy, platform & i18n', () => {
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'src/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer.js'), 'utf8');
+
+  // Legacy always-expanded styles, markup, and copy listeners are removed
+  assert.doesNotMatch(htmlSrc, /\.pi-install-(?:guide|head|title|cmd-row|cmd)\b/);
+  assert.doesNotMatch(htmlSrc, /id="pi-install-guide"/);
+  assert.doesNotMatch(rendererSrc, /#pi-install-guide\s+\.pi-copy-cmd-btn/);
+
+  // Standalone #pi-install-guide-card placed after #pi-binary-path and before #core-tools-block
+  const runtimeIdx = htmlSrc.indexOf('id="pi-runtime-controls"');
+  const binIdx = htmlSrc.indexOf('id="pi-binary-path"');
+  const cardIdx = htmlSrc.indexOf('id="pi-install-guide-card"');
+  const coreIdx = htmlSrc.indexOf('id="core-tools-block"');
+  assert.ok(runtimeIdx > 0 && binIdx > runtimeIdx && cardIdx > binIdx && coreIdx > cardIdx);
+
+  const cardSection = htmlSrc.slice(htmlSrc.lastIndexOf('<div', cardIdx), coreIdx);
+  assert.match(
+    cardSection,
+    /<div class="surface-group" id="pi-install-guide-card">\s*<button type="button" class="disclosure-head" id="pi-install-guide-btn" aria-expanded="false" aria-controls="pi-install-guide-body">/
+  );
+  assert.match(cardSection, /data-i18n="Pi CLI Installation Guide"/);
+  assert.match(cardSection, /data-i18n="Requires Node\.js >= 22\.19 · npm \/ pnpm global install"/);
+  assert.match(cardSection, /id="pi-install-guide-toggle-label"[^>]*data-i18n="Expand"/);
+  assert.match(cardSection, /<div class="disclosure-body" id="pi-install-guide-body"><\/div>/);
+  assert.doesNotMatch(cardSection, /id="pi-install-guide-body"[^>]*class="[^"]*is-open/);
+
+  // Static header i18n keys
+  assert.match(rendererSrc, /'Pi CLI Installation Guide':\s*'Pi CLI 安装指引'/);
+  assert.match(
+    rendererSrc,
+    /'Requires Node\.js >= 22\.19 · npm \/ pnpm global install':\s*'需 Node\.js >= 22\.19 · 支持 npm \/ pnpm 全局安装'/
+  );
+
+  // Step card styling & clipboard copy behavior shared with renderCloudflareNamedGuide()
+  assert.match(rendererSrc, /function renderGuideSteps\(container,\s*steps\)/);
+  assert.match(rendererSrc, /background:var\(--bg-well\)/);
+  assert.match(rendererSrc, /document\.createElement\('pre'\)/);
+  assert.match(rendererSrc, /note\.className\s*=\s*'pref-hint'/);
+  assert.match(
+    rendererSrc,
+    /navigator\.clipboard\.writeText\(step\.cmd\)[\s\S]*copyBtn\.textContent\s*=\s*t\('Copied ✓'\)[\s\S]*copyBtn\.classList\.add\('is-success'\)[\s\S]*showToast\(t\('Copy Failed'\),\s*'error'\)/
+  );
+
+  // 3 steps in renderPiInstallGuide() with platform-switched verify command and zh-CN / en copy
+  assert.match(rendererSrc, /function renderPiInstallGuide\(\)/);
+  assert.match(
+    rendererSrc,
+    /function renderPiInstallGuide\(\)[\s\S]*document\.getElementById\('pi-install-guide-body'\)/
+  );
+  assert.match(rendererSrc, /function renderPiInstallGuide\(\)[\s\S]*cmd:\s*'node -v'/);
+  assert.match(
+    rendererSrc,
+    /function renderPiInstallGuide\(\)[\s\S]*cmd:\s*'npm install -g @earendil-works\/pi-coding-agent'/
+  );
+  assert.match(
+    rendererSrc,
+    /function renderPiInstallGuide\(\)[\s\S]*pnpm add -g @earendil-works\/pi-coding-agent/
+  );
+  assert.match(
+    rendererSrc,
+    /function renderPiInstallGuide\(\)[\s\S]*state\.platform\s*===\s*'windows'\s*\?\s*'where pi'\s*:\s*'which pi'/
+  );
+  assert.match(rendererSrc, /1\. 检查 Node\.js 版本（需 >= 22\.19）/);
+  assert.match(rendererSrc, /1\. Check Node\.js version \(requires >= 22\.19\)/);
+  assert.match(rendererSrc, /2\. 全局安装 Pi Coding Agent/);
+  assert.match(rendererSrc, /2\. Install Pi Coding Agent globally/);
+  assert.match(rendererSrc, /3\. 验证路径并在 Aura 中加载/);
+  assert.match(rendererSrc, /3\. Verify binary path and reload in Aura/);
+  assert.match(rendererSrc, /renderGuideSteps\(body,\s*steps\)/);
+
+  // Disclosure binding, label sync, Pi mode visibility sync, and re-render when open
+  assert.match(
+    rendererSrc,
+    /bindDisclosureToggle\('pi-install-guide-btn',\s*'pi-install-guide-body',\s*'pi-install-guide-toggle-label',\s*\{\s*onToggle:\s*open\s*=>\s*\{\s*if\s*\(open\)\s*renderPiInstallGuide\(\);\s*\}\s*\}\)/
+  );
+  assert.match(rendererSrc, /'pi-install-guide-btn',\s*'pi-install-guide-toggle-label'/);
+  assert.match(
+    rendererSrc,
+    /function syncCoreSupersededState\(\)[\s\S]*document\.getElementById\('pi-install-guide-card'\)[\s\S]*piInstallCard\.style\.display\s*=\s*piEnabled\s*\?\s*''\s*:\s*'none'/
+  );
+  assert.match(
+    rendererSrc,
+    /function applyLanguage\(lang\)[\s\S]*document\.getElementById\('pi-install-guide-body'\)\?\.classList\.contains\('is-open'\)\)[\s\S]*renderPiInstallGuide\(\)/
+  );
+  assert.match(
+    rendererSrc,
+    /tauriInvoke\('get_platform'\)[\s\S]*document\.getElementById\('pi-install-guide-body'\)\?\.classList\.contains\('is-open'\)\)[\s\S]*renderPiInstallGuide\(\)/
+  );
+});
+
+test('cfConfigPath required UX & validation in cloudflare-named mode', () => {
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'src/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer.js'), 'utf8');
+
+  // Required badge, hint, and aria-required in HTML
+  assert.match(
+    htmlSrc,
+    /<div class="pref-row" id="row-cf-config">[\s\S]*?id="cf-config-required-badge"[^>]*data-i18n="Required"[\s\S]*?id="cf-config-required-hint"[\s\S]*?id="cf-config-path"[^>]*aria-required="true"/
+  );
+
+  // Placeholders in path-utils do not suggest optionality
+  for (const os of ['windows', 'macos', 'linux']) {
+    for (const lang of ['en', 'zh-CN']) {
+      const ph = PathUtils.getPlatformPlaceholders(os, lang);
+      assert.doesNotMatch(ph.cfConfigPath, /optional|auto|留空|可选/i);
+    }
+  }
+
+  // Validation in saveDirtyChanges & toggleBridgeService
+  assert.match(
+    rendererSrc,
+    /async function saveDirtyChanges[\s\S]*?domains\.includes\('network'\)[\s\S]*?cur\.tunnelMode\s*===\s*'cloudflare-named'\s*&&\s*!String\(cur\.cfConfigPath\s*\|\|\s*''\)\.trim\(\)[\s\S]*?setWorkspace\('tunnel'\)[\s\S]*?showToast\(t\('Please select or enter a Cloudflare config file path \(config\.yml\)\.'\),\s*'warning'\)[\s\S]*?document\.getElementById\('cf-config-path'\)\?\.focus\(\);\s*return;/
+  );
+  assert.match(
+    rendererSrc,
+    /async function toggleBridgeService\(\)[\s\S]*?if\s*\(!isCurrentlyRunning\)[\s\S]*?savedMode\s*===\s*'cloudflare-named'\s*&&\s*!savedCfConfig[\s\S]*?setWorkspace\('tunnel'\)[\s\S]*?document\.getElementById\('cf-config-path'\)\?\.focus\(\);\s*return;/
+  );
+  assert.match(rendererSrc, /'Required':\s*'必填'/);
+  assert.match(rendererSrc, /'Please select or enter a Cloudflare config file path \(config\.yml\)\.':\s*'请填写或选择 Cloudflare 配置文件路径（config\.yml）'/);
+});

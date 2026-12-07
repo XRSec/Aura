@@ -265,16 +265,28 @@ fn schema_token_validity() -> Value {
     json!({"type": "string", "pattern": "^[0-9]+[smhd]?$"})
 }
 
+fn schema_cf_config_path_required() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Required in cloudflare-named mode: non-empty path to cloudflared config.yml"
+    })
+}
+
 fn schema_provider_configs() -> Value {
     json!({
         "type": "object",
         "propertyNames": {"enum": PROVIDER_MODES},
+        "description": "Per-provider tunnel configuration map. Note: 'cfConfigPath' must be a non-empty string for 'cloudflare-named'.",
         "additionalProperties": {
             "type": "object",
             "properties": {
                 "mcpUrl": {"type": "string"},
                 "mcpPath": {"type": "string", "pattern": "^/\\S*$"},
-                "cfConfigPath": {"type": "string"},
+                "cfConfigPath": {
+                    "type": "string",
+                    "description": "Path to cloudflared config.yml (required non-empty when provider is 'cloudflare-named')"
+                },
                 "listenHost": {"type": "string", "minLength": 1},
                 "listenPort": {"type": "integer", "minimum": 1, "maximum": 65535},
                 "tunnelId": {"type": "string"},
@@ -451,7 +463,7 @@ const fn provider_wo_leaf(
 }
 
 macro_rules! provider_group {
-    ($mode:literal, $branch_path:literal, $label:literal) => {
+    ($mode:literal, $branch_path:literal, $label:literal, $cf_validator:expr, $cf_schema:expr) => {
         [
             branch(
                 $branch_path,
@@ -483,8 +495,8 @@ macro_rules! provider_group {
                 $mode,
                 "cfConfigPath",
                 "Cloudflare tunnel YAML configuration path.",
-                ValueValidator::String,
-                schema_string,
+                $cf_validator,
+                $cf_schema,
             ),
             provider_rw_leaf(
                 concat!($branch_path, "/listenHost"),
@@ -961,7 +973,7 @@ const NODES: &[ConfigNode] = &[
         "/tunnel/cfConfigPath",
         "/tunnel",
         "cfConfigPath",
-        "Cloudflare tunnel config YAML path for the active provider.",
+        "Cloudflare tunnel config YAML path for the active provider (required non-empty when tunnelMode is \"cloudflare-named\").",
         false,
         true,
         ValueValidator::String,
@@ -1038,10 +1050,34 @@ const NODES: &[ConfigNode] = &[
 ];
 
 const PROVIDER_NODES: [[ConfigNode; 11]; 4] = [
-    provider_group!("cloudflare-named", "/tunnel/providers/cloudflare-named", "Cloudflare Named Tunnel"),
-    provider_group!("cloudflare-quick", "/tunnel/providers/cloudflare-quick", "Cloudflare Quick Tunnel"),
-    provider_group!("openai", "/tunnel/providers/openai", "OpenAI Secure Tunnel"),
-    provider_group!("custom", "/tunnel/providers/custom", "Custom Endpoint"),
+    provider_group!(
+        "cloudflare-named",
+        "/tunnel/providers/cloudflare-named",
+        "Cloudflare Named Tunnel",
+        ValueValidator::NonEmptyString,
+        schema_cf_config_path_required
+    ),
+    provider_group!(
+        "cloudflare-quick",
+        "/tunnel/providers/cloudflare-quick",
+        "Cloudflare Quick Tunnel",
+        ValueValidator::String,
+        schema_string
+    ),
+    provider_group!(
+        "openai",
+        "/tunnel/providers/openai",
+        "OpenAI Secure Tunnel",
+        ValueValidator::String,
+        schema_string
+    ),
+    provider_group!(
+        "custom",
+        "/tunnel/providers/custom",
+        "Custom Endpoint",
+        ValueValidator::String,
+        schema_string
+    ),
 ];
 
 fn all_nodes() -> impl Iterator<Item = &'static ConfigNode> {
@@ -1237,6 +1273,20 @@ fn tree_child_entry(node: &ConfigNode) -> Value {
     obj
 }
 
+fn effective_node_schema(node: &ConfigNode, ctx: &RuntimeContext<'_>) -> Value {
+    if node.path == "/tunnel/cfConfigPath"
+        && ctx
+            .effective_config
+            .get("tunnelMode")
+            .and_then(Value::as_str)
+            .unwrap_or("cloudflare-named")
+            == "cloudflare-named"
+    {
+        return schema_cf_config_path_required();
+    }
+    node.schema_fn.map(|f| f()).unwrap_or_else(|| json!({}))
+}
+
 fn leaf_detail_entry(node: &ConfigNode, ctx: &RuntimeContext<'_>) -> Value {
     let mut obj = json!({
         "path": node.path,
@@ -1245,7 +1295,7 @@ fn leaf_detail_entry(node: &ConfigNode, ctx: &RuntimeContext<'_>) -> Value {
         "sensitive": node.sensitive,
         "description": node.description,
         "value": read_node_value(node, ctx),
-        "schema": node.schema_fn.map(|f| f()).unwrap_or_else(|| json!({})),
+        "schema": effective_node_schema(node, ctx),
     });
     if matches!(node.permission, NodePermission::Rw | NodePermission::Wo) {
         obj["reloadRecommended"] = Value::Bool(node.reload_recommended);
@@ -1522,10 +1572,18 @@ fn validate_by_kind(
                     let (validator, field_schema) = match field_name.as_str() {
                         "mcpUrl" => (ValueValidator::NonEmptyString, schema_non_empty_string()),
                         "mcpPath" => (ValueValidator::McpPath, schema_mcp_path()),
-                        "cfConfigPath" | "tunnelId" | "tunnelApiKey" | "binaryPath"
-                        | "sslCertPath" | "sslKeyPath" => {
-                            (ValueValidator::String, schema_string())
+                        "cfConfigPath" => {
+                            if mode == "cloudflare-named" {
+                                (
+                                    ValueValidator::NonEmptyString,
+                                    schema_cf_config_path_required(),
+                                )
+                            } else {
+                                (ValueValidator::String, schema_string())
+                            }
                         }
+                        "tunnelId" | "tunnelApiKey" | "binaryPath" | "sslCertPath"
+                        | "sslKeyPath" => (ValueValidator::String, schema_string()),
                         "listenHost" => (ValueValidator::HostString, schema_non_empty_string()),
                         "listenPort" => (ValueValidator::PortU16, schema_port()),
                         other => {
@@ -1580,8 +1638,22 @@ pub fn prepare_set(
 
     let raw_value = value
         .ok_or_else(|| format!("Missing required 'value' parameter for set '{}'.", node.path))?;
-    let schema = node.schema_fn.map(|f| f()).unwrap_or_else(|| json!({}));
-    let validated = validate_by_kind(node.path, node.validator, &schema, raw_value)?;
+    let active_tunnel_mode = ctx
+        .effective_config
+        .get("tunnelMode")
+        .and_then(Value::as_str)
+        .unwrap_or("cloudflare-named");
+    let (validator, schema) = if node.path == "/tunnel/cfConfigPath"
+        && active_tunnel_mode == "cloudflare-named"
+    {
+        (
+            ValueValidator::NonEmptyString,
+            schema_cf_config_path_required(),
+        )
+    } else {
+        (node.validator, effective_node_schema(node, ctx))
+    };
+    let validated = validate_by_kind(node.path, validator, &schema, raw_value)?;
     let config_key = node
         .config_key
         .ok_or_else(|| format!("Internal error: node '{}' has no config key.", node.path))?;
@@ -1901,5 +1973,122 @@ mod tests {
         assert_eq!(RestartTarget::parse(Some("tunnel")).unwrap(), RestartTarget::Tunnel);
         assert_eq!(RestartTarget::parse(Some("server")).unwrap(), RestartTarget::Server);
         assert!(RestartTarget::parse(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn cf_config_path_required_only_in_cloudflare_named_mode() {
+        let mut cfg = config::effective(&config::default_config(), None);
+        let pi = PiSnapshot::default();
+        let path = PathBuf::from("/tmp/aura-config.json");
+        let oauth = json!({"activeTokenCount": 0, "sessions": []});
+
+        // 1. Provider-specific path: /tunnel/providers/cloudflare-named/cfConfigPath rejects "" & whitespace
+        {
+            let ctx = test_ctx(&cfg, &pi, &path, &oauth);
+            let err_empty = prepare_set(
+                Some("/tunnel/providers/cloudflare-named/cfConfigPath"),
+                Some(&json!("")),
+                &ctx,
+            )
+            .expect_err("cloudflare-named cfConfigPath must reject empty string");
+            assert!(err_empty.contains("cannot be empty"));
+
+            let err_ws = prepare_set(
+                Some("/tunnel/providers/cloudflare-named/cfConfigPath"),
+                Some(&json!("   ")),
+                &ctx,
+            )
+            .expect_err("cloudflare-named cfConfigPath must reject whitespace");
+            assert!(err_ws.contains("cannot be empty"));
+
+            let valid = prepare_set(
+                Some("/tunnel/providers/cloudflare-named/cfConfigPath"),
+                Some(&json!("~/.cloudflared/config.yml")),
+                &ctx,
+            )
+            .expect("valid cloudflare-named cfConfigPath should succeed");
+            assert_eq!(valid.new_value, "~/.cloudflared/config.yml");
+        }
+
+        // 2. Non-cloudflare-named provider paths still accept ""
+        {
+            let ctx = test_ctx(&cfg, &pi, &path, &oauth);
+            for mode in ["cloudflare-quick", "openai", "custom"] {
+                let node_path = format!("/tunnel/providers/{mode}/cfConfigPath");
+                let cleared = prepare_set(Some(&node_path), Some(&json!("")), &ctx)
+                    .unwrap_or_else(|e| panic!("{node_path} should allow empty string: {e}"));
+                assert_eq!(cleared.new_value, "");
+            }
+        }
+
+        // 3. Active /tunnel/cfConfigPath (and legacy /security/cfConfigPath) enforces non-empty when tunnelMode == "cloudflare-named"
+        {
+            cfg["tunnelMode"] = json!("cloudflare-named");
+            let ctx = test_ctx(&cfg, &pi, &path, &oauth);
+            let active_get = execute_get(Some("/tunnel/cfConfigPath"), &ctx).expect("get active cfConfigPath");
+            assert_eq!(active_get["schema"]["minLength"], 1);
+
+            assert!(prepare_set(Some("/tunnel/cfConfigPath"), Some(&json!("")), &ctx).is_err());
+            assert!(prepare_set(Some("/tunnel/cfConfigPath"), Some(&json!("  \t ")), &ctx).is_err());
+            assert!(prepare_set(Some("/security/cfConfigPath"), Some(&json!("")), &ctx).is_err());
+
+            let valid = prepare_set(
+                Some("/tunnel/cfConfigPath"),
+                Some(&json!("/etc/cloudflared/config.yml")),
+                &ctx,
+            )
+            .expect("valid active cfConfigPath in cloudflare-named mode");
+            assert_eq!(valid.new_value, "/etc/cloudflared/config.yml");
+        }
+
+        // 4. Active /tunnel/cfConfigPath allows "" when active tunnelMode is non-cloudflare-named
+        for mode in ["cloudflare-quick", "openai", "custom"] {
+            cfg["tunnelMode"] = json!(mode);
+            let ctx = test_ctx(&cfg, &pi, &path, &oauth);
+            let cleared = prepare_set(Some("/tunnel/cfConfigPath"), Some(&json!("")), &ctx)
+                .unwrap_or_else(|e| panic!("/tunnel/cfConfigPath in {mode} should allow empty: {e}"));
+            assert_eq!(cleared.new_value, "");
+        }
+
+        // 5. /tunnel/providerConfigs enforces non-empty cfConfigPath for cloudflare-named only
+        {
+            let ctx = test_ctx(&cfg, &pi, &path, &oauth);
+            let err_pc_empty = prepare_set(
+                Some("/tunnel/providerConfigs"),
+                Some(&json!({
+                    "cloudflare-named": { "cfConfigPath": "" }
+                })),
+                &ctx,
+            )
+            .expect_err("providerConfigs cloudflare-named empty cfConfigPath must fail");
+            assert!(err_pc_empty.contains("cannot be empty"));
+
+            let err_pc_ws = prepare_set(
+                Some("/tunnel/providerConfigs"),
+                Some(&json!({
+                    "cloudflare-named": { "cfConfigPath": "   " }
+                })),
+                &ctx,
+            )
+            .expect_err("providerConfigs cloudflare-named whitespace cfConfigPath must fail");
+            assert!(err_pc_ws.contains("cannot be empty"));
+
+            let ok_pc = prepare_set(
+                Some("/tunnel/providerConfigs"),
+                Some(&json!({
+                    "cloudflare-named": { "cfConfigPath": "~/.cloudflared/config.yml" },
+                    "cloudflare-quick": { "cfConfigPath": "" },
+                    "openai": { "cfConfigPath": "" },
+                    "custom": { "cfConfigPath": "" }
+                })),
+                &ctx,
+            )
+            .expect("providerConfigs valid cloudflare-named + empty non-named should succeed");
+            assert_eq!(
+                ok_pc.new_value["cloudflare-named"]["cfConfigPath"],
+                "~/.cloudflared/config.yml"
+            );
+            assert_eq!(ok_pc.new_value["cloudflare-quick"]["cfConfigPath"], "");
+        }
     }
 }

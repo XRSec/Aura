@@ -120,6 +120,8 @@
     'Superseded by Pi tools': '已由 Pi 工具接管覆盖',
     'Direct in Hybrid': '混合直连',
     'Pi Binary Path': 'Pi 程序路径',
+    'Pi CLI Installation Guide': 'Pi CLI 安装指引',
+    'Requires Node.js >= 22.19 · npm / pnpm global install': '需 Node.js >= 22.19 · 支持 npm / pnpm 全局安装',
     'Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)': '自动检测（例如 ~/.nvm/versions/node/v20/bin/pi）',
     'Aura Core Tools': 'Aura 内置核心工具',
     'Pi Extensions & Tool Allowlist': 'Pi 扩展与工具白名单',
@@ -161,6 +163,10 @@
     'MCP Bind & Port': 'MCP 监听地址与端口',
     'Tunnel Binary': '隧道程序路径',
     'Cloudflare Config': 'Cloudflare 配置文件',
+    'Required': '必填',
+    'Required in Named Tunnel mode (config.yml).': 'Named Tunnel 模式下必填（config.yml）。',
+    'Please select or enter a Cloudflare config file path (config.yml).': '请填写或选择 Cloudflare 配置文件路径（config.yml）',
+    'Save your Cloudflare config path (config.yml) before connecting.': '请先保存 Cloudflare 配置文件路径（config.yml），再启动连接。',
     'Public Endpoint': '公网端点 URL',
     'OpenAI Tunnel ID': 'OpenAI 隧道 ID',
     'Tunnel API Key': '隧道 API Key',
@@ -899,7 +905,13 @@
       updateAdminPassHint();
       updateSecretToggleButtons();
       updateShellStatus(state.shellPolicy);
-      updateInstructionsToggleLabel();
+      syncDisclosureToggleLabels();
+      if (document.getElementById('pi-install-guide-body')?.classList.contains('is-open')) {
+        renderPiInstallGuide();
+      }
+      if (document.getElementById('cf-named-guide-body')?.classList.contains('is-open')) {
+        renderCloudflareNamedGuide();
+      }
       renderActiveLogStream();
       updateDirtyState();
       requestAnimationFrame(updateAllSliders);
@@ -1118,6 +1130,22 @@
     try {
       isCurrentlyRunning = await window.api.getServiceState();
     } catch (_) {}
+
+    if (!isCurrentlyRunning) {
+      const savedMode = savedSnapshot?.tunnelMode || state.tunnelMode;
+      const savedCfConfig = String(savedSnapshot?.cfConfigPath || '').trim();
+      if (savedMode === 'cloudflare-named' && !savedCfConfig) {
+        setWorkspace('tunnel');
+        const formCfConfig = String(document.getElementById('cf-config-path')?.value || '').trim();
+        const formMode = document.getElementById('tunnel-mode-select')?.value || savedMode;
+        const msgKey = (formMode === 'cloudflare-named' && formCfConfig)
+          ? 'Save your Cloudflare config path (config.yml) before connecting.'
+          : 'Please select or enter a Cloudflare config file path (config.yml).';
+        showToast(t(msgKey), 'warning', 4200);
+        document.getElementById('cf-config-path')?.focus();
+        return;
+      }
+    }
 
     state.transitionState = isCurrentlyRunning ? 'stopping' : 'connecting';
     renderBridgeState();
@@ -1528,12 +1556,16 @@
     const coreToggle = document.getElementById('default-capabilities-toggle');
     const panel = document.getElementById('default-tools-panel');
     const piRuntimeControls = document.getElementById('pi-runtime-controls');
+    const piInstallCard = document.getElementById('pi-install-guide-card');
     const piToolsPanel = document.getElementById('pi-tools-panel');
     if (piRuntimeControls) {
       piRuntimeControls.style.display = piEnabled ? 'flex' : 'none';
       if (piEnabled) {
         requestAnimationFrame(() => updateSlider(document.getElementById('codemode-segmented')));
       }
+    }
+    if (piInstallCard) {
+      piInstallCard.style.display = piEnabled ? '' : 'none';
     }
     if (piToolsPanel) {
       piToolsPanel.style.display = piEnabled ? '' : 'none';
@@ -2366,12 +2398,202 @@
     );
   }
 
-  function updateInstructionsToggleLabel() {
-    const body = document.getElementById('instructions-disclosure-body');
-    const label = document.getElementById('instructions-toggle-label');
-    if (body && label) {
-      label.textContent = t(body.classList.contains('is-open') ? 'Collapse' : 'Expand');
+  function updateDisclosureToggleLabel(btn, label) {
+    if (!btn || !label) return;
+    const expanded = btn.getAttribute('aria-expanded') === 'true';
+    const key = expanded ? 'Collapse' : 'Expand';
+    label.dataset.enText = key;
+    label.textContent = t(key);
+  }
+
+  function syncDisclosureToggleLabels() {
+    const pairs = [
+      ['pi-install-guide-btn', 'pi-install-guide-toggle-label'],
+      ['core-tools-disclosure-btn', 'core-tools-toggle-label'],
+      ['pi-tools-disclosure-btn', 'pi-tools-toggle-label'],
+      ['local-sandbox-disclosure-btn', 'local-sandbox-toggle-label'],
+      ['instructions-disclosure-btn', 'instructions-toggle-label'],
+      ['cf-named-guide-btn', 'cf-named-guide-toggle-label']
+    ];
+    for (const [btnId, labelId] of pairs) {
+      updateDisclosureToggleLabel(document.getElementById(btnId), document.getElementById(labelId));
     }
+  }
+
+  function updateInstructionsToggleLabel() {
+    syncDisclosureToggleLabels();
+  }
+
+  /**
+   * Render numbered step cards with copyable command blocks into a disclosure body.
+   */
+  function renderGuideSteps(container, steps) {
+    if (!container) return;
+    const zh = isZh();
+    container.textContent = '';
+    steps.forEach(step => {
+      const block = document.createElement('div');
+      block.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:8px;background:var(--bg-well);';
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;';
+      const titleEl = document.createElement('strong');
+      titleEl.style.cssText = 'font-size:12.5px;color:var(--text-primary);';
+      titleEl.textContent = step.title;
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-sm';
+      copyBtn.textContent = zh ? '复制' : 'Copy';
+      let resetTimer = null;
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(step.cmd);
+          if (resetTimer) clearTimeout(resetTimer);
+          copyBtn.textContent = t('Copied ✓');
+          copyBtn.classList.add('is-success');
+          resetTimer = setTimeout(() => {
+            copyBtn.textContent = isZh() ? '复制' : 'Copy';
+            copyBtn.classList.remove('is-success');
+            resetTimer = null;
+          }, 1400);
+        } catch {
+          showToast(t('Copy Failed'), 'error');
+        }
+      });
+      head.append(titleEl, copyBtn);
+
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'margin:0;padding:8px 10px;border-radius:6px;background:var(--bg-surface);border:1px solid var(--border-subtle);font-family:var(--font-mono);font-size:12px;line-height:1.5;overflow-x:auto;user-select:text;-webkit-user-select:text;color:var(--text-primary);';
+      pre.textContent = step.cmd;
+
+      const note = document.createElement('div');
+      note.className = 'pref-hint';
+      note.style.marginTop = '0';
+      note.textContent = step.note;
+
+      block.append(head, pre, note);
+      container.appendChild(block);
+    });
+  }
+
+  /**
+   * Render step-by-step Pi CLI installation guide into #pi-install-guide-body.
+   */
+  function renderPiInstallGuide() {
+    const body = document.getElementById('pi-install-guide-body');
+    if (!body) return;
+    const zh = isZh();
+    const verifyCmd = state.platform === 'windows' ? 'where pi' : 'which pi';
+    const steps = zh ? [
+      {
+        title: '1. 检查 Node.js 版本（需 >= 22.19）',
+        cmd: 'node -v',
+        note: '需 Node.js >= 22.19 才可运行 Pi 1.5+ 原生 Codemode。'
+      },
+      {
+        title: '2. 全局安装 Pi Coding Agent',
+        cmd: 'npm install -g @earendil-works/pi-coding-agent',
+        note: '也可使用 pnpm add -g @earendil-works/pi-coding-agent 进行全局安装。'
+      },
+      {
+        title: '3. 验证路径并在 Aura 中加载',
+        cmd: verifyCmd,
+        note: '安装完成后，上方「Pi 程序路径」留空即可自动检测（展开下方 Pi 工具列表并点击「重新加载」），或将命令输出路径粘贴到上方输入框。'
+      }
+    ] : [
+      {
+        title: '1. Check Node.js version (requires >= 22.19)',
+        cmd: 'node -v',
+        note: 'Node.js >= 22.19 is required to run Pi 1.5+ native Codemode.'
+      },
+      {
+        title: '2. Install Pi Coding Agent globally',
+        cmd: 'npm install -g @earendil-works/pi-coding-agent',
+        note: 'You can also install globally with pnpm add -g @earendil-works/pi-coding-agent.'
+      },
+      {
+        title: '3. Verify binary path and reload in Aura',
+        cmd: verifyCmd,
+        note: 'After installation, leave "Pi Binary Path" blank above for auto-detection (expand the Pi tools list below and click "Reload"), or paste the printed path into the input above.'
+      }
+    ];
+    renderGuideSteps(body, steps);
+  }
+
+  /**
+   * Render step-by-step Cloudflare Named Tunnel guide into #cf-named-guide-body.
+   */
+  function renderCloudflareNamedGuide() {
+    const cfGuideBody = document.getElementById('cf-named-guide-body');
+    if (!cfGuideBody) return;
+    const zh = isZh();
+    const isWin = state.platform === 'windows';
+    const cfDir = isWin ? '%USERPROFILE%\\.cloudflared\\' : '~/.cloudflared/';
+    const credExample = isWin
+      ? 'C:\\Users\\<YOUR-USER>\\.cloudflared\\<TUNNEL-ID>.json'
+      : (state.platform === 'linux'
+        ? '/home/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json'
+        : '/Users/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json');
+    const rawUrl = (document.getElementById('mcp-url')?.value || savedSnapshot?.mcpUrl || '').trim();
+    let host = 'mcp.yourdomain.com';
+    try {
+      if (rawUrl) host = new URL(rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`).hostname || host;
+    } catch {}
+    const port = (document.getElementById('listen-port')?.value || savedSnapshot?.listenPort || '3000').trim() || '3000';
+    const configYaml = [
+      'tunnel: <TUNNEL-ID>',
+      `credentials-file: ${credExample}`,
+      'protocol: http2',
+      '',
+      'ingress:',
+      `  - hostname: ${host}`,
+      `    service: http://127.0.0.1:${port}`,
+      '  - service: http_status:404'
+    ].join('\n');
+
+    const steps = zh ? [
+      {
+        title: '1. 登录 Cloudflare 账号（会打开浏览器授权域名）',
+        cmd: 'cloudflared tunnel login',
+        note: `授权后会在 ${cfDir} 生成 cert.pem。`
+      },
+      {
+        title: '2. 创建 Named Tunnel（获取 Tunnel ID 与 JSON 凭据）',
+        cmd: 'cloudflared tunnel create aura',
+        note: `终端会输出 Tunnel ID（UUID）并自动生成 ${cfDir}<TUNNEL-ID>.json 凭据文件。`
+      },
+      {
+        title: `3. 手动创建或编辑 ${cfDir}config.yml`,
+        cmd: configYaml,
+        note: 'config.yml 不会自动生成。请将 <TUNNEL-ID> 与 credentials-file 路径替换为第 2 步输出的实际绝对路径与 UUID，保存后必须在上方「Cloudflare 配置文件」中填写或选择该文件（必填）。建议保留 protocol: http2（Aura 启动时也会默认附加 --protocol http2），避免代理/TUN 或防火墙拦截 UDP QUIC 导致连接超时。'
+      },
+      {
+        title: '4. 绑定域名 DNS（CNAME 指向 Tunnel）',
+        cmd: `cloudflared tunnel route dns aura ${host}`,
+        note: `也可在 Cloudflare 后台 DNS 手动添加 CNAME 记录（名称填子域名，目标填 <TUNNEL-ID>.cfargotunnel.com，并开启橙云 Proxied）。`
+      }
+    ] : [
+      {
+        title: '1. Authenticate cloudflared with your Cloudflare account',
+        cmd: 'cloudflared tunnel login',
+        note: `Authorizes your domain in the browser and writes ${cfDir}cert.pem.`
+      },
+      {
+        title: '2. Create a Named Tunnel (generates Tunnel ID + credentials JSON)',
+        cmd: 'cloudflared tunnel create aura',
+        note: `Prints the Tunnel ID (UUID) and writes ${cfDir}<TUNNEL-ID>.json.`
+      },
+      {
+        title: `3. Manually create or edit ${cfDir}config.yml`,
+        cmd: configYaml,
+        note: 'config.yml is not created automatically. Replace <TUNNEL-ID> and credentials-file with the absolute path & UUID from Step 2, then enter or select it above (required). Keep protocol: http2 (Aura also passes --protocol http2 by default) to avoid QUIC/UDP timeouts behind proxies, TUN adapters, or firewalls.'
+      },
+      {
+        title: '4. Bind your domain DNS (CNAME to Tunnel)',
+        cmd: `cloudflared tunnel route dns aura ${host}`,
+        note: 'Or add a Proxied CNAME record in Cloudflare DNS pointing to <TUNNEL-ID>.cfargotunnel.com.'
+      }
+    ];
+    renderGuideSteps(cfGuideBody, steps);
   }
 
   /* =====================================================================
@@ -2878,6 +3100,10 @@
 
     if (urlInput) {
       urlInput.readOnly = mode === 'cloudflare-quick';
+    }
+    const cfConfigInput = document.getElementById('cf-config-path');
+    if (cfConfigInput) {
+      cfConfigInput.setAttribute('aria-required', String(mode === 'cloudflare-named'));
     }
     updateDynamicPlaceholders();
     if (cfArrow && mode !== 'cloudflare-named') {
@@ -4160,6 +4386,12 @@
         document.getElementById('listen-port')?.focus();
         return;
       }
+      if (cur.tunnelMode === 'cloudflare-named' && !String(cur.cfConfigPath || '').trim()) {
+        setWorkspace('tunnel');
+        showToast(t('Please select or enter a Cloudflare config file path (config.yml).'), 'warning');
+        document.getElementById('cf-config-path')?.focus();
+        return;
+      }
       if (cur.tunnelMode === 'custom') {
         const sslCheck = await validateCustomSslInputs();
         if (!sslCheck.valid) {
@@ -4420,127 +4652,38 @@
       oauthDiscBtn.setAttribute('aria-expanded', String(!!open));
     });
 
-    // Cloudflare Named Tunnel setup guide disclosure
-    const cfGuideBtn = document.getElementById('cf-named-guide-btn');
-    const cfGuideBody = document.getElementById('cf-named-guide-body');
-    const cfGuideLabel = document.getElementById('cf-named-guide-toggle-label');
-    function renderCloudflareNamedGuide() {
-      if (!cfGuideBody) return;
-      const zh = isZh();
-      const isWin = state.platform === 'windows';
-      const cfDir = isWin ? '%USERPROFILE%\\.cloudflared\\' : '~/.cloudflared/';
-      const credExample = isWin
-        ? 'C:\\Users\\<YOUR-USER>\\.cloudflared\\<TUNNEL-ID>.json'
-        : (state.platform === 'linux'
-          ? '/home/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json'
-          : '/Users/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json');
-      const rawUrl = (document.getElementById('mcp-url')?.value || savedSnapshot?.mcpUrl || '').trim();
-      let host = 'mcp.yourdomain.com';
-      try {
-        if (rawUrl) host = new URL(rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`).hostname || host;
-      } catch {}
-      const port = (document.getElementById('listen-port')?.value || savedSnapshot?.listenPort || '3000').trim() || '3000';
-      const configYaml = [
-        'tunnel: <TUNNEL-ID>',
-        `credentials-file: ${credExample}`,
-        'protocol: http2',
-        '',
-        'ingress:',
-        `  - hostname: ${host}`,
-        `    service: http://127.0.0.1:${port}`,
-        '  - service: http_status:404'
-      ].join('\n');
+    function bindDisclosureToggle(btnId, bodyId, labelId, { onToggle, ignoreSelector } = {}) {
+      const btn = document.getElementById(btnId);
+      const body = document.getElementById(bodyId);
+      const label = labelId ? document.getElementById(labelId) : null;
+      if (!btn || !body) return;
 
-      const steps = zh ? [
-        {
-          title: '1. 登录 Cloudflare 账号（会打开浏览器授权域名）',
-          cmd: 'cloudflared tunnel login',
-          note: `授权后会在 ${cfDir} 生成 cert.pem。`
-        },
-        {
-          title: '2. 创建 Named Tunnel（获取 Tunnel ID 与 JSON 凭据）',
-          cmd: 'cloudflared tunnel create aura',
-          note: `终端会输出 Tunnel ID（UUID）并自动生成 ${cfDir}<TUNNEL-ID>.json 凭据文件。`
-        },
-        {
-          title: `3. 手动创建或编辑 ${cfDir}config.yml`,
-          cmd: configYaml,
-          note: 'config.yml 不会自动生成。请将 <TUNNEL-ID> 与 credentials-file 路径替换为第 2 步输出的实际绝对路径与 UUID，保存后在上方「Cloudflare 配置」中选择该文件。建议保留 protocol: http2（Aura 启动时也会默认附加 --protocol http2），避免代理/TUN 或防火墙拦截 UDP QUIC 导致连接超时。'
-        },
-        {
-          title: '4. 绑定域名 DNS（CNAME 指向 Tunnel）',
-          cmd: `cloudflared tunnel route dns aura ${host}`,
-          note: `也可在 Cloudflare 后台 DNS 手动添加 CNAME 记录（名称填子域名，目标填 <TUNNEL-ID>.cfargotunnel.com，并开启橙云 Proxied）。`
-        }
-      ] : [
-        {
-          title: '1. Authenticate cloudflared with your Cloudflare account',
-          cmd: 'cloudflared tunnel login',
-          note: `Authorizes your domain in the browser and writes ${cfDir}cert.pem.`
-        },
-        {
-          title: '2. Create a Named Tunnel (generates Tunnel ID + credentials JSON)',
-          cmd: 'cloudflared tunnel create aura',
-          note: `Prints the Tunnel ID (UUID) and writes ${cfDir}<TUNNEL-ID>.json.`
-        },
-        {
-          title: `3. Manually create or edit ${cfDir}config.yml`,
-          cmd: configYaml,
-          note: 'config.yml is not created automatically. Replace <TUNNEL-ID> and credentials-file with the absolute path & UUID from Step 2, then select it above. Keep protocol: http2 (Aura also passes --protocol http2 by default) to avoid QUIC/UDP timeouts behind proxies, TUN adapters, or firewalls.'
-        },
-        {
-          title: '4. Bind your domain DNS (CNAME to Tunnel)',
-          cmd: `cloudflared tunnel route dns aura ${host}`,
-          note: 'Or add a Proxied CNAME record in Cloudflare DNS pointing to <TUNNEL-ID>.cfargotunnel.com.'
-        }
-      ];
+      const toggle = e => {
+        if (ignoreSelector && e?.target?.closest?.(ignoreSelector)) return;
+        const next = body.classList.toggle('is-open');
+        btn.setAttribute('aria-expanded', String(!!next));
+        if (label) updateDisclosureToggleLabel(btn, label);
+        if (typeof onToggle === 'function') onToggle(!!next);
+      };
 
-      cfGuideBody.textContent = '';
-      steps.forEach(step => {
-        const block = document.createElement('div');
-        block.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:8px;background:var(--bg-well);';
-        const head = document.createElement('div');
-        head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;';
-        const titleEl = document.createElement('strong');
-        titleEl.style.cssText = 'font-size:12.5px;color:var(--text-primary);';
-        titleEl.textContent = step.title;
-        const copyBtn = document.createElement('button');
-        copyBtn.type = 'button';
-        copyBtn.className = 'btn btn-sm';
-        copyBtn.textContent = zh ? '复制' : 'Copy';
-        copyBtn.addEventListener('click', async () => {
-          try {
-            await navigator.clipboard.writeText(step.cmd);
-            copyBtn.textContent = t('Copied ✓');
-            copyBtn.classList.add('is-success');
-            setTimeout(() => {
-              copyBtn.textContent = isZh() ? '复制' : 'Copy';
-              copyBtn.classList.remove('is-success');
-            }, 1400);
-          } catch {
-            showToast(t('Copy Failed'), 'error');
+      btn.addEventListener('click', toggle);
+      if (btn.tagName !== 'BUTTON') {
+        btn.addEventListener('keydown', e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            if (ignoreSelector && e.target?.closest?.(ignoreSelector)) return;
+            e.preventDefault();
+            toggle(e);
           }
         });
-        head.append(titleEl, copyBtn);
-
-        const pre = document.createElement('pre');
-        pre.style.cssText = 'margin:0;padding:8px 10px;border-radius:6px;background:var(--bg-surface);border:1px solid var(--border-subtle);font-family:var(--font-mono);font-size:12px;line-height:1.5;overflow-x:auto;user-select:text;-webkit-user-select:text;color:var(--text-primary);';
-        pre.textContent = step.cmd;
-
-        const note = document.createElement('div');
-        note.className = 'pref-hint';
-        note.style.marginTop = '0';
-        note.textContent = step.note;
-
-        block.append(head, pre, note);
-        cfGuideBody.appendChild(block);
-      });
+      }
     }
-    cfGuideBtn?.addEventListener('click', () => {
-      const open = cfGuideBody?.classList.toggle('is-open');
-      cfGuideBtn.setAttribute('aria-expanded', String(!!open));
-      if (cfGuideLabel) cfGuideLabel.textContent = t(open ? 'Collapse' : 'Expand');
-      if (open) renderCloudflareNamedGuide();
+
+    // Cloudflare Named Tunnel setup guide disclosure
+    const cfGuideBody = document.getElementById('cf-named-guide-body');
+    bindDisclosureToggle('cf-named-guide-btn', 'cf-named-guide-body', 'cf-named-guide-toggle-label', {
+      onToggle: open => {
+        if (open) renderCloudflareNamedGuide();
+      }
     });
     document.getElementById('mcp-url')?.addEventListener('input', () => {
       if (cfGuideBody?.classList.contains('is-open')) renderCloudflareNamedGuide();
@@ -4657,7 +4800,8 @@
       updateDirtyState();
     });
 
-    document.getElementById('default-capabilities-toggle')?.addEventListener('click', () => {
+    document.getElementById('default-capabilities-toggle')?.addEventListener('click', e => {
+      e.stopPropagation();
       const next = !isSwitchChecked('default-capabilities-toggle');
       setSwitchChecked('default-capabilities-toggle', next);
       const panel = document.getElementById('default-tools-panel');
@@ -4666,6 +4810,21 @@
       renderCodemodeMeter();
       renderConnectWorkspace();
       updateDirtyState();
+    });
+
+    bindDisclosureToggle('pi-install-guide-btn', 'pi-install-guide-body', 'pi-install-guide-toggle-label', {
+      onToggle: open => {
+        if (open) renderPiInstallGuide();
+      }
+    });
+    bindDisclosureToggle('core-tools-disclosure-btn', 'core-tools-disclosure-body', 'core-tools-toggle-label', {
+      ignoreSelector: '#default-capabilities-toggle'
+    });
+    bindDisclosureToggle('pi-tools-disclosure-btn', 'pi-tools-disclosure-body', 'pi-tools-toggle-label');
+    bindDisclosureToggle('local-sandbox-disclosure-btn', 'local-sandbox-disclosure-body', 'local-sandbox-toggle-label', {
+      onToggle: open => {
+        if (open) requestAnimationFrame(updateAllSliders);
+      }
     });
 
     document.getElementById('pi-binary-path')?.addEventListener('input', scheduleUpdateDirtyState);
@@ -4695,13 +4854,7 @@
       updateDirtyState();
     });
 
-    const instrBtn = document.getElementById('instructions-disclosure-btn');
-    const instrBody = document.getElementById('instructions-disclosure-body');
-    instrBtn?.addEventListener('click', () => {
-      const open = instrBody?.classList.toggle('is-open');
-      instrBtn.setAttribute('aria-expanded', String(!!open));
-      updateInstructionsToggleLabel();
-    });
+    bindDisclosureToggle('instructions-disclosure-btn', 'instructions-disclosure-body', 'instructions-toggle-label');
     document.getElementById('mcp-instructions')?.addEventListener('input', scheduleUpdateDirtyState);
     document.getElementById('reset-mcp-instructions-btn')?.addEventListener('click', () => {
       const instr = document.getElementById('mcp-instructions');
@@ -5023,6 +5176,9 @@
         if (osName && osName !== state.platform) {
           applyPlatformClass(osName);
           updateDynamicPlaceholders();
+          if (document.getElementById('pi-install-guide-body')?.classList.contains('is-open')) {
+            renderPiInstallGuide();
+          }
           if (document.getElementById('cf-named-guide-body')?.classList.contains('is-open')) {
             renderCloudflareNamedGuide();
           }

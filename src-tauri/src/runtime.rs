@@ -4458,35 +4458,59 @@ fn local_origin_host(host: &str) -> &str {
     }
 }
 
-fn apply_cloudflare_ingress_override(effective: &Value) -> Result<(), String> {
+fn apply_cloudflare_ingress_override(effective: &Value) -> Result<Option<String>, String> {
     let config_path = effective
         .get("cfConfigPath")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let mcp_url = effective
-        .get("mcpUrl")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if config_path.trim().is_empty() || mcp_url.trim().is_empty() {
-        return Ok(());
-    }
-    let hostname = Url::parse(mcp_url)
-        .ok()
-        .and_then(|url| url.host_str().map(ToOwned::to_owned))
-        .unwrap_or_default();
-    if hostname.is_empty() || hostname == "mcp.yourdomain.com" {
-        return Ok(());
+        .unwrap_or_default()
+        .trim();
+    if config_path.is_empty() {
+        return Err(
+            "Cloudflare Config Path cannot be empty in cloudflare-named mode. Select your cloudflared config.yml in Network & Tunnel."
+                .to_string(),
+        );
     }
     let path = platform::expand_home(config_path);
-    let source = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    let mut yaml: serde_yaml::Value =
-        serde_yaml::from_str(&source).map_err(|error| error.to_string())?;
+    let source = fs::read_to_string(&path)
+        .map_err(|error| format!("Failed to read Cloudflare config '{}': {error}", path.display()))?;
+    let mut yaml: serde_yaml::Value = serde_yaml::from_str(&source)
+        .map_err(|error| format!("Failed to parse Cloudflare config '{}': {error}", path.display()))?;
     let Some(ingress) = yaml
         .get_mut("ingress")
         .and_then(serde_yaml::Value::as_sequence_mut)
     else {
-        return Err("Cloudflare config has no valid ingress rules.".into());
+        return Err(format!(
+            "Cloudflare config '{}' has no valid ingress rules.",
+            path.display()
+        ));
     };
+
+    let mcp_url = effective
+        .get("mcpUrl")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if mcp_url.is_empty() {
+        return Ok(Some(
+            "MCP Endpoint URL is empty; skipped Cloudflare ingress port sync.".to_string(),
+        ));
+    }
+    let normalized = if !mcp_url.contains("://") {
+        format!("https://{mcp_url}")
+    } else {
+        mcp_url.to_string()
+    };
+    let hostname = Url::parse(&normalized)
+        .ok()
+        .and_then(|url| url.host_str().map(ToOwned::to_owned))
+        .unwrap_or_default();
+    if hostname.is_empty() || hostname.eq_ignore_ascii_case("mcp.yourdomain.com") {
+        return Ok(Some(format!(
+            "MCP Endpoint URL '{}' has no custom hostname; skipped Cloudflare ingress port sync.",
+            mcp_url
+        )));
+    }
+
     let host = effective
         .get("listenHost")
         .and_then(Value::as_str)
@@ -4496,34 +4520,79 @@ fn apply_cloudflare_ingress_override(effective: &Value) -> Result<(), String> {
         .and_then(Value::as_u64)
         .unwrap_or(3000);
     let service = format!("http://{}:{port}", local_origin_host(host));
+    let mut matched = false;
     let mut changed = false;
     for rule in ingress {
         let Some(map) = rule.as_mapping_mut() else {
             continue;
         };
         let key = serde_yaml::Value::String("hostname".into());
-        if map.get(&key).and_then(serde_yaml::Value::as_str) != Some(hostname.as_str()) {
+        let Some(rule_host) = map.get(&key).and_then(serde_yaml::Value::as_str) else {
+            continue;
+        };
+        if !rule_host.trim().eq_ignore_ascii_case(&hostname) {
             continue;
         }
+        matched = true;
         let service_key = serde_yaml::Value::String("service".into());
         if map.get(&service_key).and_then(serde_yaml::Value::as_str) != Some(service.as_str()) {
             map.insert(service_key, serde_yaml::Value::String(service.clone()));
             changed = true;
         }
-        break;
+    }
+    if !matched {
+        return Ok(Some(format!(
+            "No matching ingress rule for hostname '{}' found in '{}'; local port override was not applied.",
+            hostname,
+            path.display()
+        )));
     }
     if changed {
         let backup = PathBuf::from(format!("{}.aura-backup", path.display()));
         if !backup.exists() {
             let _ = fs::copy(&path, &backup);
         }
-        fs::write(
-            &path,
-            serde_yaml::to_string(&yaml).map_err(|error| error.to_string())?,
-        )
-        .map_err(|error| error.to_string())?;
+        let serialized = serde_yaml::to_string(&yaml).map_err(|error| {
+            format!(
+                "Failed to serialize Cloudflare config '{}': {error}",
+                path.display()
+            )
+        })?;
+        fs::write(&path, serialized).map_err(|error| {
+            format!(
+                "Failed to write Cloudflare config '{}': {error}",
+                path.display()
+            )
+        })?;
     }
-    Ok(())
+    Ok(None)
+}
+
+fn prepare_cloudflare_named_tunnel(effective: &Value) -> Result<(Vec<String>, Option<String>), String> {
+    let config_path = effective
+        .get("cfConfigPath")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if config_path.is_empty() {
+        return Err(
+            "Cloudflare Config Path cannot be empty in cloudflare-named mode. Select your cloudflared config.yml in Network & Tunnel."
+                .to_string(),
+        );
+    }
+    let warning = apply_cloudflare_ingress_override(effective)?;
+    let expanded_cf = platform::expand_home(config_path);
+    Ok((
+        vec![
+            "tunnel".to_string(),
+            "--protocol".to_string(),
+            "http2".to_string(),
+            "--config".to_string(),
+            expanded_cf.to_string_lossy().to_string(),
+            "run".to_string(),
+        ],
+        warning,
+    ))
 }
 
 fn tunnel_line_is_ready(mode: &str, line: &str) -> bool {
@@ -4797,23 +4866,11 @@ async fn start_tunnel(
 
     match mode {
         "cloudflare-named" => {
-            if let Err(error) = apply_cloudflare_ingress_override(effective) {
-                emit_tunnel(
-                    app,
-                    "warn",
-                    &format!("Cloudflare ingress update skipped: {error}"),
-                );
+            let (named_args, warning) = prepare_cloudflare_named_tunnel(effective)?;
+            if let Some(warn_msg) = warning {
+                emit_tunnel(app, "warn", &warn_msg);
             }
-            command.args(["tunnel", "--protocol", "http2"]);
-            let config_path = effective
-                .get("cfConfigPath")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !config_path.trim().is_empty() {
-                let expanded_cf = platform::expand_home(config_path.trim());
-                command.arg("--config").arg(expanded_cf);
-            }
-            command.arg("run");
+            command.args(named_args);
         }
         "cloudflare-quick" => {
             #[cfg(unix)]
@@ -6996,6 +7053,193 @@ export async function createAgentSession(options = {}) {
         cancel.cancel();
         let _ = handle.await;
         let _ = fs::remove_dir_all(temp_root);
+    }
+
+    #[test]
+    fn cloudflare_ingress_override_rejects_empty_and_whitespace_cf_config_path() {
+        for empty_path in ["", "   \t\n "] {
+            let effective = json!({
+                "cfConfigPath": empty_path,
+                "mcpUrl": "https://mcp.example.com/abc/mcp",
+                "listenHost": "127.0.0.1",
+                "listenPort": 4123,
+            });
+            let err = apply_cloudflare_ingress_override(&effective)
+                .expect_err("empty cfConfigPath must be rejected");
+            assert!(
+                err.contains("cannot be empty"),
+                "unexpected error message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn cloudflare_ingress_override_prepends_https_matches_case_insensitively_and_writes_backup() {
+        let dir = std::env::temp_dir().join(format!("aura-cf-override-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.yml");
+        let original = "\
+tunnel: test-tunnel
+ingress:
+  - hostname: MCP.Example.COM
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+";
+        fs::write(&cfg_path, original).expect("write test config.yml");
+
+        let effective = json!({
+            "cfConfigPath": cfg_path.to_string_lossy().to_string(),
+            "mcpUrl": "mcp.example.com/deadbeef/mcp",
+            "listenHost": "0.0.0.0",
+            "listenPort": 4567,
+        });
+        let warning = apply_cloudflare_ingress_override(&effective)
+            .expect("override should succeed");
+        assert!(warning.is_none(), "expected Ok(None), got {warning:?}");
+
+        let updated = fs::read_to_string(&cfg_path).expect("read updated config.yml");
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&updated).expect("parse updated YAML");
+        let ingress = parsed["ingress"].as_sequence().expect("ingress sequence");
+        assert_eq!(
+            ingress[0]["service"].as_str(),
+            Some("http://127.0.0.1:4567")
+        );
+
+        let backup_path = PathBuf::from(format!("{}.aura-backup", cfg_path.display()));
+        assert!(backup_path.exists(), "expected .aura-backup to be created");
+        assert_eq!(
+            fs::read_to_string(&backup_path).expect("read backup"),
+            original
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloudflare_ingress_override_warns_when_hostname_rule_missing() {
+        let dir = std::env::temp_dir().join(format!("aura-cf-warn-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.yml");
+        fs::write(
+            &cfg_path,
+            "\
+tunnel: test-tunnel
+ingress:
+  - hostname: other.example.com
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+",
+        )
+        .expect("write test config.yml");
+
+        let effective = json!({
+            "cfConfigPath": cfg_path.to_string_lossy().to_string(),
+            "mcpUrl": "https://mcp.example.com/abc/mcp",
+            "listenHost": "127.0.0.1",
+            "listenPort": 4567,
+        });
+        let warning = apply_cloudflare_ingress_override(&effective)
+            .expect("missing hostname rule should warn rather than fail");
+        let warn_msg = warning.expect("expected non-fatal warning");
+        assert!(
+            warn_msg.contains("No matching ingress rule") && warn_msg.contains("mcp.example.com"),
+            "unexpected warning: {warn_msg}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloudflare_ingress_override_rejects_missing_file_and_invalid_yaml() {
+        let dir = std::env::temp_dir().join(format!("aura-cf-err-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let missing_path = dir.join("does-not-exist.yml");
+
+        let missing_err = apply_cloudflare_ingress_override(&json!({
+            "cfConfigPath": missing_path.to_string_lossy().to_string(),
+            "mcpUrl": "https://mcp.example.com/mcp",
+        }))
+        .expect_err("missing config file must return Err");
+        assert!(
+            missing_err.contains("Failed to read Cloudflare config"),
+            "unexpected error: {missing_err}"
+        );
+
+        let invalid_path = dir.join("invalid.yml");
+        fs::write(&invalid_path, "ingress: [unclosed").expect("write invalid yaml");
+        let yaml_err = apply_cloudflare_ingress_override(&json!({
+            "cfConfigPath": invalid_path.to_string_lossy().to_string(),
+            "mcpUrl": "https://mcp.example.com/mcp",
+        }))
+        .expect_err("invalid YAML must return Err");
+        assert!(
+            yaml_err.contains("Failed to parse Cloudflare config"),
+            "unexpected error: {yaml_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_cloudflare_named_tunnel_enforces_config_path_and_surfaces_errors_and_warnings() {
+        // 1. Empty cfConfigPath is rejected
+        let empty_err = prepare_cloudflare_named_tunnel(&json!({
+            "tunnelMode": "cloudflare-named",
+            "cfConfigPath": "   ",
+            "mcpUrl": "https://mcp.example.com/mcp",
+        }))
+        .expect_err("empty cfConfigPath must fail preflight");
+        assert!(empty_err.contains("cannot be empty"));
+
+        // 2. Fatal apply_cloudflare_ingress_override error (missing file) is propagated, never swallowed
+        let dir = std::env::temp_dir().join(format!("aura-cf-preflight-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let missing_path = dir.join("missing.yml");
+        let missing_err = prepare_cloudflare_named_tunnel(&json!({
+            "tunnelMode": "cloudflare-named",
+            "cfConfigPath": missing_path.to_string_lossy().to_string(),
+            "mcpUrl": "https://mcp.example.com/mcp",
+        }))
+        .expect_err("missing config file must abort startup");
+        assert!(missing_err.contains("Failed to read Cloudflare config"));
+
+        // 3. Valid config builds --config args and surfaces hostname-mismatch warning
+        let cfg_path = dir.join("config.yml");
+        fs::write(
+            &cfg_path,
+            "\
+tunnel: test-tunnel
+ingress:
+  - hostname: another.example.com
+    service: http://127.0.0.1:3000
+  - service: http_status:404
+",
+        )
+        .expect("write config.yml");
+        let (args, warning) = prepare_cloudflare_named_tunnel(&json!({
+            "tunnelMode": "cloudflare-named",
+            "cfConfigPath": format!("  {}  ", cfg_path.display()),
+            "mcpUrl": "https://mcp.example.com/mcp",
+            "listenHost": "127.0.0.1",
+            "listenPort": 4000,
+        }))
+        .expect("valid config should prepare tunnel args");
+        assert_eq!(
+            args,
+            vec![
+                "tunnel",
+                "--protocol",
+                "http2",
+                "--config",
+                &cfg_path.to_string_lossy(),
+                "run",
+            ]
+        );
+        let warn_msg = warning.expect("expected hostname-mismatch warning");
+        assert!(warn_msg.contains("No matching ingress rule"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
