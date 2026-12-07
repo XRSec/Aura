@@ -4,6 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Aura — Local MCP Bridge</title>
+  <script>
+    (function () {
+      var raw = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '').toLowerCase();
+      var cls = raw.indexOf('win') !== -1 ? 'is-windows' : (raw.indexOf('mac') !== -1 || raw.indexOf('darwin') !== -1 ? 'is-macos' : 'is-linux');
+      document.documentElement.classList.add(cls);
+    })();
+  </script>
   <style>
     /* =====================================================================
        AURA OPEN-CLAUDE-UI (CDS) DESIGN TOKENS
@@ -181,14 +188,20 @@
       overflow: hidden;
     }
 
-    /* Reserves top-left padding for native macOS traffic lights */
+    /* Native titlebar layout by default (Windows/Linux); macOS Overlay traffic-light inset is scoped to :root.is-macos */
     .sidebar-traffic-bar {
       display: flex;
       align-items: center;
       justify-content: flex-end;
+      height: 30px;
+      padding: 0 14px;
+      flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+
+    :root.is-macos .sidebar-traffic-bar {
       height: 40px;
       padding: 0 14px 0 76px;
-      flex-shrink: 0;
       -webkit-app-region: drag;
     }
 
@@ -206,6 +219,9 @@
       gap: 10px;
       padding: 2px 14px 12px;
       flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+    :root.is-macos .sidebar-brand {
       -webkit-app-region: drag;
     }
     .brand-mark {
@@ -451,6 +467,9 @@
       justify-content: space-between;
       gap: 12px;
       flex-shrink: 0;
+      -webkit-app-region: no-drag;
+    }
+    :root.is-macos .workspace-topbar {
       -webkit-app-region: drag;
     }
     .workspace-title-group {
@@ -2336,7 +2355,7 @@
 
               <div class="pref-row" style="padding: 9px 0 0; border-top: 1px solid var(--border-subtle); border-bottom: 0;">
                 <div class="pref-label" style="font-size:12.5px;" data-i18n="Pi Binary Path">Pi Binary Path</div>
-                <input type="text" class="field-input is-mono" id="pi-binary-path" placeholder="Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)" spellcheck="false" aria-label="Pi binary file path" />
+                <input type="text" class="field-input is-mono" id="pi-binary-path" data-dynamic-placeholder="true" placeholder="Auto detect (e.g. ~/.nvm/versions/node/v20/bin/pi)" spellcheck="false" aria-label="Pi binary file path" />
               </div>
             </div>
           </div>
@@ -2381,7 +2400,7 @@
             <div class="surface-group">
               <div class="pref-row">
                 <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
-                <input type="text" class="field-input is-mono" id="fs-root" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
+                <input type="text" class="field-input is-mono" id="fs-root" data-dynamic-placeholder="true" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
               </div>
               <div class="pref-row">
                 <div>
@@ -2401,11 +2420,11 @@
               </div>
               <div class="pref-row" id="row-shell-allow" style="display:none;">
                 <div class="pref-label" data-i18n="Allowed Commands">Allowed Commands</div>
-                <input type="text" class="field-input is-mono" id="shell-allow" placeholder="e.g. ls, git, npm" spellcheck="false" />
+                <input type="text" class="field-input is-mono" id="shell-allow" data-dynamic-placeholder="true" placeholder="e.g. ls, git, npm" spellcheck="false" />
               </div>
               <div class="pref-row" id="row-shell-deny" style="display:none;">
                 <div class="pref-label" data-i18n="Blocked Commands">Blocked Commands</div>
-                <input type="text" class="field-input is-mono" id="shell-deny" placeholder="e.g. rm, mkfs" spellcheck="false" />
+                <input type="text" class="field-input is-mono" id="shell-deny" data-dynamic-placeholder="true" placeholder="e.g. rm, mkfs" spellcheck="false" />
               </div>
             </div>
           </div>
@@ -2477,7 +2496,7 @@
                 <div class="pref-label" data-i18n="Cloudflare Config">Cloudflare Config</div>
                 <div class="field-inline">
                   <div class="input-combobox" id="cf-config-combobox-wrapper">
-                    <input type="text" class="field-input is-mono" id="cf-config-path" placeholder="~/.cloudflared/config.yml" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-config-dropdown-menu" aria-expanded="false" aria-label="Cloudflare config file path" />
+                    <input type="text" class="field-input is-mono" id="cf-config-path" data-dynamic-placeholder="true" placeholder="~/.cloudflared/config.yml" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-config-dropdown-menu" aria-expanded="false" aria-label="Cloudflare config file path" />
                     <button type="button" class="combobox-arrow-btn" id="cf-config-arrow" title="Choose from detected cloudflared config files" aria-label="Choose detected Cloudflare config file" aria-controls="cf-config-dropdown-menu" aria-expanded="false">
                       <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
                     </button>
@@ -2501,7 +2520,7 @@
                 <div class="pref-label" data-i18n="SSL Certificate">SSL Certificate</div>
                 <div class="field-inline">
                   <div class="input-combobox" id="custom-ssl-cert-combobox-wrapper">
-                    <input type="text" class="field-input is-mono" id="custom-ssl-cert-path" placeholder="~/.acme.sh/domain_ecc/fullchain.cer" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false" aria-label="SSL Certificate path" />
+                    <input type="text" class="field-input is-mono" id="custom-ssl-cert-path" data-dynamic-placeholder="true" placeholder="~/.acme.sh/domain_ecc/fullchain.cer" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false" aria-label="SSL Certificate path" />
                     <button type="button" class="combobox-arrow-btn" id="custom-ssl-cert-arrow" title="Choose from detected acme.sh certificates" aria-label="Choose detected SSL certificate" aria-controls="custom-ssl-cert-dropdown-menu" aria-expanded="false">
                       <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
                     </button>
@@ -2514,7 +2533,7 @@
                 <div class="pref-label" data-i18n="SSL Private Key">SSL Private Key</div>
                 <div>
                   <div class="field-inline">
-                    <input type="text" class="field-input is-mono" id="custom-ssl-key-path" placeholder="~/.acme.sh/domain_ecc/domain.key" spellcheck="false" aria-label="SSL Private Key path" />
+                    <input type="text" class="field-input is-mono" id="custom-ssl-key-path" data-dynamic-placeholder="true" placeholder="~/.acme.sh/domain_ecc/domain.key" spellcheck="false" aria-label="SSL Private Key path" />
                     <button type="button" class="btn btn-sm" id="custom-ssl-key-browse-btn" data-i18n="Browse…">Browse…</button>
                   </div>
                   <div class="pref-hint" id="ssl-validation-status"></div>
@@ -2692,6 +2711,7 @@
   </div>
 
   <script src="tauri-shim.js"></script>
-  <script src="renderer.js"></script>
+  <script src="./path-utils.js"></script>
+  <script src="./renderer.js"></script>
 </body>
 </html>

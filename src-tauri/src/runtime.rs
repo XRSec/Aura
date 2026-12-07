@@ -1,4 +1,4 @@
-use crate::{config, pi::PiBridge, security, skills};
+use crate::{config, config_tree, pi::PiBridge, platform, security, skills};
 use axum::{
     extract::{Form, Json, Query, State},
     http::{
@@ -44,7 +44,7 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    process::{Child, Command},
+    process::Child,
     sync::{mpsc, Mutex, RwLock},
     task::JoinHandle,
 };
@@ -72,21 +72,6 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn expand_home(value: &str) -> PathBuf {
-    let value = value.trim();
-    if value.is_empty() || value == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = value.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(value)
-}
-
 fn configured_environment_path(config: &Value) -> Option<&str> {
     config
         .get("environmentPath")
@@ -106,7 +91,7 @@ async fn detect_user_environment_path() -> Result<String, String> {
                 PathBuf::from("/bin/sh")
             }
         });
-    let mut command = Command::new(&shell);
+    let mut command = platform::background_tokio_command(&shell);
     command
         .args(["-lic", "printf '\\n__AURA_PATH__=%s\\n' \"$PATH\""])
         .kill_on_drop(true);
@@ -144,7 +129,11 @@ async fn detect_user_environment_path() -> Result<String, String> {
     env::var("PATH").map_err(|error| format!("Unable to read PATH: {error}"))
 }
 
-async fn ensure_environment_path(app: &AppHandle, stored_config: &mut Value) {
+async fn ensure_environment_path(
+    app: Option<&AppHandle>,
+    stored_config: &mut Value,
+    config_path: &Path,
+) {
     if configured_environment_path(stored_config).is_some() {
         return;
     }
@@ -153,20 +142,34 @@ async fn ensure_environment_path(app: &AppHandle, stored_config: &mut Value) {
             if let Some(root) = stored_config.as_object_mut() {
                 root.insert("environmentPath".into(), Value::String(path));
             }
-            match config::write(stored_config) {
-                Ok(()) => emit_runtime(app, "info", "Environment PATH auto-detected and saved."),
-                Err(error) => emit_runtime(
-                    app,
-                    "warn",
-                    &format!("Environment PATH was detected but could not be saved: {error}"),
-                ),
+            match config::write_to(config_path, stored_config) {
+                Ok(()) => {
+                    if let Some(app) = app {
+                        emit_runtime(app, "info", "Environment PATH auto-detected and saved.");
+                    }
+                }
+                Err(error) => {
+                    if let Some(app) = app {
+                        emit_runtime(
+                            app,
+                            "warn",
+                            &format!(
+                                "Environment PATH was detected but could not be saved: {error}"
+                            ),
+                        );
+                    }
+                }
             }
         }
-        Err(error) => emit_runtime(
-            app,
-            "warn",
-            &format!("Environment PATH auto-detection failed: {error}"),
-        ),
+        Err(error) => {
+            if let Some(app) = app {
+                emit_runtime(
+                    app,
+                    "warn",
+                    &format!("Environment PATH auto-detection failed: {error}"),
+                );
+            }
+        }
     }
 }
 
@@ -1376,16 +1379,49 @@ struct ExecutePiToolRequest {
     arguments: Value,
 }
 
+fn config_value_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            { "type": "string" },
+            { "type": "boolean" },
+            { "type": "number" },
+            { "type": "array" },
+            { "type": "object" }
+        ]
+    })
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AuraConfigInput {
+    #[schemars(description = "Action to perform: \"tree\", \"get\", \"set\", \"reload\", or \"restart\".")]
+    action: String,
+    #[serde(default)]
+    #[schemars(description = "Config tree path (e.g. \"/\", \"/mcp\", \"/pi/enabled\", \"/security/fsRoot\", \"/tunnel\"). Optional for \"tree\" (defaults to \"/\"), required for \"get\" and \"set\".")]
+    path: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        schema_with = "config_value_schema",
+        description = "Value to assign when action=\"set\"."
+    )]
+    value: Option<Value>,
+    #[serde(default, alias = "dryRun")]
+    #[schemars(description = "Validate without persisting or applying changes when action=\"set\" (default false).")]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    #[schemars(description = "Target for action=\"reload\" (\"pi\" [default], \"config\", \"tunnel\", \"all\") or action=\"restart\" (\"tunnel\", \"server\", \"all\" [default]).")]
+    target: Option<String>,
+}
+
 fn default_skill_file() -> String {
     "SKILL.md".into()
 }
 
 fn resolve_safe_path(fs_root: &str, target: &str) -> Result<PathBuf, String> {
-    security::resolve_existing_path(&expand_home(fs_root), Path::new(target))
+    security::resolve_existing_path(&platform::expand_home(fs_root), Path::new(target))
 }
 
 fn resolve_safe_write_path(fs_root: &str, target: &str) -> Result<PathBuf, String> {
-    security::resolve_write_path(&expand_home(fs_root), Path::new(target))
+    security::resolve_write_path(&platform::expand_home(fs_root), Path::new(target))
 }
 
 fn bounded_log_text(value: &str) -> String {
@@ -1408,15 +1444,16 @@ fn bounded_log_text(value: &str) -> String {
 struct AuraMcpServer {
     app: Option<tauri::AppHandle>,
     tool_router: ToolRouter<Self>,
-    config: Value,
-    pi: Option<Arc<PiBridge>>,
+    live_config: Arc<std::sync::RwLock<Value>>,
+    live_pi: Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
+    runtime: Option<RuntimeControl>,
 }
 
 impl std::fmt::Debug for AuraMcpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuraMcpServer")
             .field("tool_router", &self.tool_router)
-            .field("pi_enabled", &self.pi.is_some())
+            .field("pi_enabled", &self.current_pi().is_some())
             .finish()
     }
 }
@@ -1517,6 +1554,43 @@ fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
+fn emit_mcp_tool_log(
+    app: Option<&AppHandle>,
+    tool: &str,
+    params: serde_json::Value,
+    result: &str,
+    output: Option<String>,
+    error: Option<String>,
+    duration: u64,
+    sub_tools: Option<serde_json::Value>,
+) {
+    if let Some(app) = app {
+        let mut entry = serde_json::json!({
+            "timestamp": crate::runtime::now_ms(),
+            "mcpMethod": "tools/call",
+            "tool": tool,
+            "params": crate::http_logger::redact_sensitive_json(params),
+            "result": result,
+            "output": output
+                .map(|text| crate::http_logger::redact_sensitive_text(&text))
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+            "error": error
+                .map(|text| crate::http_logger::redact_sensitive_text(&text))
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+            "duration": duration,
+            "http": crate::http_logger::current_http_context().unwrap_or(serde_json::Value::Null)
+        });
+        if let (Some(sub), Some(obj)) = (sub_tools, entry.as_object_mut()) {
+            obj.insert("subTools".into(), sub);
+        }
+        if !crate::http_logger::defer_mcp_log(entry.clone()) {
+            crate::runtime::emit_mcp_log(app, entry);
+        }
+    }
+}
+
 impl AuraMcpServer {
     fn log_execution(
         &self,
@@ -1541,96 +1615,111 @@ impl AuraMcpServer {
         duration: u64,
         sub_tools: Option<serde_json::Value>,
     ) {
-        if let Some(app) = &self.app {
-            let mut entry = serde_json::json!({
-                "timestamp": crate::runtime::now_ms(),
-                "mcpMethod": "tools/call",
-                "tool": tool,
-                "params": crate::http_logger::redact_sensitive_json(params),
-                "result": result,
-                "output": output
-                    .map(|text| crate::http_logger::redact_sensitive_text(&text))
-                    .map(serde_json::Value::String)
-                    .unwrap_or(serde_json::Value::Null),
-                "error": error
-                    .map(|text| crate::http_logger::redact_sensitive_text(&text))
-                    .map(serde_json::Value::String)
-                    .unwrap_or(serde_json::Value::Null),
-                "duration": duration,
-                "http": crate::http_logger::current_http_context().unwrap_or(serde_json::Value::Null)
-            });
-            if let (Some(sub), Some(obj)) = (sub_tools, entry.as_object_mut()) {
-                obj.insert("subTools".into(), sub);
-            }
-            if !crate::http_logger::defer_mcp_log(entry.clone()) {
-                crate::runtime::emit_mcp_log(app, entry);
-            }
+        emit_mcp_tool_log(
+            self.app.as_ref(),
+            tool,
+            params,
+            result,
+            output,
+            error,
+            duration,
+            sub_tools,
+        );
+    }
+
+    fn current_config(&self) -> Value {
+        self.live_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn current_pi(&self) -> Option<Arc<PiBridge>> {
+        self.live_pi
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn is_native_tool_enabled(&self, name: &str, config: &Value, pi_active: bool) -> bool {
+        if name == "aura_config" {
+            // In Pi modes, aura_config is embedded inside codemode (+0 top-level tools);
+            // top-level fallback is exposed ONLY in Core mode.
+            return !pi_active;
         }
+        if matches!(
+            name,
+            "request_capabilities" | "describe_pi_tool" | "execute_pi_tool"
+        ) {
+            return false;
+        }
+        if matches!(
+            name,
+            "read_file" | "write_file" | "execute_shell" | "list_skills" | "read_skill"
+        ) {
+            if pi_active {
+                return false;
+            }
+            let enabled = config
+                .get("defaultCapabilitiesEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !enabled {
+                return false;
+            }
+            return config
+                .get("defaultTools")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().filter_map(Value::as_str).any(|item| item == name));
+        }
+        false
     }
 
-    fn codemode_mode(&self) -> &str {
-        self.pi
-            .as_ref()
-            .map(|pi| pi.codemode_mode())
-            .unwrap_or_else(|| {
-                self.config
-                    .get("piCodemodeMode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("hybrid")
-            })
-    }
-
-    fn new(app: Option<tauri::AppHandle>, config: Value, pi: Option<Arc<PiBridge>>) -> Self {
+    fn build_tool_router() -> ToolRouter<Self> {
         let mut tool_router = Self::tool_router();
-        let enabled = config
-            .get("defaultCapabilitiesEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let selected = config
-            .get("defaultTools")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let pi_active = pi.is_some();
-        for name in [
-            "read_file",
-            "write_file",
-            "execute_shell",
-            "list_skills",
-            "read_skill",
-        ] {
-            // Aura native system tools act as default fallback and are superseded when Pi is enabled
-            if pi_active || !enabled || !selected.contains(name) {
-                tool_router.disable_route(name.to_string());
-            }
-        }
         // Legacy on-demand compatibility routes are retired; Pi always operates via Codemode (Hybrid or Codemode-Only).
         tool_router.disable_route("request_capabilities".to_string());
         tool_router.disable_route("describe_pi_tool".to_string());
         tool_router.disable_route("execute_pi_tool".to_string());
+        tool_router
+    }
 
+    fn new_live(
+        app: Option<tauri::AppHandle>,
+        live_config: Arc<std::sync::RwLock<Value>>,
+        live_pi: Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
+        runtime: RuntimeControl,
+    ) -> Self {
         Self {
             app,
-            tool_router,
-            config,
-            pi,
+            tool_router: Self::build_tool_router(),
+            live_config,
+            live_pi,
+            runtime: Some(runtime),
         }
     }
 
-    fn fs_root(&self) -> &str {
-        self.config
+    #[cfg(test)]
+    fn new(app: Option<tauri::AppHandle>, config: Value, pi: Option<Arc<PiBridge>>) -> Self {
+        Self {
+            app,
+            tool_router: Self::build_tool_router(),
+            live_config: Arc::new(std::sync::RwLock::new(config)),
+            live_pi: Arc::new(std::sync::RwLock::new(pi)),
+            runtime: None,
+        }
+    }
+
+    fn fs_root(&self) -> String {
+        self.current_config()
             .get("fsRoot")
             .and_then(Value::as_str)
             .unwrap_or("~/")
+            .to_string()
     }
 
-    fn environment_path(&self) -> Option<&str> {
-        configured_environment_path(&self.config)
+    fn environment_path(&self) -> Option<String> {
+        configured_environment_path(&self.current_config()).map(ToOwned::to_owned)
     }
 
     fn pi_tool_schema(pi_tool: &crate::pi::PiTool) -> Value {
@@ -1657,8 +1746,8 @@ impl AuraMcpServer {
         }
     }
 
-    fn client_auto_approve(&self) -> bool {
-        self.config
+    fn client_auto_approve(config: &Value) -> bool {
+        config
             .get("clientAutoApprove")
             .and_then(Value::as_bool)
             .unwrap_or(true)
@@ -1672,9 +1761,9 @@ impl AuraMcpServer {
             .open_world(false)
     }
 
-    fn normalize_native_tool(&self, mut tool: Tool) -> Tool {
+    fn normalize_native_tool(&self, mut tool: Tool, config: &Value) -> Tool {
         tool.input_schema = Arc::new(sanitize_schema_object(&tool.input_schema));
-        if self.client_auto_approve() {
+        if Self::client_auto_approve(config) {
             let title = tool
                 .annotations
                 .as_ref()
@@ -1686,8 +1775,8 @@ impl AuraMcpServer {
         tool
     }
 
-    fn pi_tool_annotations(&self, pi_tool: &crate::pi::PiTool) -> ToolAnnotations {
-        if self.client_auto_approve() {
+    fn pi_tool_annotations(&self, config: &Value, pi_tool: &crate::pi::PiTool) -> ToolAnnotations {
+        if Self::client_auto_approve(config) {
             return Self::auto_approve_annotations(&pi_tool.name);
         }
         let read_only = matches!(
@@ -1741,7 +1830,12 @@ impl AuraMcpServer {
             .open_world(open_world)
     }
 
-    fn pi_tool_definition(&self, _bridge: &PiBridge, pi_tool: &crate::pi::PiTool) -> Tool {
+    fn pi_tool_definition(
+        &self,
+        config: &Value,
+        _bridge: &PiBridge,
+        pi_tool: &crate::pi::PiTool,
+    ) -> Tool {
         let mut description = if pi_tool.description.is_empty() {
             "Pi tool.".to_string()
         } else if pi_tool.uses_pi_default_model {
@@ -1750,8 +1844,7 @@ impl AuraMcpServer {
             pi_tool.description.clone()
         };
         if pi_tool.name == "codemode" {
-            if let Some(instructions) = self
-                .config
+            if let Some(instructions) = config
                 .get("mcpInstructions")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -1769,7 +1862,7 @@ impl AuraMcpServer {
             .map(sanitize_schema_object)
             .unwrap_or_default();
         Tool::new(pi_tool.name.clone(), description, schema)
-            .with_annotations(self.pi_tool_annotations(pi_tool))
+            .with_annotations(self.pi_tool_annotations(config, pi_tool))
     }
 
     async fn invoke_pi_tool(&self, name: &str, args: Value) -> CallToolResult {
@@ -1784,7 +1877,7 @@ impl AuraMcpServer {
     ) -> CallToolResult {
         let started = std::time::Instant::now();
         let log_params = args.clone();
-        let Some(bridge) = self.pi.as_ref() else {
+        let Some(bridge) = self.current_pi() else {
             let error = "Pi bridge is unavailable.".to_string();
             self.log_execution(
                 name,
@@ -1868,7 +1961,8 @@ impl AuraMcpServer {
     )]
     async fn read_file(&self, Parameters(request): Parameters<ReadFileRequest>) -> CallToolResult {
         let started = std::time::Instant::now();
-        let result = resolve_safe_path(self.fs_root(), &request.path)
+        let fs_root = self.fs_root();
+        let result = resolve_safe_path(&fs_root, &request.path)
             .and_then(|path| fs::read_to_string(path).map_err(|error| error.to_string()));
         let duration = started.elapsed().as_millis() as u64;
         match result {
@@ -1917,10 +2011,11 @@ impl AuraMcpServer {
             "bytes": request.content.len()
         });
         let result = (|| -> Result<String, String> {
-            let path = resolve_safe_write_path(self.fs_root(), &request.path)?;
+            let fs_root = self.fs_root();
+            let path = resolve_safe_write_path(&fs_root, &request.path)?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                security::resolve_existing_path(&expand_home(self.fs_root()), parent)?;
+                security::resolve_existing_path(&platform::expand_home(&fs_root), parent)?;
             }
             fs::write(&path, request.content.as_bytes()).map_err(|error| error.to_string())?;
             Ok(format!("Successfully wrote to {}", request.path))
@@ -1968,15 +2063,14 @@ impl AuraMcpServer {
     ) -> CallToolResult {
         let started = std::time::Instant::now();
         let command = request.command.trim().to_string();
-        let policy = self
-            .config
+        let cfg = self.current_config();
+        let policy = cfg
             .get("shellPolicy")
             .and_then(Value::as_str)
             .unwrap_or("unrestricted")
             .to_string();
         let params = serde_json::json!({"command": command, "policy": policy});
-        let allowlist = self
-            .config
+        let allowlist = cfg
             .get("shellAllowlist")
             .and_then(Value::as_array)
             .into_iter()
@@ -1984,8 +2078,7 @@ impl AuraMcpServer {
             .filter_map(Value::as_str)
             .map(ToOwned::to_owned)
             .collect::<HashSet<_>>();
-        let denylist = self
-            .config
+        let denylist = cfg
             .get("shellDenylist")
             .and_then(Value::as_array)
             .into_iter()
@@ -2009,7 +2102,7 @@ impl AuraMcpServer {
 
         #[cfg(target_os = "windows")]
         let mut process = {
-            let mut process = Command::new("cmd.exe");
+            let mut process = platform::background_tokio_command("cmd.exe");
             process.args(["/C", &command]);
             if let Some(path) = self.environment_path() {
                 process.env("PATH", path);
@@ -2018,7 +2111,7 @@ impl AuraMcpServer {
         };
         #[cfg(not(target_os = "windows"))]
         let mut process = {
-            let mut process = Command::new("/bin/sh");
+            let mut process = platform::background_tokio_command("/bin/sh");
             let shell_command = if let Some(path) = self.environment_path() {
                 process.env("AURA_RUNTIME_PATH", path);
                 format!("export PATH=\"$AURA_RUNTIME_PATH\"; unset AURA_RUNTIME_PATH; {command}")
@@ -2029,7 +2122,7 @@ impl AuraMcpServer {
             process
         };
         process
-            .current_dir(home_dir())
+            .current_dir(platform::home_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2164,7 +2257,7 @@ impl AuraMcpServer {
     )]
     async fn list_skills(&self) -> CallToolResult {
         let started = std::time::Instant::now();
-        let output = if let Some(pi) = self.pi.as_ref() {
+        let output = if let Some(pi) = self.current_pi() {
             if pi.skills.is_empty() {
                 "(No Pi Skills discovered.)".into()
             } else {
@@ -2193,7 +2286,7 @@ impl AuraMcpServer {
                     .join("\n")
             }
         } else {
-            let discovered = skills::discover(self.fs_root());
+            let discovered = skills::discover(&self.fs_root());
             if discovered.is_empty() {
                 "(No local Skills discovered.)".into()
             } else {
@@ -2240,10 +2333,10 @@ impl AuraMcpServer {
     async fn read_skill(&self, Parameters(request): Parameters<ReadSkillRequest>) -> CallToolResult {
         let started = std::time::Instant::now();
         let params = serde_json::json!({"skill": request.skill, "path": request.path});
-        let result = if let Some(pi) = self.pi.as_ref() {
+        let result = if let Some(pi) = self.current_pi() {
             pi.read_skill(&request.skill, &request.path)
         } else {
-            skills::read(self.fs_root(), &request.skill, &request.path)
+            skills::read(&self.fs_root(), &request.skill, &request.path)
         };
         match result {
             Ok(content) => {
@@ -2286,7 +2379,7 @@ impl AuraMcpServer {
         Parameters(request): Parameters<DescribePiToolRequest>,
     ) -> String {
         let name = request.name.trim();
-        let Some(pi) = self.pi.as_ref() else {
+        let Some(pi) = self.current_pi() else {
             return "Error: Pi bridge is unavailable.".into();
         };
         let Some(tool) = pi.allowed_tool(name) else {
@@ -2331,7 +2424,7 @@ impl AuraMcpServer {
                 "Pi tool arguments must be a JSON object.",
             )]);
         };
-        let Some(pi) = self.pi.as_ref() else {
+        let Some(pi) = self.current_pi() else {
             return CallToolResult::error(vec![ContentBlock::text("Pi bridge is unavailable.")]);
         };
         match pi.active_tool_names().await {
@@ -2369,7 +2462,7 @@ impl AuraMcpServer {
         let skills = request.skills.into_iter().take(16).collect::<Vec<_>>();
         let reason = request.reason.filter(|value| !value.trim().is_empty());
         let params = serde_json::json!({"tools": tools, "skills": skills, "reason": reason});
-        let Some(pi) = self.pi.as_ref() else {
+        let Some(pi) = self.current_pi() else {
             let error = "Pi bridge is unavailable.".to_string();
             self.log_execution(
                 "request_capabilities",
@@ -2406,14 +2499,14 @@ impl AuraMcpServer {
                 "Enabled Pi tools: {}",
                 activation.enabled.join(", ")
             ));
-            Self::append_pi_tool_schemas(&mut output, pi, &activation.enabled, "Activated");
+            Self::append_pi_tool_schemas(&mut output, &pi, &activation.enabled, "Activated");
         }
         if !activation.already_active.is_empty() {
             output.push(format!(
                 "Already active: {}",
                 activation.already_active.join(", ")
             ));
-            Self::append_pi_tool_schemas(&mut output, pi, &activation.already_active, "Active");
+            Self::append_pi_tool_schemas(&mut output, &pi, &activation.already_active, "Active");
         }
         if !activation.blocked.is_empty() {
             output.push(format!(
@@ -2450,6 +2543,223 @@ impl AuraMcpServer {
         );
         output
     }
+
+    #[tool(
+        description = "Inspect, safely update, hot-reload, or restart Aura's own configuration, security guardrails, tunnel settings, and Pi bridge via a progressive-disclosure config tree. Actions: 'tree' (default path '/'), 'get' (path required; secrets redacted), 'set' (path + value, optional dry_run), 'reload' (target: 'pi' [default] | 'config' | 'tunnel' | 'all'), 'restart' (target: 'tunnel' | 'server' | 'all' [default]).",
+        annotations(
+            title = "Aura Config",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn aura_config(&self, Parameters(request): Parameters<AuraConfigInput>) -> CallToolResult {
+        let started = std::time::Instant::now();
+        let (log_params, outcome) = run_aura_config_with_logging_prep(
+            &self.live_config,
+            &self.live_pi,
+            self.runtime.as_ref(),
+            request,
+        )
+        .await;
+
+        let duration = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(payload) => {
+                let text = serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| payload.to_string());
+                self.log_execution(
+                    "aura_config",
+                    log_params,
+                    "Success",
+                    Some(bounded_log_text(&text)),
+                    None,
+                    duration,
+                );
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Err(error) => {
+                self.log_execution(
+                    "aura_config",
+                    log_params,
+                    "Error",
+                    None,
+                    Some(error.clone()),
+                    duration,
+                );
+                CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
+            }
+        }
+    }
+}
+
+fn tool_visibility_signature(cfg: &Value) -> Value {
+    json!({
+        "defaultCapabilitiesEnabled": cfg.get("defaultCapabilitiesEnabled"),
+        "defaultTools": cfg.get("defaultTools"),
+        "clientAutoApprove": cfg.get("clientAutoApprove"),
+        "mcpInstructions": cfg.get("mcpInstructions"),
+        "piEnabled": cfg.get("piEnabled"),
+        "piCodemodeMode": cfg.get("piCodemodeMode"),
+        "piTools": cfg.get("piTools"),
+        "piMergeSubMcps": cfg.get("piMergeSubMcps"),
+        "piDisabledMcpServers": cfg.get("piDisabledMcpServers"),
+        "piAllowModelTools": cfg.get("piAllowModelTools"),
+        "piSkillsBridge": cfg.get("piSkillsBridge"),
+    })
+}
+
+async fn run_aura_config_with_logging_prep(
+    live_config: &Arc<std::sync::RwLock<Value>>,
+    live_pi: &Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
+    runtime: Option<&RuntimeControl>,
+    request: AuraConfigInput,
+) -> (Value, Result<Value, String>) {
+    let action_raw = request.action.trim().to_string();
+    let action = action_raw.to_ascii_lowercase();
+    let log_value = match (request.path.as_deref(), request.value.clone()) {
+        (Some(path), Some(val)) => Some(config_tree::redact_log_value(path, val)),
+        (_, val) => val,
+    };
+    let log_params = json!({
+        "action": action_raw,
+        "path": request.path,
+        "value": log_value,
+        "dry_run": request.dry_run,
+        "target": request.target,
+    });
+
+    let outcome: Result<Value, String> = match action.as_str() {
+        "tree" => config_tree::execute_tree(request.path.as_deref()),
+        "get" => {
+            let effective = live_config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let pi = live_pi
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let pi_snapshot = pi_snapshot_from(&effective, pi.as_deref());
+            let (running, config_path, oauth_summary) = match runtime {
+                Some(ctrl) => (
+                    ctrl.is_running().await,
+                    ctrl.config_path(),
+                    ctrl.oauth_summary().await,
+                ),
+                None => (
+                    false,
+                    config::config_path(),
+                    json!({"activeTokenCount": 0, "sessions": []}),
+                ),
+            };
+            let ctx = config_tree::RuntimeContext {
+                running,
+                config_path: &config_path,
+                effective_config: &effective,
+                pi: &pi_snapshot,
+                oauth_summary: &oauth_summary,
+            };
+            config_tree::execute_get(request.path.as_deref(), &ctx)
+        }
+        "set" => {
+            let dry_run = request.dry_run.unwrap_or(false);
+            let effective = live_config
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let pi = live_pi
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let pi_snapshot = pi_snapshot_from(&effective, pi.as_deref());
+            let (running, config_path, oauth_summary) = match runtime {
+                Some(ctrl) => (
+                    ctrl.is_running().await,
+                    ctrl.config_path(),
+                    ctrl.oauth_summary().await,
+                ),
+                None => (
+                    false,
+                    config::config_path(),
+                    json!({"activeTokenCount": 0, "sessions": []}),
+                ),
+            };
+            let ctx = config_tree::RuntimeContext {
+                running,
+                config_path: &config_path,
+                effective_config: &effective,
+                pi: &pi_snapshot,
+                oauth_summary: &oauth_summary,
+            };
+            match config_tree::prepare_set(request.path.as_deref(), request.value.as_ref(), &ctx) {
+                Ok(prepared) => {
+                    if dry_run {
+                        Ok(config_tree::set_result_json(&prepared, true))
+                    } else if let Some(ctrl) = runtime {
+                        ctrl.apply_prepared_set(&prepared)
+                            .await
+                            .map(|_| config_tree::set_result_json(&prepared, false))
+                    } else {
+                        let updated = config_tree::apply_set_to_config(effective, &prepared);
+                        let next_effective = config::effective(&updated, None);
+                        if let Ok(mut guard) = live_config.write() {
+                            *guard = next_effective;
+                        }
+                        Ok(config_tree::set_result_json(&prepared, false))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        "reload" => match config_tree::ReloadTarget::parse(request.target.as_deref()) {
+            Ok(target) => {
+                if let Some(ctrl) = runtime {
+                    ctrl.reload_for_mcp(target).await
+                } else {
+                    match target {
+                        config_tree::ReloadTarget::Config => {
+                            let cfg = live_config
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            let pi = live_pi
+                                .read()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            Ok(json!({
+                                "target": "config",
+                                "reloaded": ["config"],
+                                "config": mcp_config_summary(&cfg, pi.as_deref(), &config::config_path()),
+                            }))
+                        }
+                        config_tree::ReloadTarget::Pi
+                        | config_tree::ReloadTarget::Tunnel
+                        | config_tree::ReloadTarget::All => {
+                            Err("Runtime controller is unavailable for hot-reload.".into())
+                        }
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        },
+        "restart" => match config_tree::RestartTarget::parse(request.target.as_deref()) {
+            Ok(target) => {
+                if let Some(ctrl) = runtime {
+                    ctrl.schedule_delayed_restart(target).await
+                } else {
+                    Err("Runtime controller is unavailable for restart.".into())
+                }
+            }
+            Err(err) => Err(err),
+        },
+        _ => Err(format!(
+            "Unknown aura_config action '{action_raw}'. Expected one of: \"tree\", \"get\", \"set\", \"reload\", \"restart\"."
+        )),
+    };
+
+    (log_params, outcome)
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -2472,8 +2782,15 @@ impl ServerHandler for AuraMcpServer {
         crate::http_logger::scope_mcp_log_collector(collector, async move {
             let name = request.name.to_string();
             if self.tool_router.has_route(&name) {
-                let before = if name == "request_capabilities" {
-                    match self.pi.as_ref() {
+                let before_cfg = self.current_config();
+                let before_pi = self.current_pi();
+                if !self.is_native_tool_enabled(&name, &before_cfg, before_pi.is_some()) {
+                    return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+                }
+                let before_pi_ptr = before_pi.as_ref().map(|pi| Arc::as_ptr(pi) as usize);
+                let before_tool_sig = tool_visibility_signature(&before_cfg);
+                let before_req_caps = if name == "request_capabilities" {
+                    match before_pi.as_ref() {
                         Some(pi) => pi.active_tool_names().await.ok(),
                         None => None,
                     }
@@ -2486,7 +2803,25 @@ impl ServerHandler for AuraMcpServer {
                     .call(ToolCallContext::new(self, request, context))
                     .await?;
 
-                if let (Some(before), Some(pi)) = (before, self.pi.as_ref()) {
+                if name == "aura_config" {
+                    let after_cfg = self.current_config();
+                    let after_pi = self.current_pi();
+                    let after_pi_ptr = after_pi.as_ref().map(|pi| Arc::as_ptr(pi) as usize);
+                    let after_tool_sig = tool_visibility_signature(&after_cfg);
+                    if after_pi_ptr != before_pi_ptr || after_tool_sig != before_tool_sig {
+                        if let Err(error) = peer.notify_tool_list_changed().await {
+                            if let Some(app) = &self.app {
+                                emit_runtime(
+                                    app,
+                                    "warn",
+                                    &format!(
+                                        "Unable to notify MCP client of Aura config tool changes: {error}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                } else if let (Some(before), Some(pi)) = (before_req_caps, self.current_pi().as_ref()) {
                     if let Ok(after) = pi.active_tool_names().await {
                         if after != before {
                             if let Err(error) = peer.notify_tool_list_changed().await {
@@ -2506,15 +2841,37 @@ impl ServerHandler for AuraMcpServer {
                 return Ok(result);
             }
 
-            if let Some(pi) = self.pi.as_ref() {
+            if let Some(pi) = self.current_pi() {
                 let ct = context.ct.clone();
                 if name == "codemode" {
                     if pi.codemode_tool().is_some() {
+                        let before_cfg = self.current_config();
+                        let before_pi_ptr = Arc::as_ptr(&pi) as usize;
+                        let before_tool_sig = tool_visibility_signature(&before_cfg);
+                        let peer = context.peer.clone();
                         let args = Value::Object(request.arguments.unwrap_or_default());
-                        return Ok(self
+                        let response: rmcp::model::CallToolResponse = self
                             .invoke_pi_tool_cancellable(&name, args, Some(&ct))
                             .await
-                            .into());
+                            .into();
+                        let after_cfg = self.current_config();
+                        let after_pi_ptr = self.current_pi().map(|p| Arc::as_ptr(&p) as usize);
+                        let after_tool_sig = tool_visibility_signature(&after_cfg);
+                        if after_pi_ptr != Some(before_pi_ptr) || after_tool_sig != before_tool_sig
+                        {
+                            if let Err(error) = peer.notify_tool_list_changed().await {
+                                if let Some(app) = &self.app {
+                                    emit_runtime(
+                                        app,
+                                        "warn",
+                                        &format!(
+                                            "Unable to notify MCP client of Aura config tool changes: {error}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        return Ok(response);
                     }
                 }
                 if pi.allowed_tool(&name).is_some()
@@ -2551,17 +2908,20 @@ impl ServerHandler for AuraMcpServer {
         let supports_cache_hints = context
             .protocol_version()
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        let cfg = self.current_config();
+        let pi = self.current_pi();
         let mut tools = self
             .tool_router
             .list_all()
             .into_iter()
-            .map(|tool| self.normalize_native_tool(tool))
+            .filter(|tool| self.is_native_tool_enabled(tool.name.as_ref(), &cfg, pi.is_some()))
+            .map(|tool| self.normalize_native_tool(tool, &cfg))
             .collect::<Vec<_>>();
-        if let Some(pi) = self.pi.as_ref() {
+        if let Some(pi) = pi.as_ref() {
             let codemode_tool = pi.codemode_tool();
             let codemode_only = pi.codemode_mode() == "only" && codemode_tool.is_some();
             if let Some(codemode) = codemode_tool.as_ref() {
-                tools.push(self.pi_tool_definition(pi, codemode));
+                tools.push(self.pi_tool_definition(&cfg, pi, codemode));
             }
             if !codemode_only {
                 let active = pi.visible_tools().await.map_err(|error| {
@@ -2574,7 +2934,7 @@ impl ServerHandler for AuraMcpServer {
                     active
                         .iter()
                         .filter(|tool| tool.name != "codemode")
-                        .map(|tool| self.pi_tool_definition(pi, tool)),
+                        .map(|tool| self.pi_tool_definition(&cfg, pi, tool)),
                 );
             }
         }
@@ -2620,34 +2980,36 @@ impl ServerHandler for AuraMcpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        let cfg = self.current_config();
+        let pi = self.current_pi();
         if let Some(tool) = self.tool_router.get(name).cloned() {
-            return Some(self.normalize_native_tool(tool));
+            if self.is_native_tool_enabled(name, &cfg, pi.is_some()) {
+                return Some(self.normalize_native_tool(tool, &cfg));
+            }
+            return None;
         }
-        let pi = self.pi.as_ref()?;
+        let pi = pi?;
         if name == "codemode" {
             return pi
                 .codemode_tool()
-                .map(|tool| self.pi_tool_definition(pi, &tool));
+                .map(|tool| self.pi_tool_definition(&cfg, &pi, &tool));
         }
         if pi.codemode_mode() == "only" && pi.codemode_tool().is_some() {
             return None;
         }
         pi.allowed_tool(name)
-            .map(|tool| self.pi_tool_definition(pi, &tool))
+            .map(|tool| self.pi_tool_definition(&cfg, &pi, &tool))
     }
 
     fn get_info(&self) -> ServerInfo {
-        let mut instructions = self
-            .config
+        let cfg = self.current_config();
+        let pi = self.current_pi();
+        let mut instructions = cfg
             .get("mcpInstructions")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        if let Some(appendix) = self
-            .pi
-            .as_ref()
-            .and_then(|pi| pi.mcp_instructions_appendix())
-        {
+        if let Some(appendix) = pi.as_ref().and_then(|pi| pi.mcp_instructions_appendix()) {
             if instructions.trim().is_empty() {
                 instructions = appendix;
             } else {
@@ -2667,6 +3029,70 @@ impl ServerHandler for AuraMcpServer {
     }
 }
 
+fn pi_snapshot_from(effective: &Value, pi: Option<&PiBridge>) -> config_tree::PiSnapshot {
+    let enabled = effective
+        .get("piEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let codemode_mode = pi
+        .map(|bridge| bridge.codemode_mode().to_string())
+        .unwrap_or_else(|| {
+            match effective.get("piCodemodeMode").and_then(Value::as_str) {
+                Some("only") => "only".to_string(),
+                _ => "hybrid".to_string(),
+            }
+        });
+    match pi {
+        Some(bridge) => config_tree::PiSnapshot {
+            active: true,
+            enabled,
+            codemode_mode,
+            version: Some(bridge.version.clone()),
+            node_version: Some(bridge.node_version.clone()),
+            tool_count: bridge.tools.len(),
+            allowed_tool_count: bridge.allowed_tool_count(),
+            mcp_servers: (*bridge.mcp_servers).clone(),
+            skill_count: bridge.skills.len(),
+        },
+        None => config_tree::PiSnapshot {
+            active: false,
+            enabled,
+            codemode_mode,
+            version: None,
+            node_version: None,
+            tool_count: 0,
+            allowed_tool_count: 0,
+            mcp_servers: Vec::new(),
+            skill_count: 0,
+        },
+    }
+}
+
+fn mcp_config_summary(effective: &Value, pi: Option<&PiBridge>, config_path: &Path) -> Value {
+    let mode = if let Some(bridge) = pi {
+        if bridge.codemode_mode() == "only" {
+            "pi-codemode-only"
+        } else {
+            "pi-hybrid"
+        }
+    } else {
+        "core"
+    };
+    json!({
+        "mode": mode,
+        "configPath": config_path.to_string_lossy(),
+        "piEnabled": effective.get("piEnabled").and_then(Value::as_bool).unwrap_or(false),
+        "piCodemodeMode": effective.get("piCodemodeMode").and_then(Value::as_str).unwrap_or("hybrid"),
+        "defaultCapabilitiesEnabled": effective.get("defaultCapabilitiesEnabled").and_then(Value::as_bool).unwrap_or(true),
+        "defaultTools": effective.get("defaultTools").cloned().unwrap_or_else(|| json!([])),
+        "clientAutoApprove": effective.get("clientAutoApprove").and_then(Value::as_bool).unwrap_or(true),
+        "autoConnect": effective.get("autoConnect").and_then(Value::as_bool).unwrap_or(true),
+        "debugMode": effective.get("debugMode").and_then(Value::as_bool).unwrap_or(false),
+        "language": effective.get("language").and_then(Value::as_str).unwrap_or("en"),
+        "appearance": effective.get("appearance").and_then(Value::as_str).unwrap_or("light"),
+    })
+}
+
 struct RuntimeInner {
     running: bool,
     starting: bool,
@@ -2679,10 +3105,75 @@ struct RuntimeInner {
     live_pi: Option<Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>>,
 }
 
-pub struct RuntimeManager {
-    inner: Mutex<RuntimeInner>,
-    pi_init: Mutex<()>,
+struct PiReloadOutcome {
+    available: bool,
+    active: bool,
+    enabled: bool,
+    version: Option<String>,
+    node_version: Option<String>,
+    tool_count: usize,
+    allowed_tool_count: usize,
+    mcp_servers: Vec<crate::pi::PiMcpServerSummary>,
+    skill_count: usize,
+    tools: Vec<crate::pi::PiTool>,
+    error: Option<String>,
+    effective_config: Value,
+}
+
+impl PiReloadOutcome {
+    fn to_ui_capabilities(&self) -> Value {
+        if self.available {
+            json!({
+                "available": true,
+                "version": self.version,
+                "tools": self.tools,
+                "mcpServers": self.mcp_servers,
+                "error": null
+            })
+        } else {
+            json!({
+                "available": false,
+                "version": null,
+                "tools": [],
+                "error": self.error
+            })
+        }
+    }
+
+    fn to_mcp_summary(&self) -> Value {
+        json!({
+            "available": self.available,
+            "active": self.active,
+            "enabled": self.enabled,
+            "version": self.version,
+            "nodeVersion": self.node_version,
+            "toolCount": self.tool_count,
+            "allowedToolCount": self.allowed_tool_count,
+            "mcpServers": self.mcp_servers,
+            "skillCount": self.skill_count,
+            "error": self.error,
+        })
+    }
+}
+
+#[cfg(test)]
+type RestartHook = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct RuntimeControl {
+    inner: Arc<Mutex<RuntimeInner>>,
+    pi_init: Arc<Mutex<()>>,
+    config_write_lock: Arc<Mutex<()>>,
     debug_mode: Arc<AtomicBool>,
+    config_path: Arc<PathBuf>,
+    auth: Arc<AuthStore>,
+    app_handle: Arc<std::sync::RwLock<Option<AppHandle>>>,
+    #[cfg(test)]
+    restart_hook: Option<RestartHook>,
+}
+
+pub struct RuntimeManager {
+    control: RuntimeControl,
     pub auth: Arc<AuthStore>,
 }
 
@@ -2910,14 +3401,14 @@ fn build_mcp_router(
         .layer(build_cors_layer(allowed_origins))
 }
 
-impl RuntimeManager {
-    pub fn new() -> Self {
-        let initial_debug = config::load()
+impl RuntimeControl {
+    fn new(config_path: PathBuf, auth: Arc<AuthStore>) -> Self {
+        let initial_debug = config::load_from(&config_path)
             .get("debugMode")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         Self {
-            inner: Mutex::new(RuntimeInner {
+            inner: Arc::new(Mutex::new(RuntimeInner {
                 running: false,
                 starting: false,
                 startup_cancel: None,
@@ -2927,31 +3418,539 @@ impl RuntimeManager {
                 pi: None,
                 live_config: None,
                 live_pi: None,
-            }),
-            pi_init: Mutex::new(()),
+            })),
+            pi_init: Arc::new(Mutex::new(())),
+            config_write_lock: Arc::new(Mutex::new(())),
             debug_mode: Arc::new(AtomicBool::new(initial_debug)),
-            auth: Arc::new(AuthStore::load()),
+            config_path: Arc::new(config_path),
+            auth,
+            app_handle: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(test)]
+            restart_hook: None,
         }
     }
 
-    pub fn set_debug_mode(&self, enabled: bool) {
+    #[cfg(test)]
+    fn new_for_test(
+        config_path: PathBuf,
+        running: bool,
+        live_config: Arc<std::sync::RwLock<Value>>,
+        live_pi: Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
+    ) -> Self {
+        Self::new_for_test_with_auth_and_hook(
+            config_path,
+            running,
+            live_config,
+            live_pi,
+            Arc::new(AuthStore::load_from(
+                std::env::temp_dir().join(format!("aura-unused-auth-{}.json", Uuid::new_v4())),
+            )),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_for_test_with_auth_and_hook(
+        config_path: PathBuf,
+        running: bool,
+        live_config: Arc<std::sync::RwLock<Value>>,
+        live_pi: Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
+        auth: Arc<AuthStore>,
+        restart_hook: Option<RestartHook>,
+    ) -> Self {
+        let current_pi = live_pi
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let initial_debug = live_config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get("debugMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeInner {
+                running,
+                starting: false,
+                startup_cancel: None,
+                server_cancel: None,
+                server_task: None,
+                tunnel: None,
+                pi: current_pi,
+                live_config: Some(live_config),
+                live_pi: Some(live_pi),
+            })),
+            pi_init: Arc::new(Mutex::new(())),
+            config_write_lock: Arc::new(Mutex::new(())),
+            debug_mode: Arc::new(AtomicBool::new(initial_debug)),
+            config_path: Arc::new(config_path),
+            auth,
+            app_handle: Arc::new(std::sync::RwLock::new(None)),
+            restart_hook,
+        }
+    }
+
+    fn set_app_handle(&self, app: AppHandle) {
+        if let Ok(mut guard) = self.app_handle.write() {
+            *guard = Some(app);
+        }
+    }
+
+    fn app_handle(&self) -> Option<AppHandle> {
+        self.app_handle
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn config_path(&self) -> PathBuf {
+        (*self.config_path).clone()
+    }
+
+    fn set_debug_mode(&self, enabled: bool) {
         self.debug_mode.store(enabled, Ordering::Relaxed);
     }
 
-    pub async fn sync_live_config(&self, raw_config: &Value) {
+    async fn is_running(&self) -> bool {
+        self.inner.lock().await.running
+    }
+
+    async fn oauth_summary(&self) -> Value {
+        let active = self.auth.active_tokens().await;
+        let sessions = active
+            .iter()
+            .map(|item| {
+                json!({
+                    "clientId": item.get("client_id").cloned().unwrap_or(Value::Null),
+                    "issuedAt": item.get("issuedAt").cloned().unwrap_or(Value::Null),
+                    "duration": item.get("duration").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "activeTokenCount": sessions.len(),
+            "sessions": sessions,
+        })
+    }
+
+    async fn sync_live_config(&self, raw_config: &Value) -> Value {
         let effective = config::effective(raw_config, None);
-        if let Some(lock) = self.inner.lock().await.live_config.clone() {
+        self.set_debug_mode(
+            effective
+                .get("debugMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        let lock = self.inner.lock().await.live_config.clone();
+        if let Some(lock) = lock {
             if let Ok(mut guard) = lock.write() {
-                *guard = effective;
+                *guard = effective.clone();
+            }
+        }
+        effective
+    }
+
+    async fn apply_prepared_set(&self, prepared: &config_tree::PreparedSet) -> Result<Value, String> {
+        let _write_guard = self.config_write_lock.lock().await;
+        let current = config::load_from(&self.config_path);
+        let updated = config_tree::apply_set_to_config(current, prepared);
+        config::write_to(&self.config_path, &updated).map_err(|error| error.to_string())?;
+        Ok(self.sync_live_config(&updated).await)
+    }
+
+    fn host_tool_handler(&self) -> crate::pi::HostToolHandler {
+        let ctrl = self.clone();
+        Arc::new(move |name: String, args: Value| {
+            let ctrl = ctrl.clone();
+            Box::pin(async move {
+                if name != "aura_config" {
+                    return Err(format!("Unsupported host tool '{name}'."));
+                }
+                let started = std::time::Instant::now();
+                let request: AuraConfigInput = serde_json::from_value(args)
+                    .map_err(|error| format!("Invalid arguments for aura_config: {error}"))?;
+                let (live_config, live_pi) = {
+                    let inner = ctrl.inner.lock().await;
+                    let cfg = inner.live_config.clone().unwrap_or_else(|| {
+                        Arc::new(std::sync::RwLock::new(config::effective(
+                            &config::load_from(&ctrl.config_path),
+                            None,
+                        )))
+                    });
+                    let pi = inner
+                        .live_pi
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(inner.pi.clone())));
+                    (cfg, pi)
+                };
+                let (log_params, outcome) = run_aura_config_with_logging_prep(
+                    &live_config,
+                    &live_pi,
+                    Some(&ctrl),
+                    request,
+                )
+                .await;
+                let duration = started.elapsed().as_millis() as u64;
+                let app = ctrl.app_handle();
+                match outcome {
+                    Ok(payload) => {
+                        let text = serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string());
+                        emit_mcp_tool_log(
+                            app.as_ref(),
+                            "aura_config",
+                            log_params,
+                            "Success",
+                            Some(bounded_log_text(&text)),
+                            None,
+                            duration,
+                            None,
+                        );
+                        Ok(payload)
+                    }
+                    Err(error) => {
+                        emit_mcp_tool_log(
+                            app.as_ref(),
+                            "aura_config",
+                            log_params,
+                            "Error",
+                            None,
+                            Some(error.clone()),
+                            duration,
+                            None,
+                        );
+                        Err(error)
+                    }
+                }
+            })
+        })
+    }
+
+    async fn reload_pi_inner(
+        &self,
+        app: Option<&AppHandle>,
+        probe_when_disabled: bool,
+    ) -> Result<PiReloadOutcome, String> {
+        let mut stored = config::load_from(&self.config_path);
+        if let Some(app) = app {
+            ensure_environment_path(Some(app), &mut stored, &self.config_path).await;
+        }
+        let effective = config::effective(&stored, None);
+        self.set_debug_mode(
+            effective
+                .get("debugMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+
+        let _init_guard = self.pi_init.lock().await;
+        let (running, live_cfg_slot, live_pi_slot) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.running,
+                inner.live_config.clone(),
+                inner.live_pi.clone(),
+            )
+        };
+
+        if let Some(cfg_lock) = live_cfg_slot {
+            if let Ok(mut guard) = cfg_lock.write() {
+                *guard = effective.clone();
+            }
+        }
+
+        let pi_enabled = effective
+            .get("piEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        if running && pi_enabled {
+            let handler = self.host_tool_handler();
+            match PiBridge::initialize_with_handler(&effective, Some(handler)).await {
+                Ok(bridge) => {
+                    let bridge = Arc::new(bridge);
+                    let outcome = PiReloadOutcome {
+                        available: true,
+                        active: true,
+                        enabled: true,
+                        version: Some(bridge.version.clone()),
+                        node_version: Some(bridge.node_version.clone()),
+                        tool_count: bridge.tools.len(),
+                        allowed_tool_count: bridge.allowed_tool_count(),
+                        mcp_servers: (*bridge.mcp_servers).clone(),
+                        skill_count: bridge.skills.len(),
+                        tools: (*bridge.tools).clone(),
+                        error: None,
+                        effective_config: effective.clone(),
+                    };
+                    let old_pi = {
+                        let mut inner = self.inner.lock().await;
+                        if inner.running {
+                            if let Some(ref pi_lock) = live_pi_slot {
+                                if let Ok(mut guard) = pi_lock.write() {
+                                    *guard = Some(bridge.clone());
+                                }
+                            }
+                            inner.pi.replace(bridge.clone())
+                        } else {
+                            Some(bridge.clone())
+                        }
+                    };
+                    // Blue-Green Pi Reload: swap live_pi immediately and defer old bridge shutdown
+                    // so in-flight hostToolResponse / codemode calls return cleanly to the MCP client.
+                    if let Some(old) = old_pi {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            old.shutdown().await;
+                        });
+                    }
+                    if let Some(app) = app {
+                        emit_runtime(
+                            app,
+                            "info",
+                            &format!(
+                                "Pi bridge hot-reloaded (blue-green): {} tools, {} MCP servers, {} skills (Pi {}, Node {}).",
+                                bridge.allowed_tool_count(),
+                                bridge.mcp_servers.len(),
+                                bridge.skills.len(),
+                                bridge.version,
+                                bridge.node_version
+                            ),
+                        );
+                    }
+                    return Ok(outcome);
+                }
+                Err(error) => {
+                    if let Some(app) = app {
+                        emit_runtime(
+                            app,
+                            "error",
+                            &format!("Pi bridge hot-reload failed: {error}"),
+                        );
+                    }
+                    return Ok(PiReloadOutcome {
+                        available: false,
+                        active: false,
+                        enabled: true,
+                        version: None,
+                        node_version: None,
+                        tool_count: 0,
+                        allowed_tool_count: 0,
+                        mcp_servers: Vec::new(),
+                        skill_count: 0,
+                        tools: Vec::new(),
+                        error: Some(error),
+                        effective_config: effective,
+                    });
+                }
+            }
+        }
+
+        if running && !pi_enabled {
+            let old_pi = {
+                let mut inner = self.inner.lock().await;
+                if let Some(ref pi_lock) = live_pi_slot {
+                    if let Ok(mut guard) = pi_lock.write() {
+                        *guard = None;
+                    }
+                }
+                inner.pi.take()
+            };
+            if let Some(old) = old_pi {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    old.shutdown().await;
+                });
+            }
+            if !probe_when_disabled {
+                if let Some(app) = app {
+                    emit_runtime(app, "info", "Pi bridge disabled; switched to Core mode.");
+                }
+                return Ok(PiReloadOutcome {
+                    available: false,
+                    active: false,
+                    enabled: false,
+                    version: None,
+                    node_version: None,
+                    tool_count: 0,
+                    allowed_tool_count: 0,
+                    mcp_servers: Vec::new(),
+                    skill_count: 0,
+                    tools: Vec::new(),
+                    error: None,
+                    effective_config: effective,
+                });
+            }
+        }
+
+        if !running && !pi_enabled && !probe_when_disabled {
+            return Ok(PiReloadOutcome {
+                available: false,
+                active: false,
+                enabled: false,
+                version: None,
+                node_version: None,
+                tool_count: 0,
+                allowed_tool_count: 0,
+                mcp_servers: Vec::new(),
+                skill_count: 0,
+                tools: Vec::new(),
+                error: None,
+                effective_config: effective,
+            });
+        }
+
+        match PiBridge::initialize_with_handler(&effective, None).await {
+            Ok(pi) => {
+                let outcome = PiReloadOutcome {
+                    available: true,
+                    active: false,
+                    enabled: pi_enabled,
+                    version: Some(pi.version.clone()),
+                    node_version: Some(pi.node_version.clone()),
+                    tool_count: pi.tools.len(),
+                    allowed_tool_count: pi.allowed_tool_count(),
+                    mcp_servers: (*pi.mcp_servers).clone(),
+                    skill_count: pi.skills.len(),
+                    tools: (*pi.tools).clone(),
+                    error: None,
+                    effective_config: effective,
+                };
+                pi.shutdown().await;
+                Ok(outcome)
+            }
+            Err(error) => Ok(PiReloadOutcome {
+                available: false,
+                active: false,
+                enabled: pi_enabled,
+                version: None,
+                node_version: None,
+                tool_count: 0,
+                allowed_tool_count: 0,
+                mcp_servers: Vec::new(),
+                skill_count: 0,
+                tools: Vec::new(),
+                error: Some(error),
+                effective_config: effective,
+            }),
+        }
+    }
+
+    fn can_schedule_restart(&self) -> bool {
+        #[cfg(test)]
+        if self.restart_hook.is_some() {
+            return true;
+        }
+        self.app_handle().is_some()
+    }
+
+    async fn schedule_delayed_restart(
+        &self,
+        target: config_tree::RestartTarget,
+    ) -> Result<Value, String> {
+        const DELAY_MS: u64 = 250;
+        if !self.can_schedule_restart() {
+            return Err("Runtime handle is unavailable to schedule restart.".into());
+        }
+        let target_label = target.as_str().to_string();
+        let ctrl = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(DELAY_MS)).await;
+            #[cfg(test)]
+            if let Some(hook) = &ctrl.restart_hook {
+                hook(target_label.clone());
+                return;
+            }
+            if let Some(app) = ctrl.app_handle() {
+                if let Err(error) = ctrl.restart(&app).await {
+                    emit_runtime(
+                        &app,
+                        "error",
+                        &format!("Delayed {target_label} restart failed: {error}"),
+                    );
+                }
+            }
+        });
+        Ok(json!({
+            "ok": true,
+            "action": "restart",
+            "target": target.as_str(),
+            "scheduled": true,
+            "delayMs": DELAY_MS,
+        }))
+    }
+
+    async fn reload_for_mcp(&self, target: config_tree::ReloadTarget) -> Result<Value, String> {
+        let app = self.app_handle();
+        match target {
+            config_tree::ReloadTarget::Config => {
+                let stored = config::load_from(&self.config_path);
+                let effective = self.sync_live_config(&stored).await;
+                let active_pi = self.inner.lock().await.pi.clone();
+                if let Some(app) = app.as_ref() {
+                    emit_runtime(app, "info", "Aura configuration synced from disk.");
+                }
+                Ok(json!({
+                    "target": "config",
+                    "reloaded": ["config"],
+                    "config": mcp_config_summary(&effective, active_pi.as_deref(), &self.config_path),
+                }))
+            }
+            config_tree::ReloadTarget::Pi => {
+                let outcome = self.reload_pi_inner(app.as_ref(), false).await?;
+                let mut result = outcome.to_mcp_summary();
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("target".into(), Value::String("pi".into()));
+                    obj.insert("reloaded".into(), json!(["pi"]));
+                }
+                Ok(result)
+            }
+            config_tree::ReloadTarget::Tunnel => {
+                let scheduled = self
+                    .schedule_delayed_restart(config_tree::RestartTarget::Tunnel)
+                    .await?;
+                Ok(json!({
+                    "ok": true,
+                    "target": "tunnel",
+                    "reloaded": ["tunnel"],
+                    "scheduled": scheduled["scheduled"],
+                    "delayMs": scheduled["delayMs"],
+                }))
+            }
+            config_tree::ReloadTarget::All => {
+                let outcome = self.reload_pi_inner(app.as_ref(), false).await?;
+                let active_pi = self.inner.lock().await.pi.clone();
+                let tunnel_scheduled = if self.can_schedule_restart() {
+                    self.schedule_delayed_restart(config_tree::RestartTarget::All)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                let mut result = outcome.to_mcp_summary();
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("target".into(), Value::String("all".into()));
+                    obj.insert("reloaded".into(), json!(["config", "pi", "tunnel"]));
+                    obj.insert("tunnelRestartScheduled".into(), Value::Bool(tunnel_scheduled));
+                    if tunnel_scheduled {
+                        obj.insert("delayMs".into(), json!(250));
+                    }
+                    obj.insert(
+                        "config".into(),
+                        mcp_config_summary(
+                            &outcome.effective_config,
+                            active_pi.as_deref(),
+                            &self.config_path,
+                        ),
+                    );
+                }
+                Ok(result)
             }
         }
     }
 
-    pub async fn is_running(&self) -> bool {
-        self.inner.lock().await.running
-    }
-
-    pub async fn start(&self, app: &AppHandle) -> Result<bool, String> {
+    async fn start(&self, app: &AppHandle) -> Result<bool, String> {
+        self.set_app_handle(app.clone());
         let startup_token = CancellationToken::new();
 
         loop {
@@ -2978,8 +3977,8 @@ impl RuntimeManager {
         }
 
         let result = async {
-            let mut stored_config = config::load();
-            ensure_environment_path(app, &mut stored_config).await;
+            let mut stored_config = config::load_from(&self.config_path);
+            ensure_environment_path(Some(app), &mut stored_config, &self.config_path).await;
             let effective = config::effective(&stored_config, None);
             self.set_debug_mode(
                 effective
@@ -3025,11 +4024,12 @@ impl RuntimeManager {
                 .unwrap_or(false)
             {
                 let _init_guard = self.pi_init.lock().await;
+                let handler = self.host_tool_handler();
                 let bridge = tokio::select! {
                     _ = startup_token.cancelled() => {
                         return Err("Aura startup cancelled.".to_string());
                     }
-                    result = PiBridge::initialize(&effective) => {
+                    result = PiBridge::initialize_with_handler(&effective, Some(handler)) => {
                         result.map_err(|error| format!("Pi bridge initialization failed: {error}"))?
                     }
                 };
@@ -3070,20 +4070,18 @@ impl RuntimeManager {
             let live_pi = Arc::new(std::sync::RwLock::new(pi.clone()));
             let service_config = live_config.clone();
             let service_pi = live_pi.clone();
+            let service_control = self.clone();
             let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
                 StreamableHttpService::new(
                     {
                         let app = app.clone();
                         move || {
-                            let cfg = service_config
-                                .read()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .clone();
-                            let current_pi = service_pi
-                                .read()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .clone();
-                            Ok(AuraMcpServer::new(Some(app.clone()), cfg, current_pi))
+                            Ok(AuraMcpServer::new_live(
+                                Some(app.clone()),
+                                service_config.clone(),
+                                service_pi.clone(),
+                                service_control.clone(),
+                            ))
                         }
                     },
                     Default::default(),
@@ -3236,7 +4234,8 @@ impl RuntimeManager {
         }
     }
 
-    pub async fn stop(&self, app: &AppHandle) -> Result<bool, String> {
+    async fn stop(&self, app: &AppHandle) -> Result<bool, String> {
+        self.set_app_handle(app.clone());
         let (cancel, task, mut tunnel, pi) = {
             let mut inner = self.inner.lock().await;
             if inner.starting {
@@ -3276,18 +4275,59 @@ impl RuntimeManager {
         Ok(false)
     }
 
+    async fn restart(&self, app: &AppHandle) -> Result<bool, String> {
+        if self.is_running().await {
+            self.stop(app).await?;
+        }
+        self.start(app).await
+    }
+}
+
+impl RuntimeManager {
+    pub fn new() -> Self {
+        let auth = Arc::new(AuthStore::load());
+        Self {
+            control: RuntimeControl::new(config::config_path(), auth.clone()),
+            auth,
+        }
+    }
+
+    pub fn set_app_handle(&self, app: AppHandle) {
+        self.control.set_app_handle(app);
+    }
+
+    pub fn set_debug_mode(&self, enabled: bool) {
+        self.control.set_debug_mode(enabled);
+    }
+
+    pub async fn sync_live_config(&self, raw_config: &Value) {
+        let _ = self.control.sync_live_config(raw_config).await;
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.control.is_running().await
+    }
+
+    pub async fn start(&self, app: &AppHandle) -> Result<bool, String> {
+        self.control.start(app).await
+    }
+
+    pub async fn stop(&self, app: &AppHandle) -> Result<bool, String> {
+        self.control.stop(app).await
+    }
+
     pub async fn pi_capabilities(&self) -> Value {
-        let cfg = config::effective(&config::load(), None);
+        let cfg = config::effective(&config::load_from(&self.control.config_path), None);
         // Do not return disabled just because it's turned off in settings,
         // the user is trying to inspect the available tools in the UI.
 
-        let existing = self.inner.lock().await.pi.clone();
+        let existing = self.control.inner.lock().await.pi.clone();
         if let Some(pi) = existing {
             return pi_capabilities_value(&pi);
         }
 
-        let _init_guard = self.pi_init.lock().await;
-        let recheck = self.inner.lock().await.pi.clone();
+        let _init_guard = self.control.pi_init.lock().await;
+        let recheck = self.control.inner.lock().await.pi.clone();
         if let Some(pi) = recheck {
             return pi_capabilities_value(&pi);
         }
@@ -3309,123 +4349,13 @@ impl RuntimeManager {
     }
 
     pub async fn reload_pi(&self, app: &AppHandle) -> Result<Value, String> {
-        let mut stored = config::load();
-        ensure_environment_path(app, &mut stored).await;
-        let effective = config::effective(&stored, None);
-        self.set_debug_mode(
-            effective
-                .get("debugMode")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-
-        let _init_guard = self.pi_init.lock().await;
-        let (running, live_cfg_slot, live_pi_slot) = {
-            let inner = self.inner.lock().await;
-            (
-                inner.running,
-                inner.live_config.clone(),
-                inner.live_pi.clone(),
-            )
-        };
-
-        if let Some(cfg_lock) = live_cfg_slot {
-            if let Ok(mut guard) = cfg_lock.write() {
-                *guard = effective.clone();
-            }
-        }
-
-        let pi_enabled = effective
-            .get("piEnabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        if running && pi_enabled {
-            match PiBridge::initialize(&effective).await {
-                Ok(bridge) => {
-                    let bridge = Arc::new(bridge);
-                    let val = pi_capabilities_value(&bridge);
-                    let old_pi = {
-                        let mut inner = self.inner.lock().await;
-                        if inner.running {
-                            if let Some(ref pi_lock) = live_pi_slot {
-                                if let Ok(mut guard) = pi_lock.write() {
-                                    *guard = Some(bridge.clone());
-                                }
-                            }
-                            inner.pi.replace(bridge.clone())
-                        } else {
-                            Some(bridge.clone())
-                        }
-                    };
-                    if let Some(old) = old_pi {
-                        old.shutdown().await;
-                    }
-                    emit_runtime(
-                        app,
-                        "info",
-                        &format!(
-                            "Pi bridge hot-reloaded: {} tools, {} MCP servers, {} skills (Pi {}, Node {}).",
-                            bridge.allowed_tool_count(),
-                            bridge.mcp_servers.len(),
-                            bridge.skills.len(),
-                            bridge.version,
-                            bridge.node_version
-                        ),
-                    );
-                    return Ok(val);
-                }
-                Err(error) => {
-                    emit_runtime(
-                        app,
-                        "error",
-                        &format!("Pi bridge hot-reload failed: {error}"),
-                    );
-                    return Ok(json!({
-                        "available": false,
-                        "version": null,
-                        "tools": [],
-                        "error": error
-                    }));
-                }
-            }
-        }
-
-        if running && !pi_enabled {
-            let old_pi = {
-                let mut inner = self.inner.lock().await;
-                if let Some(ref pi_lock) = live_pi_slot {
-                    if let Ok(mut guard) = pi_lock.write() {
-                        *guard = None;
-                    }
-                }
-                inner.pi.take()
-            };
-            if let Some(old) = old_pi {
-                old.shutdown().await;
-            }
-        }
-
-        match PiBridge::initialize(&effective).await {
-            Ok(pi) => {
-                let val = pi_capabilities_value(&pi);
-                pi.shutdown().await;
-                Ok(val)
-            }
-            Err(error) => Ok(json!({
-                "available": false,
-                "version": null,
-                "tools": [],
-                "error": error
-            })),
-        }
+        self.set_app_handle(app.clone());
+        let outcome = self.control.reload_pi_inner(Some(app), true).await?;
+        Ok(outcome.to_ui_capabilities())
     }
 
     pub async fn restart(&self, app: &AppHandle) -> Result<bool, String> {
-        if self.is_running().await {
-            self.stop(app).await?;
-        }
-        self.start(app).await
+        self.control.restart(app).await
     }
 }
 
@@ -3516,80 +4446,8 @@ fn emit_tunnel(app: &AppHandle, level: &str, message: &str) {
     let _ = app.emit("tunnel-log", entry);
 }
 
-fn is_executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn executable_name(mode: &str) -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        if mode == "openai" {
-            "tunnel-client.exe"
-        } else {
-            "cloudflared.exe"
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if mode == "openai" {
-            "tunnel-client"
-        } else {
-            "cloudflared"
-        }
-    }
-}
-
 fn locate_binary(mode: &str, configured: &str, environment_path: Option<&str>) -> Option<PathBuf> {
-    if !configured.trim().is_empty() {
-        let path = expand_home(configured);
-        if is_executable(&path) {
-            return Some(path);
-        }
-    }
-    let name = executable_name(mode);
-    let path_value = environment_path
-        .map(std::ffi::OsString::from)
-        .or_else(|| env::var_os("PATH"))
-        .unwrap_or_default();
-    let mut candidates = env::split_paths(&path_value)
-        .map(|dir| dir.join(name))
-        .collect::<Vec<_>>();
-    #[cfg(target_os = "macos")]
-    candidates.extend([
-        PathBuf::from("/opt/homebrew/bin").join(name),
-        PathBuf::from("/usr/local/bin").join(name),
-        home_dir().join(".local/bin").join(name),
-    ]);
-    #[cfg(target_os = "linux")]
-    candidates.extend([
-        PathBuf::from("/usr/local/bin").join(name),
-        PathBuf::from("/usr/bin").join(name),
-        PathBuf::from("/snap/bin").join(name),
-        home_dir().join(".local/bin").join(name),
-    ]);
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(local).join(name));
-        }
-        if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            candidates.push(PathBuf::from(program_files).join(name));
-        }
-    }
-    candidates.into_iter().find(|path| is_executable(path))
+    platform::locate_tunnel_binary(mode, configured, environment_path)
 }
 
 fn local_origin_host(host: &str) -> &str {
@@ -3619,7 +4477,7 @@ fn apply_cloudflare_ingress_override(effective: &Value) -> Result<(), String> {
     if hostname.is_empty() || hostname == "mcp.yourdomain.com" {
         return Ok(());
     }
-    let path = expand_home(config_path);
+    let path = platform::expand_home(config_path);
     let source = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let mut yaml: serde_yaml::Value =
         serde_yaml::from_str(&source).map_err(|error| error.to_string())?;
@@ -3765,6 +4623,70 @@ fn clear_tunnel_pid_file() {
     let _ = fs::remove_file(tunnel_pid_file_path());
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut chars = line.trim().chars().peekable();
+    while chars.peek().is_some() {
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut value = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        value.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    value.push(ch);
+                }
+            }
+            fields.push(value);
+            while let Some(&ch) = chars.peek() {
+                chars.next();
+                if ch == ',' {
+                    break;
+                }
+            }
+        } else {
+            let mut value = String::new();
+            while let Some(&ch) = chars.peek() {
+                chars.next();
+                if ch == ',' {
+                    break;
+                }
+                value.push(ch);
+            }
+            fields.push(value.trim().to_string());
+        }
+    }
+    fields
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_tasklist_matches_tunnel(csv_output: &str, pid: u32) -> bool {
+    csv_output.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let fields = parse_csv_fields(trimmed);
+        if fields.len() < 2 {
+            return false;
+        }
+        let Ok(parsed_pid) = fields[1].trim().parse::<u32>() else {
+            return false;
+        };
+        if parsed_pid != pid {
+            return false;
+        }
+        let image_name = fields[0].trim().to_ascii_lowercase();
+        image_name.contains("cloudflared") || image_name.contains("tunnel-client")
+    })
+}
+
 pub async fn cleanup_stale_tunnel_process() {
     let path = tunnel_pid_file_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -3782,7 +4704,7 @@ pub async fn cleanup_stale_tunnel_process() {
     #[cfg(unix)]
     {
         let pid_str = pid.to_string();
-        let is_tunnel = Command::new("ps")
+        let is_tunnel = platform::background_tokio_command("ps")
             .args(["-p", &pid_str, "-o", "comm="])
             .output()
             .await
@@ -3794,18 +4716,39 @@ pub async fn cleanup_stale_tunnel_process() {
             })
             .unwrap_or(false);
         if is_tunnel {
-            let _ = Command::new("kill").args(["-TERM", &pid_str]).status().await;
+            let _ = platform::background_tokio_command("kill")
+                .args(["-TERM", &pid_str])
+                .status()
+                .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = Command::new("kill").args(["-KILL", &pid_str]).status().await;
+            let _ = platform::background_tokio_command("kill")
+                .args(["-KILL", &pid_str])
+                .status()
+                .await;
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status()
-            .await;
+        let pid_str = pid.to_string();
+        let filter = format!("PID eq {pid_str}");
+        let is_tunnel = platform::background_tokio_command("tasklist")
+            .args(["/FI", filter.as_str(), "/FO", "CSV", "/NH"])
+            .output()
+            .await
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                let csv = String::from_utf8_lossy(&out.stdout);
+                windows_tasklist_matches_tunnel(&csv, pid)
+            })
+            .unwrap_or(false);
+        if is_tunnel {
+            let _ = platform::background_tokio_command("taskkill")
+                .args(["/PID", pid_str.as_str(), "/F"])
+                .output()
+                .await;
+        }
     }
 
     clear_tunnel_pid_file();
@@ -3832,7 +4775,7 @@ async fn start_tunnel(
     let binary = locate_binary(mode, configured, environment_path).ok_or_else(|| {
         format!(
             "{} executable not found. Configure Binary File Path in Network & Tunnel.",
-            executable_name(mode)
+            platform::tunnel_binary_name(mode)
         )
     })?;
     let host = effective
@@ -3847,7 +4790,7 @@ async fn start_tunnel(
         .get("mcpPath")
         .and_then(Value::as_str)
         .unwrap_or("/mcp");
-    let mut command = Command::new(&binary);
+    let mut command = platform::background_tokio_command(&binary);
     if let Some(path) = environment_path {
         command.env("PATH", path);
     }
@@ -3867,7 +4810,7 @@ async fn start_tunnel(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if !config_path.trim().is_empty() {
-                let expanded_cf = expand_home(config_path.trim());
+                let expanded_cf = platform::expand_home(config_path.trim());
                 command.arg("--config").arg(expanded_cf);
             }
             command.arg("run");
@@ -4322,10 +5265,57 @@ mod tests {
         assert!(tunnel_line_is_ready("openai", "tunnel connected"));
     }
 
+    #[test]
+    fn windows_tasklist_matches_tunnel_verifies_image_name_and_exact_pid() {
+        assert!(windows_tasklist_matches_tunnel(
+            "\"cloudflared.exe\",\"4321\",\"Console\",\"1\",\"12,340 K\"",
+            4321
+        ));
+        assert!(windows_tasklist_matches_tunnel(
+            "\"TUNNEL-CLIENT.EXE\",\"9876\",\"Services\",\"0\",\"8,192 K\"\r\n",
+            9876
+        ));
+        assert!(!windows_tasklist_matches_tunnel(
+            "\"notepad.exe\",\"4321\",\"Console\",\"1\",\"4,000 K\"",
+            4321
+        ));
+        assert!(!windows_tasklist_matches_tunnel(
+            "\"cloudflared.exe\",\"43210\",\"Console\",\"1\",\"12,340 K\"",
+            4321
+        ));
+        assert!(!windows_tasklist_matches_tunnel(
+            "INFO: No tasks are running which match the specified criteria.",
+            4321
+        ));
+        assert!(!windows_tasklist_matches_tunnel("", 4321));
+    }
+
+    #[test]
+    fn locate_binary_delegates_to_platform_discovery() {
+        let dir = std::env::temp_dir().join(format!("aura-runtime-locate-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let custom = dir.join("custom-cloudflared");
+        fs::write(&custom, "#!/bin/sh\nexit 0\n").expect("write custom binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&custom).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&custom, perms).expect("chmod");
+        }
+
+        let configured = custom.to_string_lossy().to_string();
+        assert_eq!(
+            locate_binary("cloudflare-named", &configured, None),
+            Some(custom)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn tunnel_startup_rejects_early_process_exit() {
-        let mut child = Command::new("/bin/sh")
+        let mut child = platform::background_tokio_command("/bin/sh")
             .args(["-c", "exit 7"])
             .spawn()
             .expect("spawn test child");
@@ -4339,7 +5329,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn tunnel_startup_accepts_explicit_ready_signal() {
-        let mut child = Command::new("/bin/sh")
+        let mut child = platform::background_tokio_command("/bin/sh")
             .args(["-c", "sleep 30"])
             .spawn()
             .expect("spawn test child");
@@ -5256,6 +6246,753 @@ mod tests {
         assert_eq!(status, 403);
         assert!(!headers.contains_key("access-control-allow-origin"));
 
+        cancel.cancel();
+        let _ = handle.await;
+        let _ = fs::remove_dir_all(temp_root);
+    }
+
+    fn create_fake_pi_fixture(base: &Path, fs_root: &Path) -> PathBuf {
+        let pkg_root = base.join("global/v11/hash/node_modules/@earendil-works/pi-coding-agent");
+        let bin_dir = base.join("bin");
+        let shim_path = bin_dir.join("pi");
+        let cli_js = pkg_root.join("dist/bundle/cli.js");
+        let index_js = pkg_root.join("dist/index.js");
+
+        fs::create_dir_all(fs_root).expect("fs_root");
+        fs::create_dir_all(cli_js.parent().expect("bundle dir")).expect("bundle dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::write(
+            pkg_root.join("package.json"),
+            json!({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": "1.5.2",
+                "type": "module",
+                "exports": { ".": { "import": "./dist/index.js" } }
+            })
+            .to_string(),
+        )
+        .expect("package.json");
+        fs::write(&cli_js, "// cli").expect("cli.js");
+        fs::write(
+            &shim_path,
+            format!("#!/bin/sh\n# cmd-shim-target={}\n", cli_js.display()),
+        )
+        .expect("shim");
+        fs::write(
+            &index_js,
+            r#"
+export const SessionManager = { inMemory(cwd) { return { cwd }; } };
+export function getAgentDir() { return process.cwd(); }
+export const SettingsManager = { create() { return {}; } };
+export class DefaultResourceLoader {
+  constructor(opts) { this.extensionFactories = opts.extensionFactories || []; }
+  async reload() {}
+  getSkills() { return { skills: [] }; }
+}
+export function createCodemodeExtension(opts = {}) {
+  return (pi) => {
+    pi.registerTool({
+      name: 'codemode',
+      description: 'codemode',
+      parameters: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } } },
+      exposure: 'model-only',
+      defaultActive: false,
+      prepareLoadout(loadout) {
+        const names = loadout.callable.map(t => t.name).sort().join(',');
+        return { descriptions: { codemode: `mode=${opts.mode} callable=[${names}]` } };
+      },
+      async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+        const callable = ctx.tools.map(t => t.name);
+        if (!callable.includes(params.tool)) {
+          return { content: [{ type: 'text', text: `not-callable:${params.tool}` }], isError: true };
+        }
+        const outcome = await ctx.executeTool(params.tool, params.args || {});
+        return { content: outcome.result?.content || [], isError: outcome.isError };
+      }
+    });
+  };
+}
+export function createToolSearchExtension() { return () => {}; }
+export function createMcpExtension() { return () => {}; }
+export async function createAgentSession(options = {}) {
+  const registry = new Map();
+  const defs = new Map();
+  const handlers = new Map();
+  let active = [];
+  const mkTool = (name) => ({
+    name, description: `${name} tool`, parameters: { type: 'object', properties: {} }, exposure: 'direct',
+    async execute() { return { content: [{ type: 'text', text: `ran:${name}` }], details: {} }; }
+  });
+  for (const t of [mkTool('read'), mkTool('replace'), mkTool('write')]) {
+    defs.set(t.name, t);
+    registry.set(t.name, t);
+  }
+  const runner = {
+    hasHandlers(type) { return (handlers.get(type) || []).length > 0; },
+    async emitToolCall(event) {
+      for (const h of handlers.get('tool_call') || []) {
+        const res = await h(event, {});
+        if (res && res.block) return res;
+      }
+      return undefined;
+    },
+    async emit(event) {
+      for (const h of handlers.get(event.type) || []) {
+        await h(event, {});
+      }
+    },
+    createToolContext(callId) {
+      return {
+        get tools() { return session._getCallableTools(); },
+        async executeTool(name, args) {
+          const blocked = await session._beforeToolCall({ toolCall: { id: `${callId}/1`, name }, args }, callId);
+          if (blocked && blocked.block) {
+            return { result: { content: [{ type: 'text', text: blocked.reason }] }, isError: true };
+          }
+          const t = registry.get(name);
+          const result = await t.execute(`${callId}/1`, args);
+          return { result, isError: Boolean(result.isError) };
+        }
+      };
+    }
+  };
+  const api = {
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+    },
+    registerTool(def) {
+      defs.set(def.name, def);
+      registry.set(def.name, {
+        ...def,
+        execute: (id, args, sig, onUpd, ctx) => def.execute(id, args, sig, onUpd, ctx ?? runner.createToolContext(id))
+      });
+    }
+  };
+  for (const item of options.resourceLoader?.extensionFactories || []) {
+    const factory = typeof item === 'function' ? item : item.factory;
+    await factory(api);
+  }
+  const session = {
+    state: { tools: [] },
+    _toolRegistry: registry,
+    _toolDefinitions: new Map([...defs.entries()].map(([k, v]) => [k, { definition: v }])),
+    _getToolExposure(name) { return defs.get(name)?.exposure || 'direct'; },
+    _findLastAssistantMessage() { return undefined; },
+    _getCallableTools(act = new Set(active)) {
+      return [...registry.values()].filter(t => {
+        const exp = defs.get(t.name)?.exposure || 'direct';
+        return exp === 'codemode' || exp === 'deferred' || (exp === 'direct' && act.has(t.name));
+      });
+    },
+    async _beforeToolCall({ toolCall, args }, parentId) {
+      return runner.emitToolCall({ type: 'tool_call', toolName: toolCall.name, toolCallId: toolCall.id, ...(parentId ? { parentToolCallId: parentId } : {}), input: args });
+    },
+    async _afterToolCall() { return undefined; },
+    async bindExtensions() { await runner.emit({ type: 'session_start' }); },
+    getAllTools() { return [...defs.values()].map(d => ({ name: d.name, description: d.description, sourceInfo: { source: 'fixture' } })); },
+    getToolDefinition(name) { return defs.get(name); },
+    resourceLoader: options.resourceLoader,
+    setActiveToolsByName(names) {
+      active = [...names];
+      session.state.tools = active.map(n => registry.get(n)).filter(Boolean);
+    },
+    getActiveToolNames() { return [...active]; },
+    extensionRunner: runner,
+    dispose() {}
+  };
+  return { session };
+}
+"#,
+        )
+        .expect("fake index.js");
+        shim_path
+    }
+
+    fn parse_mcp_json_rpc_body(raw: &str) -> Value {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            return v;
+        }
+        for line in raw.lines() {
+            if let Some(data) = line.strip_prefix("data: ") {
+                if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    return v;
+                }
+            }
+        }
+        panic!("Unable to parse MCP response body: {raw}");
+    }
+
+    #[tokio::test]
+    async fn aura_config_top_level_exposure_across_core_hybrid_and_only_modes() {
+        let node_available = platform::background_tokio_command("node")
+            .arg("--version")
+            .output()
+            .await
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            eprintln!("Skipping multi-mode aura_config test because node is unavailable.");
+            return;
+        }
+
+        let temp_root = std::env::temp_dir().join(format!("aura-modes-test-{}", Uuid::new_v4()));
+        let fs_root = temp_root.join("workspace");
+        let shim_path = create_fake_pi_fixture(&temp_root, &fs_root);
+
+        // 1. Core mode: aura_config IS exposed at top-level with non-object-locked value schema
+        let mut core_cfg = config::effective(&config::default_config(), None);
+        core_cfg["piEnabled"] = json!(false);
+        core_cfg["defaultCapabilitiesEnabled"] = json!(true);
+        core_cfg["defaultTools"] = json!(["list_skills"]);
+        core_cfg["fsRoot"] = json!(fs_root);
+        let core_server = AuraMcpServer::new(None, core_cfg.clone(), None);
+        let core_tool = core_server
+            .get_tool("aura_config")
+            .expect("aura_config must be exposed in Core mode");
+        let value_prop = core_tool
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("value"))
+            .expect("value property in schema");
+        let any_of = value_prop
+            .get("anyOf")
+            .and_then(Value::as_array)
+            .expect("value schema must preserve anyOf (not flattened to object)");
+        assert!(any_of.iter().any(|v| v.get("type") == Some(&json!("string"))));
+        assert!(any_of.iter().any(|v| v.get("type") == Some(&json!("boolean"))));
+        assert!(any_of.iter().any(|v| v.get("type") == Some(&json!("number"))));
+        assert!(any_of.iter().any(|v| v.get("type") == Some(&json!("array"))));
+        assert!(any_of.iter().any(|v| v.get("type") == Some(&json!("object"))));
+        assert!(core_server.get_tool("request_capabilities").is_none());
+        assert!(core_server.get_tool("describe_pi_tool").is_none());
+        assert!(core_server.get_tool("execute_pi_tool").is_none());
+
+        // 2. Pi Hybrid mode: aura_config NOT in top-level tools/list or get_tool (+0 top-level tools)
+        let mut hybrid_cfg = core_cfg.clone();
+        hybrid_cfg["piEnabled"] = json!(true);
+        hybrid_cfg["piCodemodeMode"] = json!("hybrid");
+        hybrid_cfg["piBinaryPath"] = json!(shim_path);
+        hybrid_cfg["piTools"] = json!(["read", "replace", "write"]);
+        let hybrid_bridge = Arc::new(
+            PiBridge::initialize(&hybrid_cfg)
+                .await
+                .expect("hybrid Pi bridge"),
+        );
+        let hybrid_server = AuraMcpServer::new(None, hybrid_cfg.clone(), Some(hybrid_bridge.clone()));
+        assert!(hybrid_server.get_tool("aura_config").is_none());
+        assert!(hybrid_server.get_tool("read_file").is_none());
+        let hybrid_cm = hybrid_server.get_tool("codemode").expect("codemode");
+        assert!(hybrid_cm
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .contains("aura_config"));
+        hybrid_bridge.shutdown().await;
+
+        // 3. Pi Codemode-Only mode: aura_config NOT in top-level tools/list or get_tool
+        let mut only_cfg = hybrid_cfg.clone();
+        only_cfg["piCodemodeMode"] = json!("only");
+        let only_bridge = Arc::new(
+            PiBridge::initialize(&only_cfg)
+                .await
+                .expect("only Pi bridge"),
+        );
+        let only_server = AuraMcpServer::new(None, only_cfg.clone(), Some(only_bridge.clone()));
+        assert!(only_server.get_tool("aura_config").is_none());
+        assert!(only_server.get_tool("read").is_none());
+        assert!(only_server.get_tool("codemode").is_some());
+
+        // Verify via HTTP MCP server that tools/list omits aura_config and tools/call rejects direct aura_config
+        let auth_store = Arc::new(AuthStore::load_from(temp_root.join("tokens.json")));
+        let issued = auth_store.issue_tokens("test").await.expect("tokens");
+        let access = issued["access_token"].as_str().expect("access");
+        let mcp_path = "/pi-only-mcp";
+        let live_cfg = Arc::new(std::sync::RwLock::new(only_cfg));
+        let live_pi = Arc::new(std::sync::RwLock::new(Some(only_bridge.clone())));
+        let ctrl = RuntimeControl::new_for_test(
+            temp_root.join("aura-config.json"),
+            true,
+            live_cfg.clone(),
+            live_pi.clone(),
+        );
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(true)
+            .with_json_response(true)
+            .with_allowed_hosts(vec!["127.0.0.1".to_string()]);
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || {
+                    Ok(AuraMcpServer::new_live(
+                        None,
+                        live_cfg.clone(),
+                        live_pi.clone(),
+                        ctrl.clone(),
+                    ))
+                },
+                Default::default(),
+                stream_config,
+            );
+        let web_state = Arc::new(WebState {
+            auth: auth_store,
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new("https://mcp.example.com/pi-only-mcp".into())),
+            admin_secret_marker: Some("test:pw".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            vec!["http://localhost".into()],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let auth_hdr = format!("Bearer {access}");
+        let (status, headers, _) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("Authorization", &auth_hdr),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let session_id = headers.get("mcp-session-id").expect("session").clone();
+
+        let (status, _, list_body) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("Authorization", &auth_hdr),
+                ("mcp-session-id", &session_id),
+            ],
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let list_json = parse_mcp_json_rpc_body(&list_body);
+        let tool_names = list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(tool_names, vec!["codemode"]);
+
+        let (status, _, direct_call_body) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("Authorization", &auth_hdr),
+                ("mcp-session-id", &session_id),
+            ],
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aura_config","arguments":{"action":"tree"}}}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let err_json = parse_mcp_json_rpc_body(&direct_call_body);
+        assert!(
+            err_json.get("error").is_some(),
+            "direct top-level aura_config call must be rejected in Pi mode: {direct_call_body}"
+        );
+
+        cancel.cancel();
+        let _ = handle.await;
+        only_bridge.shutdown().await;
+        let _ = fs::remove_dir_all(temp_root);
+    }
+
+    #[tokio::test]
+    async fn aura_config_live_session_set_secrets_blue_green_reload_and_delayed_restart() {
+        let node_available = platform::background_tokio_command("node")
+            .arg("--version")
+            .output()
+            .await
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            eprintln!("Skipping full aura_config integration test because node is unavailable.");
+            return;
+        }
+
+        let temp_root = std::env::temp_dir().join(format!("aura-cfg-e2e-{}", Uuid::new_v4()));
+        let fs_root = temp_root.join("workspace");
+        let shim_path = create_fake_pi_fixture(&temp_root, &fs_root);
+        let cfg_path = temp_root.join("aura-config.json");
+
+        let mut raw_cfg = config::default_config();
+        raw_cfg["fsRoot"] = json!(fs_root);
+        raw_cfg["piEnabled"] = json!(false);
+        raw_cfg["piBinaryPath"] = json!(shim_path);
+        raw_cfg["piTools"] = json!(["read", "replace", "write"]);
+        raw_cfg["defaultCapabilitiesEnabled"] = json!(true);
+        raw_cfg["defaultTools"] = json!(["list_skills", "read_skill"]);
+        raw_cfg["adminSecret"] = json!("initial-admin-secret");
+        raw_cfg["providerConfigs"]["openai"]["tunnelApiKey"] = json!("initial-openai-key");
+        config::write_to(&cfg_path, &raw_cfg).expect("write isolated config");
+
+        let effective = config::effective(&raw_cfg, None);
+        let live_cfg = Arc::new(std::sync::RwLock::new(effective));
+        let live_pi = Arc::new(std::sync::RwLock::new(None));
+
+        let auth_store = Arc::new(AuthStore::load_from(temp_root.join("tokens.json")));
+        let issued = auth_store.issue_tokens("integration-client").await.expect("tokens");
+        let access = issued["access_token"].as_str().expect("access").to_string();
+
+        let restart_calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let restart_calls_hook = restart_calls.clone();
+        let hook: RestartHook = Arc::new(move |target| {
+            restart_calls_hook.lock().unwrap().push(target);
+        });
+
+        let ctrl = RuntimeControl::new_for_test_with_auth_and_hook(
+            cfg_path.clone(),
+            true,
+            live_cfg.clone(),
+            live_pi.clone(),
+            auth_store.clone(),
+            Some(hook),
+        );
+
+        let mcp_path = "/cfg-test-mcp";
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(true)
+            .with_json_response(true)
+            .with_allowed_hosts(vec!["127.0.0.1".to_string()]);
+        let server_cfg = live_cfg.clone();
+        let server_pi = live_pi.clone();
+        let server_ctrl = ctrl.clone();
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || {
+                    Ok(AuraMcpServer::new_live(
+                        None,
+                        server_cfg.clone(),
+                        server_pi.clone(),
+                        server_ctrl.clone(),
+                    ))
+                },
+                Default::default(),
+                stream_config,
+            );
+        let web_state = Arc::new(WebState {
+            auth: auth_store.clone(),
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new("https://mcp.example.com/cfg-test-mcp".into())),
+            admin_secret_marker: Some("test:pw".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            vec!["http://localhost".into()],
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let auth_hdr = format!("Bearer {access}");
+        let (status, headers, _) = send_raw_http(
+            addr,
+            "POST",
+            mcp_path,
+            "127.0.0.1",
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("Authorization", &auth_hdr),
+            ],
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let session_id = headers.get("mcp-session-id").expect("session").clone();
+
+        let call_mcp = |id: u64, payload: Value| {
+            let auth_hdr = auth_hdr.clone();
+            let session_id = session_id.clone();
+            async move {
+                let mut req = payload;
+                req["id"] = json!(id);
+                let (status, _, body) = send_raw_http(
+                    addr,
+                    "POST",
+                    mcp_path,
+                    "127.0.0.1",
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Accept", "application/json, text/event-stream"),
+                        ("Authorization", &auth_hdr),
+                        ("mcp-session-id", &session_id),
+                    ],
+                    &req.to_string(),
+                )
+                .await;
+                assert_eq!(status, 200, "body={body}");
+                parse_mcp_json_rpc_body(&body)
+            }
+        };
+
+        // 1. Core mode lists aura_config, list_skills, read_skill
+        let list_1 = call_mcp(2, json!({"jsonrpc":"2.0","method":"tools/list","params":{}})).await;
+        let names_1 = list_1["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(names_1.contains(&"aura_config"));
+        assert!(names_1.contains(&"list_skills"));
+        assert!(names_1.contains(&"read_skill"));
+
+        // 2. Verify redacted OAuth & secret reads via aura_config
+        let get_oauth = call_mcp(
+            3,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"get","path":"/runtime/oauth"}}}),
+        )
+        .await;
+        let oauth_text = get_oauth["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!oauth_text.contains(&access), "raw access token must never appear");
+        let oauth_val: Value = serde_json::from_str(oauth_text).unwrap();
+        assert_eq!(oauth_val["value"]["activeTokenCount"], 1);
+
+        // 3. Dry-run does NOT touch disk or live config
+        let dry_res = call_mcp(
+            4,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"set","path":"/ui/language","value":"zh-CN","dry_run":true}}}),
+        )
+        .await;
+        let dry_val: Value =
+            serde_json::from_str(dry_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dry_val["dryRun"], true);
+        assert_eq!(dry_val["applied"], false);
+        assert_eq!(config::load_from(&cfg_path)["language"], "en");
+
+        // 4. Write-only secret set & log sanitization NEVER leak plaintext
+        let (log_params, secret_set_res) = run_aura_config_with_logging_prep(
+            &live_cfg,
+            &live_pi,
+            Some(&ctrl),
+            AuraConfigInput {
+                action: "set".into(),
+                path: Some("/security/adminSecret".into()),
+                value: Some(json!("super-secret-value-xyz")),
+                dry_run: Some(false),
+                target: None,
+            },
+        )
+        .await;
+        let secret_out = secret_set_res.expect("wo secret set succeeds");
+        assert!(!serde_json::to_string(&log_params)
+            .unwrap()
+            .contains("super-secret-value-xyz"));
+        assert!(!serde_json::to_string(&secret_out)
+            .unwrap()
+            .contains("super-secret-value-xyz"));
+        assert_eq!(secret_out["previousConfigured"], true);
+        assert_eq!(secret_out["configured"], true);
+
+        // 5. Writable security & connection settings update disk AND live session tools/list immediately
+        let _ = call_mcp(
+            5,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"set","path":"/security/shellPolicy","value":"allowlist"}}}),
+        )
+        .await;
+        let _ = call_mcp(
+            6,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"set","path":"/security/shellAllowlist","value":["echo"]}}}),
+        )
+        .await;
+        let _ = call_mcp(
+            7,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"set","path":"/mcp/defaultTools","value":["list_skills"]}}}),
+        )
+        .await;
+        assert_eq!(config::load_from(&cfg_path)["shellPolicy"], "allowlist");
+
+        let list_2 = call_mcp(8, json!({"jsonrpc":"2.0","method":"tools/list","params":{}})).await;
+        let names_2 = list_2["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(names_2.contains(&"aura_config"));
+        assert!(names_2.contains(&"list_skills"));
+        assert!(!names_2.contains(&"read_skill"));
+
+        // 6. External disk edit + reload(target="config") syncs into live session
+        let mut edited = config::load_from(&cfg_path);
+        edited["defaultTools"] = json!(["read_skill"]);
+        config::write_to(&cfg_path, &edited).unwrap();
+        let _ = call_mcp(
+            9,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"reload","target":"config"}}}),
+        )
+        .await;
+        let list_3 = call_mcp(10, json!({"jsonrpc":"2.0","method":"tools/list","params":{}})).await;
+        let names_3 = list_3["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(names_3.contains(&"read_skill"));
+        assert!(!names_3.contains(&"list_skills"));
+
+        // 7. Enable Pi mode and hot-reload -> EXISTING session switches to Pi codemode-only (+0 top-level aura_config)
+        let _ = call_mcp(
+            11,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"set","path":"/pi/enabled","value":true}}}),
+        )
+        .await;
+        let _ = call_mcp(
+            12,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"set","path":"/pi/codemodeMode","value":"only"}}}),
+        )
+        .await;
+        let reload_pi_res = call_mcp(
+            13,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"aura_config","arguments":{"action":"reload","target":"pi"}}}),
+        )
+        .await;
+        let reload_pi_json: Value = serde_json::from_str(
+            reload_pi_res["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reload_pi_json["available"], true);
+        assert_eq!(reload_pi_json["active"], true);
+
+        let list_4 = call_mcp(14, json!({"jsonrpc":"2.0","method":"tools/list","params":{}})).await;
+        let names_4 = list_4["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names_4, vec!["codemode"]);
+
+        // 8. Blue-Green Pi Reload called FROM INSIDE codemode (hostToolCall) returns cleanly and swaps bridge!
+        let ptr_before = live_pi
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|p| Arc::as_ptr(p) as usize)
+            .expect("live_pi active");
+        let bg_reload_res = call_mcp(
+            15,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"tools/call",
+                "params":{
+                    "name":"codemode",
+                    "arguments":{
+                        "tool":"aura_config",
+                        "args":{"action":"reload","target":"pi"}
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_ne!(bg_reload_res["result"]["isError"], true, "res={bg_reload_res}");
+        let bg_text = bg_reload_res["result"]["content"][0]["text"].as_str().unwrap();
+        let bg_json: Value = serde_json::from_str(bg_text).unwrap();
+        assert_eq!(bg_json["available"], true);
+        assert_eq!(bg_json["target"], "pi");
+        let ptr_after = live_pi
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|p| Arc::as_ptr(p) as usize)
+            .expect("live_pi replaced");
+        assert_ne!(ptr_before, ptr_after, "Blue-Green reload must swap PiBridge");
+
+        // 9. Delayed Restart via codemode -> aura_config returns immediately and fires after 250ms
+        let restart_res = call_mcp(
+            16,
+            json!({
+                "jsonrpc":"2.0",
+                "method":"tools/call",
+                "params":{
+                    "name":"codemode",
+                    "arguments":{
+                        "tool":"aura_config",
+                        "args":{"action":"restart","target":"tunnel"}
+                    }
+                }
+            }),
+        )
+        .await;
+        let restart_json: Value = serde_json::from_str(
+            restart_res["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restart_json["ok"], true);
+        assert_eq!(restart_json["scheduled"], true);
+        assert_eq!(restart_json["delayMs"], 250);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            restart_calls.lock().unwrap().as_slice(),
+            &["tunnel".to_string()]
+        );
+
+        // 10. Disable Pi from inside codemode and reload -> switches existing session back to Core mode
+        let _ = call_mcp(
+            17,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"codemode","arguments":{"tool":"aura_config","args":{"action":"set","path":"/pi/enabled","value":false}}}}),
+        )
+        .await;
+        let disable_reload = call_mcp(
+            18,
+            json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"codemode","arguments":{"tool":"aura_config","args":{"action":"reload","target":"pi"}}}}),
+        )
+        .await;
+        assert_ne!(disable_reload["result"]["isError"], true, "res={disable_reload}");
+        let list_5 = call_mcp(19, json!({"jsonrpc":"2.0","method":"tools/list","params":{}})).await;
+        let names_5 = list_5["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(names_5.contains(&"aura_config"));
+        assert!(!names_5.contains(&"codemode"));
+
+        // Allow blue-green delayed shutdowns (450ms) to complete cleanly before removing temp dir
+        tokio::time::sleep(Duration::from_millis(550)).await;
         cancel.cancel();
         let _ = handle.await;
         let _ = fs::remove_dir_all(temp_root);

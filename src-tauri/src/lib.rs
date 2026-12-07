@@ -1,6 +1,8 @@
 mod config;
+mod config_tree;
 mod http_logger;
 mod pi;
+mod platform;
 mod runtime;
 mod security;
 mod skills;
@@ -9,8 +11,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
-    path::{Path, PathBuf},
+    fs,
+    path::PathBuf,
 };
 use tauri::Manager;
 
@@ -28,23 +30,9 @@ struct BinaryPathOption {
     detected: bool,
 }
 
-fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn resolve_home_path(input: &str) -> PathBuf {
-    if input == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = input.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(input)
-}
-
 #[cfg(target_os = "macos")]
 fn interface_display_names() -> HashMap<String, String> {
-    let output = match std::process::Command::new("/usr/sbin/networksetup")
+    let output = match platform::background_std_command("/usr/sbin/networksetup")
         .arg("-listallhardwareports")
         .output()
     {
@@ -88,9 +76,9 @@ fn valid_hostname(hostname: &str) -> bool {
 
 fn inspect_cloudflare_config(custom_path: &str) -> Value {
     let path = if custom_path.trim().is_empty() {
-        home_dir().join(".cloudflared").join("config.yml")
+        platform::home_dir().join(".cloudflared").join("config.yml")
     } else {
-        resolve_home_path(custom_path.trim())
+        platform::expand_home(custom_path)
     };
     let display_path = path.to_string_lossy().to_string();
     let metadata = match fs::metadata(&path) {
@@ -167,7 +155,7 @@ fn inspect_cloudflare_config(custom_path: &str) -> Value {
 }
 
 fn discover_cloudflare_configs_impl() -> Vec<String> {
-    let dot_folder = home_dir().join(".cloudflared");
+    let dot_folder = platform::home_dir().join(".cloudflared");
     let mut candidates = vec![
         dot_folder.join("config.yml"),
         dot_folder.join("config.yaml"),
@@ -201,163 +189,18 @@ fn discover_cloudflare_configs_impl() -> Vec<String> {
         .collect()
 }
 
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|meta| meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn tunnel_binary_name(mode: &str) -> &'static str {
-    if mode == "openai" {
-        #[cfg(target_os = "windows")]
-        return "tunnel-client.exe";
-        #[cfg(not(target_os = "windows"))]
-        return "tunnel-client";
-    }
-    #[cfg(target_os = "windows")]
-    return "cloudflared.exe";
-    #[cfg(not(target_os = "windows"))]
-    return "cloudflared";
-}
-
-fn common_binary_dirs() -> Vec<PathBuf> {
-    let home = home_dir();
-    let mut dirs = vec![
-        home.join(".local/bin"),
-        home.join("bin"),
-        home.join("go/bin"),
-        home.join(".cargo/bin"),
-    ];
-    #[cfg(target_os = "macos")]
-    dirs.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-    ]);
-    #[cfg(target_os = "linux")]
-    dirs.extend([
-        PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/snap/bin"),
-    ]);
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
-            let base = PathBuf::from(local_app_data);
-            dirs.push(base.join("Programs/tunnel-client"));
-            dirs.push(base.join("cloudflared"));
-        }
-        if let Some(program_files) = env::var_os("ProgramFiles") {
-            let base = PathBuf::from(program_files);
-            dirs.push(base.join("tunnel-client"));
-            dirs.push(base.join("cloudflared"));
-        }
-        if let Some(program_files_x86) = env::var_os("ProgramFiles(x86)") {
-            dirs.push(PathBuf::from(program_files_x86).join("cloudflared"));
-        }
-    }
-    dirs
-}
-
-fn default_binary_paths(mode: &str) -> Vec<PathBuf> {
-    let home = home_dir();
-    let name = tunnel_binary_name(mode);
-    #[cfg(target_os = "macos")]
-    {
-        if mode == "openai" {
-            return vec![
-                home.join(".local/bin").join(name),
-                home.join("bin").join(name),
-                home.join("go/bin").join(name),
-                PathBuf::from("/opt/homebrew/bin/tunnel-client"),
-                PathBuf::from("/usr/local/bin/tunnel-client"),
-            ];
-        }
-        return vec![
-            PathBuf::from("/opt/homebrew/bin/cloudflared"),
-            PathBuf::from("/usr/local/bin/cloudflared"),
-            PathBuf::from("/usr/bin/cloudflared"),
-        ];
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if mode == "openai" {
-            return vec![
-                home.join(".local/bin").join(name),
-                home.join("bin").join(name),
-                home.join("go/bin").join(name),
-                PathBuf::from("/usr/local/bin/tunnel-client"),
-                PathBuf::from("/usr/bin/tunnel-client"),
-            ];
-        }
-        return vec![
-            PathBuf::from("/usr/local/bin/cloudflared"),
-            PathBuf::from("/usr/bin/cloudflared"),
-            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/cloudflared"),
-            PathBuf::from("/snap/bin/cloudflared"),
-        ];
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let local = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData/Local"));
-        let program_files = env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        if mode == "openai" {
-            return vec![
-                local.join("Programs/tunnel-client").join(name),
-                program_files.join("tunnel-client").join(name),
-                home.join(".local/bin").join(name),
-                home.join("bin").join(name),
-                home.join("go/bin").join(name),
-            ];
-        }
-        let program_files_x86 = env::var_os("ProgramFiles(x86)")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
-        return vec![
-            program_files_x86.join("cloudflared").join(name),
-            program_files.join("cloudflared").join(name),
-            local.join("cloudflared").join(name),
-            home.join("bin").join(name),
-        ];
-    }
-}
-
 fn discover_tunnel_binaries_impl(mode: &str) -> Vec<BinaryPathOption> {
-    let name = tunnel_binary_name(mode);
+    let name = platform::tunnel_binary_name(mode);
     let configured_path = config::load()
         .get("environmentPath")
         .and_then(Value::as_str)
         .filter(|path| !path.trim().is_empty())
         .map(ToOwned::to_owned);
-    let path_value = configured_path
-        .map(std::ffi::OsString::from)
-        .or_else(|| env::var_os("PATH"))
-        .unwrap_or_default();
-    let mut search_dirs: Vec<PathBuf> = env::split_paths(&path_value).collect();
-    let common_dirs = common_binary_dirs();
-    search_dirs.extend(common_dirs.iter().cloned());
 
     let mut seen = HashSet::new();
     let mut options = Vec::new();
-    for dir in search_dirs {
-        let candidate = dir.join(name);
-        if is_executable_file(&candidate) {
+    for candidate in platform::default_tunnel_binary_paths(mode, configured_path.as_deref()) {
+        if platform::is_executable_file(&candidate) {
             let path = candidate.to_string_lossy().to_string();
             if seen.insert(path.clone()) {
                 options.push(BinaryPathOption {
@@ -367,11 +210,12 @@ fn discover_tunnel_binaries_impl(mode: &str) -> Vec<BinaryPathOption> {
             }
         }
     }
-    for candidate in default_binary_paths(mode) {
+    for dir in platform::common_tunnel_binary_dirs(mode) {
+        let candidate = dir.join(name);
         let path = candidate.to_string_lossy().to_string();
         if seen.insert(path.clone()) {
             options.push(BinaryPathOption {
-                detected: is_executable_file(&candidate),
+                detected: platform::is_executable_file(&candidate),
                 path,
             });
         }
@@ -418,6 +262,7 @@ fn config_for_frontend(config: &Value, mode: Option<&str>) -> Value {
             "oauthClientSecretConfigured".into(),
             Value::Bool(oauth_configured),
         );
+        root.insert("platform".into(), Value::String(std::env::consts::OS.into()));
     }
     result
 }
@@ -646,6 +491,11 @@ fn get_app_version(app: tauri::AppHandle) -> String {
 }
 
 #[tauri::command]
+fn get_platform() -> &'static str {
+    std::env::consts::OS
+}
+
+#[tauri::command]
 fn log_runtime(app: tauri::AppHandle, level: String, message: String) {
     runtime::emit_runtime(&app, &level, &message);
 }
@@ -735,8 +585,8 @@ fn pick_key_file() -> Option<String> {
 }
 
 fn validate_ssl_files_impl(cert_path: &str, key_path: &str) -> Value {
-    let cert_path = resolve_home_path(cert_path);
-    let key_path = resolve_home_path(key_path);
+    let cert_path = platform::expand_home(cert_path);
+    let key_path = platform::expand_home(key_path);
     let cert = match fs::read_to_string(&cert_path) {
         Ok(value) => value,
         Err(_) => return json!({"valid": false, "error": "SSL Certificate file does not exist"}),
@@ -769,6 +619,18 @@ pub fn run() {
         .manage(runtime::RuntimeManager::new())
         .setup(|app| {
             app.manage(QuitState(std::sync::atomic::AtomicBool::new(false)));
+            app.state::<runtime::RuntimeManager>()
+                .set_app_handle(app.handle().clone());
+
+            if let Some(window_config) = app.config().app.windows.first() {
+                let win_builder =
+                    tauri::WebviewWindowBuilder::from_config(app.handle(), window_config)?;
+                #[cfg(target_os = "macos")]
+                let win_builder = win_builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .hidden_title(true);
+                win_builder.build()?;
+            }
 
             // 1. Setup Application Menu (Top Bar)
             let reload_i =
@@ -961,6 +823,7 @@ pub fn run() {
             restart_tunnel,
             get_tokens,
             get_app_version,
+            get_platform,
             log_runtime,
             get_recent_logs,
             clear_recent_logs,

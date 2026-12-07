@@ -187,7 +187,7 @@ fn merge_missing(target: &mut Value, defaults: &Value) {
     }
 }
 
-fn load_from(path: &Path) -> Value {
+pub(crate) fn load_from(path: &Path) -> Value {
     let defaults = default_config();
     let existed = path.exists();
     let parsed = if existed {
@@ -230,42 +230,9 @@ pub fn load() -> Value {
     load_from(&config_path())
 }
 
-fn write_to(path: &Path, config: &Value) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+pub(crate) fn write_to(path: &Path, config: &Value) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(config).map_err(io::Error::other)?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("aura-config.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", Uuid::new_v4().simple()));
-    if let Err(error) = fs::write(&tmp_path, &bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            #[cfg(target_os = "windows")]
-            {
-                if path.exists() {
-                    let _ = fs::remove_file(path);
-                    if fs::rename(&tmp_path, path).is_ok() {
-                        return Ok(());
-                    }
-                }
-                let fallback = fs::write(path, &bytes);
-                let _ = fs::remove_file(&tmp_path);
-                fallback.map_err(|_| rename_err)
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = fs::remove_file(&tmp_path);
-                Err(rename_err)
-            }
-        }
-    }
+    crate::platform::atomic_write_bytes(path, &bytes)
 }
 
 pub fn write(config: &Value) -> io::Result<()> {
@@ -327,6 +294,7 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
         "piMergeSubMcps",
         "piDisabledMcpServers",
         "piAllowModelTools",
+        "piSkillsBridge",
         "clientAutoApprove",
         "piCodemodeMode",
         "fsRoot",

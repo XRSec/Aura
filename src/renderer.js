@@ -1,4 +1,6 @@
 (() => {
+  const PathUtils = window.AuraPathUtils || {};
+
   const MODE_LABELS = {
     'cloudflare-named': 'Cloudflare Named Tunnel (Recommended)',
     'cloudflare-quick': 'Cloudflare Quick Tunnel (Random URL)',
@@ -316,8 +318,28 @@
     piVersion: '',
     detectedTunnelBinary: '',
     pendingClearOauthSecret: false,
+    platform: typeof PathUtils.detectPlatform === 'function' ? PathUtils.detectPlatform() : 'linux',
     domReady: false
   };
+
+  function applyPlatformClass(os) {
+    const norm = typeof PathUtils.normalizePlatform === 'function'
+      ? (PathUtils.normalizePlatform(os) || 'linux')
+      : (os || 'linux');
+    state.platform = norm;
+    const rootEl = document.documentElement;
+    if (rootEl?.classList) {
+      rootEl.classList.remove('is-macos', 'is-windows', 'is-linux');
+      rootEl.classList.add(typeof PathUtils.platformClassName === 'function' ? PathUtils.platformClassName(norm) : `is-${norm}`);
+    }
+    document.querySelectorAll('.sidebar-traffic-bar, .sidebar-brand, .workspace-topbar').forEach(el => {
+      if (norm === 'macos') {
+        el.setAttribute('data-tauri-drag-region', '');
+      } else {
+        el.removeAttribute('data-tauri-drag-region');
+      }
+    });
+  }
 
   let savedSnapshot = null;
   let mcpInstructionDefaults = { basic: '', pi: '' };
@@ -462,74 +484,22 @@
     return ordered;
   }
 
+  function getConfiguredFsRoot() {
+    return savedSnapshot?.fsRoot || document.getElementById("fs-root")?.value || "";
+  }
+
   function formatCompactPath(rawPath) {
-    let p = String(rawPath || "").trim().replace(/^file:\/\//i, "").replace(/\\/g, "/");
-    if (!p) return "";
-    const cfgRoot = String(savedSnapshot?.fsRoot || document.getElementById("fs-root")?.value || "")
-      .trim()
-      .replace(/\\/g, "/")
-      .replace(/\/+$/, "");
-    if (cfgRoot && cfgRoot !== "~" && !/^\/(?:Users|home)\/[^/]+$/i.test(cfgRoot) && p.startsWith(cfgRoot + "/")) {
-      return p.slice(cfgRoot.length + 1);
+    if (typeof PathUtils.formatCompactPath === "function") {
+      return PathUtils.formatCompactPath(rawPath, getConfiguredFsRoot());
     }
-    const wsMatch = /^(?:\/(?:Users|home)\/[^/]+|~)\/(?:IDEA\.localized|Projects|Repos|Workspace|Workspaces|Code|Developer|GitHub|work|dev)\/[^/]+\/(.+)$/i.exec(p);
-    if (wsMatch?.[1]) return wsMatch[1];
-    const markerMatch = /^(?:\/(?:Users|home)\/[^/]+|~)\/(?:.+\/)?[^/]+\/((?:src-tauri|src|packages|apps|crates|docs|scripts|tests|\.github)\/.+|Cargo\.toml|package\.json|README[^/]*)$/i.exec(p);
-    if (markerMatch?.[1]) return markerMatch[1];
-    const homeMatch = /^\/(?:Users|home)\/[^/]+\/(.+)$/.exec(p);
-    if (homeMatch?.[1]) return `~/${homeMatch[1]}`;
-    return p;
+    return String(rawPath || "").trim();
   }
 
   function extractCodemodeFirstPath(entry) {
-    const candidates = [];
-    if (typeof entry?.firstPath === "string" && entry.firstPath.trim()) {
-      candidates.push(entry.firstPath.trim());
+    if (typeof PathUtils.extractCodemodeFirstPath === "function") {
+      return PathUtils.extractCodemodeFirstPath(entry, getConfiguredFsRoot());
     }
-    const params = entry?.params || {};
-    const code = typeof params.code === "string"
-      ? params.code
-      : (typeof params.script === "string" ? params.script : "");
-    let rootVarValue = "";
-    if (code) {
-      const vars = new Map();
-      const varRe = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(["'`])([^"'`\n]+)\2/g;
-      let vm;
-      while ((vm = varRe.exec(code)) !== null) {
-        vars.set(vm[1], vm[3]);
-      }
-      rootVarValue = vars.get("root") || "";
-      const resolveTpl = str => str.replace(/\$\{\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\}/g, (_, k) => vars.get(k) ?? "");
-
-      const propRe = /\b(?:path|file|filePath|newFilePath)\s*:\s*(["'`])([^"'`\n]+)\1/g;
-      let pm;
-      while ((pm = propRe.exec(code)) !== null) {
-        const resolved = resolveTpl(pm[2]).trim();
-        if (resolved) candidates.push(resolved);
-      }
-      const arrRe = /\bpaths\s*:\s*\[\s*(["'`])([^"'`\n]+)\1/g;
-      while ((pm = arrRe.exec(code)) !== null) {
-        const resolved = resolveTpl(pm[2]).trim();
-        if (resolved) candidates.push(resolved);
-      }
-      const specKeyRe = /["']((?:src-tauri|src|packages|apps|crates|docs|scripts)\/[^"'\s]+)["']\s*:/g;
-      while ((pm = specKeyRe.exec(code)) !== null) {
-        candidates.push(pm[1]);
-      }
-      const strPathRe = /(?:\$\{[A-Za-z_$][A-Za-z0-9_$]*\}\/|\/(?:Users|home)\/[^"\s'`]+\/|~\/[^"\s'`]+\/)[^"\s'`;)]+/g;
-      while ((pm = strPathRe.exec(code)) !== null) {
-        const resolved = resolveTpl(pm[0]).trim();
-        if (resolved && !resolved.endsWith("/")) candidates.push(resolved);
-      }
-    }
-    const filtered = candidates.filter(item =>
-      item &&
-      item !== rootVarValue &&
-      !item.includes("/target/aura_") &&
-      !item.startsWith("/tmp/")
-    );
-    const chosen = filtered[0] || candidates.find(item => item && item !== rootVarValue) || "";
-    return chosen ? formatCompactPath(chosen) : "";
+    return "";
   }
 
   function getLogSearchIndex(stream, entry) {
@@ -2685,7 +2655,10 @@
       const autoHint = document.createElement('span');
       autoHint.style.color = 'var(--text-tertiary)';
       autoHint.style.fontSize = '11.5px';
-      autoHint.textContent = detected?.path || (mode === 'openai' ? 'tunnel-client' : 'cloudflared');
+      const fallbackBin = typeof PathUtils.tunnelBinaryFallback === 'function'
+        ? PathUtils.tunnelBinaryFallback(mode, state.platform)
+        : (mode === 'openai' ? 'tunnel-client' : 'cloudflared');
+      autoHint.textContent = detected?.path || fallbackBin;
       autoOpt.append(autoText, autoHint);
       autoOpt.addEventListener('click', e => {
         e.stopPropagation();
@@ -2823,8 +2796,29 @@
     }
     const binaryInput = document.getElementById('openai-binary-path');
     if (binaryInput) {
-      const binName = state.detectedTunnelBinary || (state.tunnelMode === 'openai' ? 'tunnel-client' : 'cloudflared');
+      const fallbackBin = typeof PathUtils.tunnelBinaryFallback === 'function'
+        ? PathUtils.tunnelBinaryFallback(state.tunnelMode, state.platform)
+        : (state.tunnelMode === 'openai' ? 'tunnel-client' : 'cloudflared');
+      const binName = state.detectedTunnelBinary || fallbackBin;
       binaryInput.placeholder = `${t('Auto detect')}: ${binName}`;
+    }
+    if (typeof PathUtils.getPlatformPlaceholders === 'function') {
+      const placeholders = PathUtils.getPlatformPlaceholders(state.platform, state.lang);
+      const fieldMap = {
+        'fs-root': placeholders.fsRoot,
+        'pi-binary-path': placeholders.piBinaryPath,
+        'cf-config-path': placeholders.cfConfigPath,
+        'custom-ssl-cert-path': placeholders.customSslCertPath,
+        'custom-ssl-key-path': placeholders.customSslKeyPath,
+        'shell-allow': placeholders.shellAllow,
+        'shell-deny': placeholders.shellDeny
+      };
+      for (const [id, text] of Object.entries(fieldMap)) {
+        const el = document.getElementById(id);
+        if (el && typeof text === 'string') {
+          el.placeholder = text;
+        }
+      }
     }
   }
 
@@ -3043,6 +3037,25 @@
     }
     if (cls.tool) {
       const params = entry.params || {};
+      if (cls.tool === 'aura_config') {
+        const action = String(params.action || '').trim();
+        if (action === 'reload') {
+          return `reload (${params.target || 'pi'})`;
+        }
+        if (action === 'restart') {
+          return `restart (${params.target || 'all'})`;
+        }
+        if (action === 'tree') {
+          return `tree ${params.path || '/'}`;
+        }
+        if (action === 'get') {
+          return `get ${params.path || '/'}`;
+        }
+        if (action === 'set') {
+          return `set${params.path ? ` ${params.path}` : ''}${params.dry_run ? ' (dry-run)' : ''}`;
+        }
+        if (action) return action;
+      }
       if (params.command) return String(params.command);
       const compactFile = params.path ? formatCompactPath(params.path) : "";
       if (params.remove_from && params.remove_to) {
@@ -3827,11 +3840,16 @@
   }
 
   function redactSafeText(text) {
-    return cleanMcpUrl(String(text ?? ''))
+    const cleaned = cleanMcpUrl(String(text ?? ''))
       .replace(/mcp_[ar]t_[A-Za-z0-9_-]{20,}/g, '[mcp-token-redacted]')
-      .replace(/\bBearer\s+[A-Za-z0-9._~-]{20,}\b/gi, 'Bearer [redacted]')
+      .replace(/\bBearer\s+[A-Za-z0-9._~-]{20,}\b/gi, 'Bearer [redacted]');
+    if (typeof PathUtils.redactSensitivePaths === 'function') {
+      return PathUtils.redactSensitivePaths(cleaned);
+    }
+    return cleaned
       .replace(/\/Users\/[^/\s"']+/g, '/Users/[username]')
-      .replace(/C:\\Users\\[^/\s"'\\]+/g, 'C:\\Users\\[username]');
+      .replace(/\/home\/[^/\s"']+/g, '/home/[username]')
+      .replace(/([A-Za-z]:)(\\\\|\\|\/)Users\2[^/\s"'\\]+/g, '$1$2Users$2[username]');
   }
 
   async function exportSafeLog() {
@@ -4409,6 +4427,13 @@
     function renderCloudflareNamedGuide() {
       if (!cfGuideBody) return;
       const zh = isZh();
+      const isWin = state.platform === 'windows';
+      const cfDir = isWin ? '%USERPROFILE%\\.cloudflared\\' : '~/.cloudflared/';
+      const credExample = isWin
+        ? 'C:\\Users\\<YOUR-USER>\\.cloudflared\\<TUNNEL-ID>.json'
+        : (state.platform === 'linux'
+          ? '/home/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json'
+          : '/Users/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json');
       const rawUrl = (document.getElementById('mcp-url')?.value || savedSnapshot?.mcpUrl || '').trim();
       let host = 'mcp.yourdomain.com';
       try {
@@ -4417,7 +4442,7 @@
       const port = (document.getElementById('listen-port')?.value || savedSnapshot?.listenPort || '3000').trim() || '3000';
       const configYaml = [
         'tunnel: <TUNNEL-ID>',
-        'credentials-file: /Users/<YOUR-USER>/.cloudflared/<TUNNEL-ID>.json',
+        `credentials-file: ${credExample}`,
         'protocol: http2',
         '',
         'ingress:',
@@ -4430,15 +4455,15 @@
         {
           title: '1. 登录 Cloudflare 账号（会打开浏览器授权域名）',
           cmd: 'cloudflared tunnel login',
-          note: '授权后会在 ~/.cloudflared/ 生成 cert.pem。'
+          note: `授权后会在 ${cfDir} 生成 cert.pem。`
         },
         {
           title: '2. 创建 Named Tunnel（获取 Tunnel ID 与 JSON 凭据）',
           cmd: 'cloudflared tunnel create aura',
-          note: '终端会输出 Tunnel ID（UUID）并自动生成 ~/.cloudflared/<TUNNEL-ID>.json 凭据文件。'
+          note: `终端会输出 Tunnel ID（UUID）并自动生成 ${cfDir}<TUNNEL-ID>.json 凭据文件。`
         },
         {
-          title: '3. 手动创建或编辑 ~/.cloudflared/config.yml',
+          title: `3. 手动创建或编辑 ${cfDir}config.yml`,
           cmd: configYaml,
           note: 'config.yml 不会自动生成。请将 <TUNNEL-ID> 与 credentials-file 路径替换为第 2 步输出的实际绝对路径与 UUID，保存后在上方「Cloudflare 配置」中选择该文件。建议保留 protocol: http2（Aura 启动时也会默认附加 --protocol http2），避免代理/TUN 或防火墙拦截 UDP QUIC 导致连接超时。'
         },
@@ -4451,15 +4476,15 @@
         {
           title: '1. Authenticate cloudflared with your Cloudflare account',
           cmd: 'cloudflared tunnel login',
-          note: 'Authorizes your domain in the browser and writes ~/.cloudflared/cert.pem.'
+          note: `Authorizes your domain in the browser and writes ${cfDir}cert.pem.`
         },
         {
           title: '2. Create a Named Tunnel (generates Tunnel ID + credentials JSON)',
           cmd: 'cloudflared tunnel create aura',
-          note: 'Prints the Tunnel ID (UUID) and writes ~/.cloudflared/<TUNNEL-ID>.json.'
+          note: `Prints the Tunnel ID (UUID) and writes ${cfDir}<TUNNEL-ID>.json.`
         },
         {
-          title: '3. Manually create or edit ~/.cloudflared/config.yml',
+          title: `3. Manually create or edit ${cfDir}config.yml`,
           cmd: configYaml,
           note: 'config.yml is not created automatically. Replace <TUNNEL-ID> and credentials-file with the absolute path & UUID from Step 2, then select it above. Keep protocol: http2 (Aura also passes --protocol http2 by default) to avoid QUIC/UDP timeouts behind proxies, TUN adapters, or firewalls.'
         },
@@ -4988,7 +5013,22 @@
   }
 
   document.addEventListener('DOMContentLoaded', async () => {
+    applyPlatformClass(state.platform);
     bindStaticEvents();
+
+    try {
+      const tauriInvoke = window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke;
+      if (typeof tauriInvoke === 'function') {
+        const osName = await tauriInvoke('get_platform');
+        if (osName && osName !== state.platform) {
+          applyPlatformClass(osName);
+          updateDynamicPlaceholders();
+          if (document.getElementById('cf-named-guide-body')?.classList.contains('is-open')) {
+            renderCloudflareNamedGuide();
+          }
+        }
+      }
+    } catch (_) {}
 
     try {
       state.appVersion = (await window.api.getAppVersion()) || '1.1.2';

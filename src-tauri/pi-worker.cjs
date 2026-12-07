@@ -79,9 +79,11 @@ const inFlight = new Map();
 const activeCodemodeSubTools = new Map();
 const activeCodemodePaths = new Map();
 const pendingAuth = new Map();
+const pendingHostCalls = new Map();
 const policy = {
   enforced: false,
   authorizeViaHost: false,
+  bridgeAuraConfig: true,
   allowedTools: new Set(),
   mergeSubMcps: false,
   disabledMcpServers: new Set(),
@@ -154,6 +156,9 @@ function applyPolicy(next = {}) {
   if (typeof next.authorizeViaHost === 'boolean') {
     policy.authorizeViaHost = next.authorizeViaHost;
   }
+  if (typeof next.bridgeAuraConfig === 'boolean') {
+    policy.bridgeAuraConfig = next.bridgeAuraConfig;
+  }
 }
 
 function isDeadOrUnavailableTool(name) {
@@ -178,6 +183,7 @@ function isToolAllowedByEntrySet(set, name) {
 
 function isBridgedAuraToolAllowed(name) {
   if (policy.coreTools.has(name)) return true;
+  if (policy.bridgeAuraConfig !== false && name === 'aura_config') return true;
   if (policy.allowSkillTools && (name === 'list_skills' || name === 'read_skill')) return true;
   return false;
 }
@@ -204,6 +210,23 @@ function requestHostAuthorization(name, args) {
     sendMessage({
       type: 'authorizeToolCall',
       id: authId,
+      name,
+      args: clone(args ?? {}),
+    });
+  });
+}
+
+function requestHostToolCall(name, args) {
+  const callId = randomUUID();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingHostCalls.delete(callId);
+      resolve({ ok: false, error: `Host tool call '${name}' timed out.` });
+    }, 90_000);
+    pendingHostCalls.set(callId, { resolve, timer });
+    sendMessage({
+      type: 'hostToolCall',
+      id: callId,
       name,
       args: clone(args ?? {}),
     });
@@ -270,6 +293,65 @@ function registerBridgedAuraTools(pi) {
     existingNames.add(def.name);
     pi.registerTool(def);
   };
+
+  if (policy.bridgeAuraConfig !== false) {
+    registerOnce({
+      name: 'aura_config',
+      label: 'aura_config',
+      description:
+        "Inspect, safely update, or hot-reload/restart Aura's own configuration, security guardrails, tunnel settings, and Pi bridge via a progressive-disclosure config tree. Actions: 'tree' (default path '/'), 'get' (path required; secrets redacted), 'set' (path + value, optional dry_run), 'reload' (target: 'pi' [default] | 'config' | 'tunnel' | 'all'), 'restart' (target: 'tunnel' | 'server' | 'all' [default]).",
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            description: "Operation to perform: 'tree', 'get', 'set', 'reload', or 'restart'.",
+          },
+          path: {
+            type: 'string',
+            description: "Config tree path (e.g. '/', '/mcp', '/pi/enabled', '/security/fsRoot', '/tunnel'). Optional for 'tree', required for 'get' and 'set'.",
+          },
+          value: {
+            anyOf: [
+              { type: 'string' },
+              { type: 'boolean' },
+              { type: 'number' },
+              { type: 'array' },
+              { type: 'object' },
+            ],
+            description: "New value to set when action='set'.",
+          },
+          dry_run: {
+            type: 'boolean',
+            description: "Validate without persisting or applying changes when action='set' (default false).",
+          },
+          target: {
+            type: 'string',
+            description: "Target for action='reload' ('pi'|'config'|'tunnel'|'all') or action='restart' ('tunnel'|'server'|'all').",
+          },
+        },
+        required: ['action'],
+      },
+      defaultActive: false,
+      async execute(_id, args) {
+        const res = await requestHostToolCall('aura_config', args ?? {});
+        if (!res || res.ok !== true) {
+          throw new Error(res?.error || "Host tool call 'aura_config' failed.");
+        }
+        const payload = res.result;
+        if (payload && typeof payload === 'object' && Array.isArray(payload.content)) {
+          return {
+            content: payload.content,
+            ...(payload.isError === true ? { isError: true } : {}),
+          };
+        }
+        const text = typeof payload === 'string'
+          ? payload
+          : JSON.stringify(payload ?? {}, null, 2);
+        return { content: [{ type: 'text', text }] };
+      },
+    });
+  }
 
   const skills = readDiscoveredSkills();
   const shouldRegisterSkills =
@@ -381,6 +463,7 @@ function registerBridgedAuraTools(pi) {
                 cwd: os.homedir(),
                 timeout: SHELL_TIMEOUT_MS,
                 maxBuffer: SHELL_OUTPUT_CAP_BYTES * 2,
+                windowsHide: true,
                 signal,
               },
               (error, stdout, stderr) => {
@@ -659,7 +742,7 @@ function filterDirectGuidelines(guidelines) {
 
 function sanitizeCodemodeText(text) {
   return String(text || '').replace(
-    /Read \/[^\s]+\/docs\/codemode\.md first\./g,
+    /Read (?:\/|[A-Za-z]:[\\/])[^\s]+[/\\]docs[/\\]codemode\.md first\./g,
     'Use models.getAvailableOfType(type) to inspect available models.'
   );
 }
@@ -769,6 +852,7 @@ async function initialize(params) {
     allowModelTools: Boolean(params.allowModelTools),
     codemodeMode: typeof params.codemodeMode === 'string' ? params.codemodeMode : 'hybrid',
     authorizeViaHost: params.authorizeViaHost === true,
+    bridgeAuraConfig: params.bridgeAuraConfig !== false,
   });
 
   const sessionOptions = { cwd: params.cwd, sessionManager };
@@ -909,6 +993,11 @@ async function disposeSession(reason = 'quit') {
     pending.resolve({ allowed: false, reason: 'Pi worker disposed.' });
     pendingAuth.delete(authId);
   }
+  for (const [callId, pending] of pendingHostCalls.entries()) {
+    clearTimeout(pending.timer);
+    pending.resolve({ ok: false, error: 'Pi worker disposed.' });
+    pendingHostCalls.delete(callId);
+  }
   if (!current) return;
 
   try {
@@ -942,6 +1031,7 @@ async function handleRequest(message) {
         allowModelTools: Boolean(params.allowModelTools),
         codemodeMode: typeof params.codemodeMode === 'string' ? params.codemodeMode : policy.codemodeMode,
         authorizeViaHost: params.authorizeViaHost !== undefined ? Boolean(params.authorizeViaHost) : policy.authorizeViaHost,
+        bridgeAuraConfig: params.bridgeAuraConfig !== undefined ? Boolean(params.bridgeAuraConfig) : policy.bridgeAuraConfig,
       });
       const activeNames = applyDefaultActiveToolsForMode();
       const descriptions = computeLoadoutDescriptions();
@@ -1096,7 +1186,13 @@ async function handleRequest(message) {
 
         const subTools = activeCodemodeSubTools.get(toolCallId);
         const capturedPaths = activeCodemodePaths.get(toolCallId) || [];
-        const firstPath = capturedPaths.find(p => !p.includes("/target/aura_") && !p.startsWith("/tmp/")) || capturedPaths[0] || "";
+        const firstPath = capturedPaths.find(p => {
+          const norm = String(p || '').replace(/\\/g, '/');
+          return !norm.includes('/target/aura_') &&
+            !norm.startsWith('/tmp/') &&
+            !/\/AppData\/Local\/Temp\//i.test(norm) &&
+            !/\/Windows\/Temp\//i.test(norm);
+        }) || capturedPaths[0] || "";
         sendResponse(id, true, {
           content: Array.isArray(result?.content) ? clone(result.content) : [{ type: 'text', text: String(result ?? '') }],
           ...(Array.isArray(subTools) && subTools.length > 0 ? { subTools } : {}),
@@ -1138,6 +1234,15 @@ function receiveMessage(message) {
     const pending = pendingAuth.get(message.id);
     if (pending) {
       pendingAuth.delete(message.id);
+      clearTimeout(pending.timer);
+      pending.resolve(message);
+    }
+    return;
+  }
+  if (message.type === 'hostToolResponse') {
+    const pending = pendingHostCalls.get(message.id);
+    if (pending) {
+      pendingHostCalls.delete(message.id);
       clearTimeout(pending.timer);
       pending.resolve(message);
     }

@@ -127,11 +127,40 @@ pub fn resolve_write_path(root: &Path, target: &Path) -> Result<PathBuf, String>
     Ok(candidate)
 }
 
-fn has_restricted_shell_syntax(command: &str) -> bool {
-    let mut quote = None::<char>;
-    let mut escaped = false;
+fn has_restricted_shell_syntax_for_os(command: &str, windows_mode: bool) -> bool {
     let chars = command.chars().collect::<Vec<_>>();
     let mut index = 0;
+
+    if windows_mode {
+        let mut in_double_quotes = false;
+        while index < chars.len() {
+            let ch = chars[index];
+            if ch == '\n' || ch == '\r' {
+                return true;
+            }
+            if in_double_quotes {
+                if ch == '"' {
+                    in_double_quotes = false;
+                } else if ch == '`'
+                    || (ch == '$' && matches!(chars.get(index + 1), Some('(' | '{')))
+                {
+                    return true;
+                }
+            } else {
+                match ch {
+                    '"' => in_double_quotes = true,
+                    ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '^' => return true,
+                    '$' if matches!(chars.get(index + 1), Some('(' | '{' | '\'')) => return true,
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        return false;
+    }
+
+    let mut quote = None::<char>;
+    let mut escaped = false;
 
     while index < chars.len() {
         let ch = chars[index];
@@ -192,7 +221,7 @@ fn is_valid_shell_identifier(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn tokenize_shell_words(input: &str) -> Vec<ShellWord> {
+fn tokenize_shell_words_for_os(input: &str, windows_mode: bool) -> Vec<ShellWord> {
     let chars = input.chars().collect::<Vec<_>>();
     let mut words = Vec::new();
     let mut index = 0;
@@ -215,25 +244,27 @@ fn tokenize_shell_words(input: &str) -> Vec<ShellWord> {
 
         while index < chars.len() {
             let ch = chars[index];
-            if escaped {
-                value.push(ch);
-                escaped = false;
-                if !saw_eq {
-                    plain_before_eq = false;
+            if !windows_mode {
+                if escaped {
+                    value.push(ch);
+                    escaped = false;
+                    if !saw_eq {
+                        plain_before_eq = false;
+                    }
+                    index += 1;
+                    continue;
                 }
-                index += 1;
-                continue;
-            }
-            if ch == '\\' && quote != Some('\'') {
-                escaped = true;
-                if !saw_eq {
-                    plain_before_eq = false;
+                if ch == '\\' && quote != Some('\'') {
+                    escaped = true;
+                    if !saw_eq {
+                        plain_before_eq = false;
+                    }
+                    index += 1;
+                    continue;
                 }
-                index += 1;
-                continue;
             }
             match quote {
-                Some('\'') => {
+                Some('\'') if !windows_mode => {
                     if ch == '\'' {
                         quote = None;
                     } else {
@@ -244,7 +275,7 @@ fn tokenize_shell_words(input: &str) -> Vec<ShellWord> {
                     if ch == '"' {
                         quote = None;
                     } else {
-                        if ch == '$' {
+                        if ch == '$' || (windows_mode && ch == '%') {
                             has_expandable_dollar = true;
                         }
                         value.push(ch);
@@ -254,13 +285,13 @@ fn tokenize_shell_words(input: &str) -> Vec<ShellWord> {
                     if ch.is_whitespace() {
                         break;
                     }
-                    if ch == '\'' || ch == '"' {
+                    if ch == '"' || (!windows_mode && ch == '\'') {
                         quote = Some(ch);
                         if !saw_eq {
                             plain_before_eq = false;
                         }
                     } else {
-                        if ch == '$' {
+                        if ch == '$' || (windows_mode && ch == '%') {
                             has_expandable_dollar = true;
                         }
                         if ch == '=' && !saw_eq {
@@ -285,8 +316,98 @@ fn tokenize_shell_words(input: &str) -> Vec<ShellWord> {
     words
 }
 
-fn command_basename(word: &str) -> &str {
-    word.rsplit(['/', '\\']).next().unwrap_or(word)
+fn command_basename_for_os(word: &str, windows_mode: bool) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    if windows_mode {
+        let bytes = base.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return &base[2..];
+        }
+    }
+    base
+}
+
+fn strip_windows_exec_ext(lower: &str) -> &str {
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            if !stripped.is_empty() {
+                return stripped;
+            }
+        }
+    }
+    lower
+}
+
+fn normalize_command_name_for_os(raw: &str, windows_mode: bool) -> String {
+    let base = command_basename_for_os(raw.trim(), windows_mode);
+    if !windows_mode {
+        return base.to_string();
+    }
+    let lower = base.to_ascii_lowercase();
+    strip_windows_exec_ext(&lower).to_string()
+}
+
+fn has_path_qualifier(raw: &str, windows_mode: bool) -> bool {
+    if raw.contains('/') || raw.contains('\\') {
+        return true;
+    }
+    if windows_mode {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_windows_full_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    strip_windows_exec_ext(&normalized).to_string()
+}
+
+fn is_allowlisted_for_os(
+    cmd_value: &str,
+    allowlist: &HashSet<String>,
+    windows_mode: bool,
+) -> bool {
+    if !windows_mode {
+        return allowlist.contains(cmd_value);
+    }
+    let normalized_cmd_base = normalize_command_name_for_os(cmd_value, true);
+    let normalized_cmd_path = normalize_windows_full_path(cmd_value);
+    allowlist.iter().any(|entry| {
+        let entry_trimmed = entry.trim();
+        if has_path_qualifier(entry_trimmed, true) {
+            normalize_windows_full_path(entry_trimmed) == normalized_cmd_path
+        } else {
+            normalize_command_name_for_os(entry_trimmed, true) == normalized_cmd_base
+        }
+    })
+}
+
+fn find_denylist_match_for_os(
+    cmd_value: &str,
+    denylist: &HashSet<String>,
+    windows_mode: bool,
+) -> Option<String> {
+    if denylist.contains(cmd_value) {
+        return Some(cmd_value.to_string());
+    }
+    if !windows_mode {
+        let base = command_basename_for_os(cmd_value, false);
+        if denylist.contains(base) {
+            return Some(base.to_string());
+        }
+        return None;
+    }
+    let normalized_base = normalize_command_name_for_os(cmd_value, true);
+    if denylist
+        .iter()
+        .any(|entry| normalize_command_name_for_os(entry, true) == normalized_base)
+    {
+        return Some(normalized_base);
+    }
+    None
 }
 
 fn prepend_words(tokens: &mut VecDeque<ShellWord>, extra: Vec<ShellWord>) {
@@ -295,7 +416,7 @@ fn prepend_words(tokens: &mut VecDeque<ShellWord>, extra: Vec<ShellWord>) {
     }
 }
 
-fn consume_env_options(tokens: &mut VecDeque<ShellWord>) {
+fn consume_env_options(tokens: &mut VecDeque<ShellWord>, windows_mode: bool) {
     while let Some(front) = tokens.front() {
         let arg = front.value.as_str();
         if arg == "--" {
@@ -305,14 +426,14 @@ fn consume_env_options(tokens: &mut VecDeque<ShellWord>) {
         if arg == "--split-string" {
             tokens.pop_front();
             if let Some(script) = tokens.pop_front() {
-                prepend_words(tokens, tokenize_shell_words(&script.value));
+                prepend_words(tokens, tokenize_shell_words_for_os(&script.value, windows_mode));
             }
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--split-string=") {
             let rest = rest.to_string();
             tokens.pop_front();
-            prepend_words(tokens, tokenize_shell_words(&rest));
+            prepend_words(tokens, tokenize_shell_words_for_os(&rest, windows_mode));
             continue;
         }
         if matches!(arg, "--unset" | "--chdir" | "--argv0") {
@@ -336,7 +457,7 @@ fn consume_env_options(tokens: &mut VecDeque<ShellWord>) {
                         } else {
                             tokens.pop_front().map(|w| w.value).unwrap_or_default()
                         };
-                        prepend_words(tokens, tokenize_shell_words(&script));
+                        prepend_words(tokens, tokenize_shell_words_for_os(&script, windows_mode));
                         break;
                     }
                     'u' | 'C' | 'P' | 'a' => {
@@ -393,8 +514,107 @@ fn consume_exec_options(tokens: &mut VecDeque<ShellWord>) {
     }
 }
 
-fn validate_denylist_command(command: &str, denylist: &HashSet<String>) -> Result<String, String> {
-    let mut tokens: VecDeque<ShellWord> = tokenize_shell_words(command).into();
+fn consume_cmd_options(tokens: &mut VecDeque<ShellWord>) -> Result<bool, String> {
+    while let Some(front) = tokens.front() {
+        let lower = front.value.to_ascii_lowercase();
+        if lower == "/c" || lower == "/k" {
+            tokens.pop_front();
+            if tokens.len() == 1 {
+                if let Some(script) = tokens.pop_front() {
+                    if has_restricted_shell_syntax_for_os(&script.value, true) {
+                        return Err(
+                            "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
+                                .into(),
+                        );
+                    }
+                    prepend_words(tokens, tokenize_shell_words_for_os(&script.value, true));
+                }
+            }
+            return Ok(true);
+        }
+        if lower.starts_with("/c") || lower.starts_with("/k") {
+            let popped = tokens.pop_front().map(|w| w.value).unwrap_or_default();
+            let rest = &popped[2..];
+            if !rest.is_empty() {
+                if has_restricted_shell_syntax_for_os(rest, true) {
+                    return Err(
+                        "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
+                            .into(),
+                    );
+                }
+                prepend_words(tokens, tokenize_shell_words_for_os(rest, true));
+            }
+            return Ok(true);
+        }
+        if lower.starts_with('/') && lower.len() > 1 {
+            tokens.pop_front();
+            continue;
+        }
+        break;
+    }
+    Ok(false)
+}
+
+fn consume_powershell_options(tokens: &mut VecDeque<ShellWord>) -> Result<bool, String> {
+    while let Some(front) = tokens.front() {
+        let lower = front.value.to_ascii_lowercase();
+        if lower == "-command" || lower == "-c" {
+            tokens.pop_front();
+            if tokens.len() == 1 {
+                if let Some(script) = tokens.pop_front() {
+                    if has_restricted_shell_syntax_for_os(&script.value, true) {
+                        return Err(
+                            "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
+                                .into(),
+                        );
+                    }
+                    prepend_words(tokens, tokenize_shell_words_for_os(&script.value, true));
+                }
+            }
+            return Ok(true);
+        }
+        if matches!(
+            lower.as_str(),
+            "-executionpolicy"
+                | "-ep"
+                | "-windowstyle"
+                | "-w"
+                | "-outputformat"
+                | "-of"
+                | "-inputformat"
+                | "-if"
+                | "-version"
+                | "-v"
+                | "-configurationname"
+                | "-config"
+                | "-workingdirectory"
+                | "-wd"
+        ) {
+            tokens.pop_front();
+            tokens.pop_front();
+            continue;
+        }
+        if lower.starts_with('-') && lower.len() > 1 {
+            if matches!(
+                lower.as_str(),
+                "-file" | "-f" | "-encodedcommand" | "-ec" | "-e"
+            ) {
+                return Ok(false);
+            }
+            tokens.pop_front();
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn validate_denylist_command_for_os(
+    command: &str,
+    denylist: &HashSet<String>,
+    windows_mode: bool,
+) -> Result<String, String> {
+    let mut tokens: VecDeque<ShellWord> = tokenize_shell_words_for_os(command, windows_mode).into();
     let mut allow_env_assignments = true;
 
     for _ in 0..32 {
@@ -404,6 +624,9 @@ fn validate_denylist_command(command: &str, denylist: &HashSet<String>) -> Resul
         let Some(cmd) = tokens.pop_front() else {
             return Err("Command cannot be empty.".into());
         };
+        if cmd.value.is_empty() {
+            return Err("Command cannot be empty.".into());
+        }
         if cmd.has_expandable_dollar {
             return Err(
                 "Dynamic variable expansion in command position is not allowed under Aura's denylist."
@@ -411,46 +634,123 @@ fn validate_denylist_command(command: &str, denylist: &HashSet<String>) -> Resul
             );
         }
 
-        let base = command_basename(&cmd.value);
-        if denylist.contains(&cmd.value) {
+        if let Some(matched) = find_denylist_match_for_os(&cmd.value, denylist, windows_mode) {
             return Err(format!(
-                "Command '{}' is explicitly blocked by Aura's denylist.",
-                cmd.value
-            ));
-        }
-        if denylist.contains(base) {
-            return Err(format!(
-                "Command '{base}' is explicitly blocked by Aura's denylist."
+                "Command '{matched}' is explicitly blocked by Aura's denylist."
             ));
         }
 
-        match base {
+        let base = normalize_command_name_for_os(&cmd.value, windows_mode);
+        match base.as_str() {
             "env" => {
-                consume_env_options(&mut tokens);
+                consume_env_options(&mut tokens, windows_mode);
                 if tokens.is_empty() {
-                    return Ok("env".to_string());
+                    return Ok(base);
                 }
                 allow_env_assignments = true;
             }
             "command" => {
                 consume_command_options(&mut tokens);
                 if tokens.is_empty() {
-                    return Ok("command".to_string());
+                    return Ok(base);
                 }
                 allow_env_assignments = false;
             }
             "exec" => {
                 consume_exec_options(&mut tokens);
                 if tokens.is_empty() {
-                    return Ok("exec".to_string());
+                    return Ok(base);
                 }
                 allow_env_assignments = false;
             }
-            _ => return Ok(base.to_string()),
+            "cmd" if windows_mode => {
+                if !consume_cmd_options(&mut tokens)? || tokens.is_empty() {
+                    return Ok(base);
+                }
+                allow_env_assignments = false;
+            }
+            "powershell" | "pwsh" if windows_mode => {
+                if !consume_powershell_options(&mut tokens)? || tokens.is_empty() {
+                    return Ok(base);
+                }
+                allow_env_assignments = false;
+            }
+            _ => return Ok(base),
         }
     }
 
     Err("Command wrapper nesting exceeds the allowed limit under Aura's denylist.".into())
+}
+
+fn validate_shell_policy_for_os(
+    command: &str,
+    policy: &str,
+    allowlist: &HashSet<String>,
+    denylist: &HashSet<String>,
+    windows_mode: bool,
+) -> Result<String, String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("Command cannot be empty.".into());
+    }
+
+    match policy {
+        "unrestricted" => {
+            let tokens = tokenize_shell_words_for_os(command, windows_mode);
+            let first = tokens
+                .first()
+                .map(|w| w.value.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Command cannot be empty.".to_string())?;
+            Ok(first.to_string())
+        }
+        "allowlist" => {
+            if has_restricted_shell_syntax_for_os(command, windows_mode) {
+                return Err(
+                    "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
+                        .into(),
+                );
+            }
+            let tokens = tokenize_shell_words_for_os(command, windows_mode);
+            let Some(first) = tokens.first() else {
+                return Err("Command cannot be empty.".into());
+            };
+            if first.value.is_empty() {
+                return Err("Command cannot be empty.".into());
+            }
+            if first.has_expandable_dollar {
+                return Err(
+                    "Dynamic variable expansion in command position is not allowed under Aura's allowlist."
+                        .into(),
+                );
+            }
+            if !is_allowlisted_for_os(&first.value, allowlist, windows_mode) {
+                let display = if windows_mode {
+                    normalize_command_name_for_os(&first.value, true)
+                } else {
+                    first.value.clone()
+                };
+                return Err(format!(
+                    "Command '{display}' is not in Aura's shell allowlist."
+                ));
+            }
+            Ok(if windows_mode {
+                normalize_command_name_for_os(&first.value, true)
+            } else {
+                first.value.clone()
+            })
+        }
+        "denylist" => {
+            if has_restricted_shell_syntax_for_os(command, windows_mode) {
+                return Err(
+                    "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
+                        .into(),
+                );
+            }
+            validate_denylist_command_for_os(command, denylist, windows_mode)
+        }
+        other => Err(format!("Unknown Aura Shell Policy '{other}'.")),
+    }
 }
 
 pub fn validate_shell_policy(
@@ -459,39 +759,13 @@ pub fn validate_shell_policy(
     allowlist: &HashSet<String>,
     denylist: &HashSet<String>,
 ) -> Result<String, String> {
-    let command = command.trim();
-    let base = command.split_whitespace().next().unwrap_or_default();
-    if base.is_empty() {
-        return Err("Command cannot be empty.".into());
-    }
-
-    match policy {
-        "unrestricted" => Ok(base.to_string()),
-        "allowlist" => {
-            if has_restricted_shell_syntax(command) {
-                return Err(
-                    "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
-                        .into(),
-                );
-            }
-            if !allowlist.contains(base) {
-                return Err(format!(
-                    "Command '{base}' is not in Aura's shell allowlist."
-                ));
-            }
-            Ok(base.to_string())
-        }
-        "denylist" => {
-            if has_restricted_shell_syntax(command) {
-                return Err(
-                    "Shell chaining, redirection, grouping, or command substitution is not allowed under a restricted Shell Policy."
-                        .into(),
-                );
-            }
-            validate_denylist_command(command, denylist)
-        }
-        other => Err(format!("Unknown Aura Shell Policy '{other}'.")),
-    }
+    validate_shell_policy_for_os(
+        command,
+        policy,
+        allowlist,
+        denylist,
+        cfg!(target_os = "windows"),
+    )
 }
 
 #[cfg(test)]
@@ -611,5 +885,294 @@ mod tests {
 
         assert!(resolve_existing_path(&root, Path::new("link.txt")).is_err());
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn windows_tokenization_preserves_backslashes_and_quoted_paths() {
+        let words = tokenize_shell_words_for_os(r"C:\Windows\System32\cmd.exe /c whoami", true);
+        let values: Vec<&str> = words.iter().map(|w| w.value.as_str()).collect();
+        assert_eq!(values, vec![r"C:\Windows\System32\cmd.exe", "/c", "whoami"]);
+
+        let quoted =
+            tokenize_shell_words_for_os(r#""C:\Program Files\Git\bin\git.exe" status"#, true);
+        let quoted_values: Vec<&str> = quoted.iter().map(|w| w.value.as_str()).collect();
+        assert_eq!(
+            quoted_values,
+            vec![r"C:\Program Files\Git\bin\git.exe", "status"]
+        );
+
+        let trailing_backslash =
+            tokenize_shell_words_for_os(r#""C:\Users\alice\" next"#, true);
+        let trailing_values: Vec<&str> = trailing_backslash.iter().map(|w| w.value.as_str()).collect();
+        assert_eq!(trailing_values, vec![r"C:\Users\alice\", "next"]);
+    }
+
+    #[test]
+    fn windows_allowlist_normalizes_paths_case_and_extensions() {
+        let allow = HashSet::from(["git".to_string(), "npm.cmd".to_string(), "more".to_string()]);
+        let deny = HashSet::new();
+
+        assert_eq!(
+            validate_shell_policy_for_os(
+                r#""C:\Program Files\Git\bin\git.exe" status"#,
+                "allowlist",
+                &allow,
+                &deny,
+                true,
+            )
+            .unwrap(),
+            "git"
+        );
+        assert!(validate_shell_policy_for_os(
+            "GIT.EXE log --format=%H",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+        assert!(validate_shell_policy_for_os(
+            r"C:\nodejs\npm.cmd test",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+        assert!(validate_shell_policy_for_os(
+            r"C:\Tools\NPM.BAT run build",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+        assert!(validate_shell_policy_for_os(
+            "MORE.COM README.md",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+
+        // Unlisted commands and cmd.exe metacharacter bypasses are rejected.
+        assert!(validate_shell_policy_for_os(
+            r"C:\Windows\System32\cmd.exe /c dir",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "%COMSPEC% /c dir",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "git status & whoami",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "git status 'a&whoami'",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "g^it status",
+            "allowlist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+
+        // Path-qualified allowlist entry requires matching directory.
+        let path_allow = HashSet::from([r"C:\Program Files\Git\bin\git.exe".to_string()]);
+        assert!(validate_shell_policy_for_os(
+            r#""C:\Program Files\Git\bin\GIT.EXE" status"#,
+            "allowlist",
+            &path_allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+        assert!(validate_shell_policy_for_os(
+            r"C:\Temp\git.exe status",
+            "allowlist",
+            &path_allow,
+            &deny,
+            true,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn windows_denylist_blocks_paths_case_extensions_and_wrappers() {
+        let allow = HashSet::new();
+        let deny = HashSet::from([
+            "cmd".to_string(),
+            "PowerShell.EXE".to_string(),
+            "rm".to_string(),
+            "del".to_string(),
+        ]);
+
+        assert!(validate_shell_policy_for_os(
+            r"C:\Windows\System32\cmd.exe /c whoami",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            r#""C:\Windows\System32\CMD.EXE" /c dir"#,
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "cmd.exe",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "powershell.exe -Command whoami",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            r"C:\Tools\RM.EXE -rf C:\temp",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "C:rm.exe file.txt",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "del.cmd file.txt",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "DEL.BAT file.txt",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            r"env.exe C:\Tools\rm.exe file.txt",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "%COMSPEC% /c whoami",
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_err());
+
+        // Safe commands with Windows paths, % args, or quoted ^ still succeed.
+        assert!(validate_shell_policy_for_os(
+            r#""C:\Program Files\Git\bin\git.exe" log --format=%H"#,
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+        assert!(validate_shell_policy_for_os(
+            r#"echo "HEAD^""#,
+            "denylist",
+            &allow,
+            &deny,
+            true,
+        )
+        .is_ok());
+
+        // Wrapper inspection when cmd/powershell itself is not denylisted.
+        let inner_deny = HashSet::from(["del".to_string()]);
+        assert!(validate_shell_policy_for_os(
+            "cmd.exe /c del secret.txt",
+            "denylist",
+            &allow,
+            &inner_deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            r#"cmd.exe /c "del secret.txt""#,
+            "denylist",
+            &allow,
+            &inner_deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            r#"powershell.exe -NoProfile -Command "del secret.txt""#,
+            "denylist",
+            &allow,
+            &inner_deny,
+            true,
+        )
+        .is_err());
+        assert!(validate_shell_policy_for_os(
+            "cmd.exe /c echo ok",
+            "denylist",
+            &allow,
+            &inner_deny,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn unix_mode_retains_strict_posix_escaping_and_case_sensitivity() {
+        let allow = HashSet::from(["git".to_string()]);
+        let deny = HashSet::from(["rm".to_string()]);
+
+        assert!(validate_shell_policy_for_os("GIT status", "allowlist", &allow, &deny, false).is_err());
+        assert!(validate_shell_policy_for_os("git.exe status", "allowlist", &allow, &deny, false).is_err());
+        assert!(validate_shell_policy_for_os("/usr/bin/git status", "allowlist", &allow, &deny, false).is_err());
+        assert!(validate_shell_policy_for_os(r"\rm file.txt", "denylist", &allow, &deny, false).is_err());
+        assert!(validate_shell_policy_for_os(r"r\m file.txt", "denylist", &allow, &deny, false).is_err());
+        assert!(validate_shell_policy_for_os(r#"echo "\${HOME}""#, "allowlist", &HashSet::from(["echo".to_string()]), &deny, false).is_ok());
     }
 }

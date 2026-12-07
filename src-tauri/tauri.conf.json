@@ -16,8 +16,7 @@
         "fullscreen": false,
         "minWidth": 760,
         "minHeight": 600,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "create": false
       }
     ],
     "security": {

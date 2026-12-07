@@ -1,3 +1,4 @@
+use crate::platform;
 use serde::Serialize;
 use serde_yaml::Value as YamlValue;
 use std::{
@@ -14,21 +15,6 @@ pub struct SkillInfo {
     pub description: String,
     pub dir: PathBuf,
     pub source: String,
-}
-
-fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn expand_home(value: &str) -> PathBuf {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(trimmed)
 }
 
 fn direct_package_roots(node_modules: &Path) -> Vec<PathBuf> {
@@ -93,10 +79,15 @@ fn parse_frontmatter(content: &str, fallback: &str) -> (String, String) {
 }
 
 fn candidate_roots(fs_root: &str) -> Vec<(PathBuf, String)> {
-    let home = home_dir();
+    let home = platform::home_dir();
+    let workspace_root = if fs_root.trim().is_empty() {
+        home.clone()
+    } else {
+        platform::expand_home(fs_root)
+    };
     let mut roots = vec![
         (
-            expand_home(fs_root).join(".agents/skills"),
+            workspace_root.join(".agents/skills"),
             "workspace".to_string(),
         ),
         (home.join(".agents/skills"), "user".to_string()),

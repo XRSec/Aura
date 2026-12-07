@@ -1,16 +1,18 @@
-use crate::{config, security};
+use crate::{config, platform, security};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::Arc,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, Command},
+    process::{Child, ChildStdin},
     sync::{oneshot, Mutex},
 };
 use uuid::Uuid;
@@ -88,6 +90,9 @@ fn is_ignorable_schema_format_warning(line: &str) -> bool {
         && line.ends_with('"')
 }
 
+pub type HostToolHandler =
+    Arc<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
+
 #[derive(Clone)]
 struct AuthorityPolicy {
     allowed_tools: HashSet<String>,
@@ -95,6 +100,7 @@ struct AuthorityPolicy {
     disabled_mcp_servers: HashSet<String>,
     core_tools: HashSet<String>,
     allow_skill_tools: bool,
+    bridge_aura_config: bool,
     allowed_mcp_prefixes: HashSet<String>,
     allow_model_tools: bool,
     fs_root: PathBuf,
@@ -108,6 +114,7 @@ struct WorkerInner {
     stdin: Mutex<ChildStdin>,
     pending: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     policy: std::sync::RwLock<AuthorityPolicy>,
+    host_tool_handler: Option<HostToolHandler>,
 }
 
 #[derive(Clone)]
@@ -116,6 +123,7 @@ pub struct PiBridge {
     respawn_lock: Arc<Mutex<()>>,
     active_cache: Arc<Mutex<HashSet<String>>>,
     init_config: Arc<Value>,
+    host_tool_handler: Option<HostToolHandler>,
     pub version: String,
     pub node_version: String,
     pub tools: Arc<Vec<PiTool>>,
@@ -145,21 +153,6 @@ struct PiLocation {
 struct PackageCandidate {
     root: PathBuf,
     bin_dir: Option<PathBuf>,
-}
-
-fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn expand_home(value: &str) -> PathBuf {
-    let value = value.trim();
-    if value.is_empty() || value == "~" {
-        return home_dir();
-    }
-    if let Some(rest) = value.strip_prefix("~/") {
-        return home_dir().join(rest);
-    }
-    PathBuf::from(value)
 }
 
 fn configured_environment_path(config: &Value) -> Option<&str> {
@@ -236,7 +229,7 @@ fn collect_pnpm_global_roots(pnpm_base: &Path, roots: &mut Vec<PathBuf>) {
 }
 
 fn pnpm_base_dirs() -> Vec<PathBuf> {
-    let home = home_dir();
+    let home = platform::home_dir();
     let mut dirs = Vec::new();
     if let Some(pnpm_home) = env::var_os("PNPM_HOME").filter(|v| !v.is_empty()) {
         dirs.push(PathBuf::from(pnpm_home));
@@ -284,7 +277,10 @@ fn resolve_shim_target_path(raw: &str, base_dirs: &[&Path]) -> Vec<PathBuf> {
         .replace("$basedir_abs/", "")
         .replace("$basedir_win/", "")
         .replace("$basedir/", "")
+        .replace("$basedir\\", "")
         .replace("%dp0%\\", "")
+        .replace("%~dp0\\", "")
+        .replace("%~dp0/", "")
         .replace("%~dp0", "");
     let trimmed = trimmed.trim_start_matches(|ch| ch == '\'' || ch == '"');
     let trimmed = trimmed.trim_end_matches(|ch| ch == '\'' || ch == '"');
@@ -386,11 +382,168 @@ fn resolve_pi_binary(bin_path: &Path) -> Vec<PackageCandidate> {
     results
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn env_var_lookup(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn env_dir(env_lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
+    env_lookup(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn push_unique_path(paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
+    if !candidate.as_os_str().is_empty() && seen.insert(candidate.clone()) {
+        paths.push(candidate);
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sorted_subdirectories_desc(base: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut dirs = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    dirs.sort();
+    dirs.reverse();
+    dirs
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_pi_binary_dirs(
+    home: &Path,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let appdata = env_dir(env_lookup, "APPDATA")
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let local_app_data = env_dir(env_lookup, "LOCALAPPDATA")
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    let user_profile = env_dir(env_lookup, "USERPROFILE").unwrap_or_else(|| home.to_path_buf());
+    let program_files =
+        env_dir(env_lookup, "ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let program_files_x86 = env_dir(env_lookup, "ProgramFiles(x86)")
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+
+    push_unique_path(&mut dirs, &mut seen, program_files.join("nodejs"));
+    push_unique_path(&mut dirs, &mut seen, program_files_x86.join("nodejs"));
+    push_unique_path(
+        &mut dirs,
+        &mut seen,
+        local_app_data.join("Programs").join("nodejs"),
+    );
+    if let Some(nvm_symlink) = env_dir(env_lookup, "NVM_SYMLINK") {
+        push_unique_path(&mut dirs, &mut seen, nvm_symlink);
+    }
+    if let Some(volta_home) = env_dir(env_lookup, "VOLTA_HOME") {
+        push_unique_path(&mut dirs, &mut seen, volta_home.join("bin"));
+    }
+    push_unique_path(
+        &mut dirs,
+        &mut seen,
+        local_app_data.join("Volta").join("bin"),
+    );
+    if let Some(pnpm_home) = env_dir(env_lookup, "PNPM_HOME") {
+        push_unique_path(&mut dirs, &mut seen, pnpm_home.clone());
+        push_unique_path(&mut dirs, &mut seen, pnpm_home.join("bin"));
+    }
+    push_unique_path(&mut dirs, &mut seen, local_app_data.join("pnpm"));
+    push_unique_path(
+        &mut dirs,
+        &mut seen,
+        user_profile.join("scoop").join("shims"),
+    );
+    push_unique_path(
+        &mut dirs,
+        &mut seen,
+        user_profile
+            .join("scoop")
+            .join("apps")
+            .join("nodejs")
+            .join("current"),
+    );
+    push_unique_path(
+        &mut dirs,
+        &mut seen,
+        user_profile
+            .join("scoop")
+            .join("apps")
+            .join("nodejs-lts")
+            .join("current"),
+    );
+    push_unique_path(&mut dirs, &mut seen, appdata.join("npm"));
+
+    let mut fnm_bases = Vec::new();
+    if let Some(fnm_dir) = env_dir(env_lookup, "FNM_DIR") {
+        fnm_bases.push(fnm_dir.join("node-versions"));
+    }
+    fnm_bases.push(appdata.join("fnm").join("node-versions"));
+    fnm_bases.push(local_app_data.join("fnm").join("node-versions"));
+    for fnm_base in fnm_bases {
+        for version_dir in sorted_subdirectories_desc(&fnm_base) {
+            push_unique_path(&mut dirs, &mut seen, version_dir.join("installation"));
+        }
+    }
+
+    let mut nvm_bases = Vec::new();
+    if let Some(nvm_home) = env_dir(env_lookup, "NVM_HOME") {
+        nvm_bases.push(nvm_home);
+    }
+    nvm_bases.push(appdata.join("nvm"));
+    for nvm_base in nvm_bases {
+        for version_dir in sorted_subdirectories_desc(&nvm_base) {
+            push_unique_path(&mut dirs, &mut seen, version_dir);
+        }
+    }
+
+    let mut mise_bases = Vec::new();
+    if let Some(mise_dir) = env_dir(env_lookup, "MISE_DATA_DIR") {
+        mise_bases.push(mise_dir.join("installs").join("node"));
+    }
+    mise_bases.push(local_app_data.join("mise").join("installs").join("node"));
+    for mise_base in mise_bases {
+        for version_dir in sorted_subdirectories_desc(&mise_base) {
+            push_unique_path(&mut dirs, &mut seen, version_dir.clone());
+            push_unique_path(&mut dirs, &mut seen, version_dir.join("bin"));
+        }
+    }
+
+    dirs
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_pi_binary_candidates(
+    home: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let mut bins = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in windows_pi_binary_dirs(home, &env_lookup) {
+        for name in ["pi.cmd", "pi.exe", "pi.ps1", "pi"] {
+            push_unique_path(&mut bins, &mut seen, dir.join(name));
+        }
+    }
+    bins
+}
+
 fn pi_binary_candidates(config: &Value) -> Vec<PathBuf> {
-    let home = home_dir();
+    let home = platform::home_dir();
     let mut bins = Vec::new();
     let bin_names: &[&str] = if cfg!(target_os = "windows") {
-        &["pi.cmd", "pi.exe", "pi"]
+        &["pi.cmd", "pi.exe", "pi.ps1", "pi"]
     } else {
         &["pi"]
     };
@@ -430,9 +583,7 @@ fn pi_binary_candidates(config: &Value) -> Vec<PathBuf> {
     }
     push_bin_dir(&mut bins, &home.join(".npm-global/bin"));
     #[cfg(target_os = "windows")]
-    if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        push_bin_dir(&mut bins, &PathBuf::from(appdata).join("npm"));
-    }
+    bins.extend(windows_pi_binary_candidates(&home, env_var_lookup));
 
     bins
 }
@@ -443,7 +594,7 @@ async fn which_pi_binaries(config: &Value) -> Vec<PathBuf> {
     } else {
         "which"
     };
-    let mut command = Command::new(tool);
+    let mut command = platform::background_tokio_command(tool);
     command.arg("pi");
     if let Some(path) = configured_environment_path(config) {
         command.env("PATH", path);
@@ -462,8 +613,159 @@ async fn which_pi_binaries(config: &Value) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_package_candidates(
+    home: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let appdata = env_dir(&env_lookup, "APPDATA")
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let local_app_data = env_dir(&env_lookup, "LOCALAPPDATA")
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    let user_profile = env_dir(&env_lookup, "USERPROFILE").unwrap_or_else(|| home.to_path_buf());
+    let program_files =
+        env_dir(&env_lookup, "ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let program_files_x86 = env_dir(&env_lookup, "ProgramFiles(x86)")
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+
+    let mut roots = Vec::new();
+
+    push_node_modules_roots(&mut roots, &appdata.join("npm").join("node_modules"));
+    push_node_modules_roots(&mut roots, &program_files.join("nodejs").join("node_modules"));
+    push_node_modules_roots(
+        &mut roots,
+        &program_files_x86.join("nodejs").join("node_modules"),
+    );
+    push_node_modules_roots(
+        &mut roots,
+        &local_app_data
+            .join("Programs")
+            .join("nodejs")
+            .join("node_modules"),
+    );
+    if let Some(nvm_symlink) = env_dir(&env_lookup, "NVM_SYMLINK") {
+        push_node_modules_roots(&mut roots, &nvm_symlink.join("node_modules"));
+    }
+
+    let mut nvm_bases = Vec::new();
+    if let Some(nvm_home) = env_dir(&env_lookup, "NVM_HOME") {
+        nvm_bases.push(nvm_home);
+    }
+    nvm_bases.push(appdata.join("nvm"));
+    for nvm_base in nvm_bases {
+        for version_dir in sorted_subdirectories_desc(&nvm_base) {
+            push_node_modules_roots(&mut roots, &version_dir.join("node_modules"));
+        }
+    }
+
+    let mut fnm_bases = Vec::new();
+    if let Some(fnm_dir) = env_dir(&env_lookup, "FNM_DIR") {
+        fnm_bases.push(fnm_dir.join("node-versions"));
+    }
+    fnm_bases.push(appdata.join("fnm").join("node-versions"));
+    fnm_bases.push(local_app_data.join("fnm").join("node-versions"));
+    for fnm_base in fnm_bases {
+        for version_dir in sorted_subdirectories_desc(&fnm_base) {
+            push_node_modules_roots(
+                &mut roots,
+                &version_dir.join("installation").join("node_modules"),
+            );
+        }
+    }
+
+    let mut volta_bases = Vec::new();
+    if let Some(volta_home) = env_dir(&env_lookup, "VOLTA_HOME") {
+        volta_bases.push(volta_home);
+    }
+    volta_bases.push(local_app_data.join("Volta"));
+    for volta in volta_bases {
+        let packages_dir = volta.join("tools").join("image").join("packages");
+        push_node_modules_roots(&mut roots, &packages_dir);
+        for pkg_dir in sorted_subdirectories_desc(&packages_dir) {
+            push_node_modules_roots(&mut roots, &pkg_dir.join("node_modules"));
+            push_node_modules_roots(&mut roots, &pkg_dir.join("lib").join("node_modules"));
+            if pkg_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('@'))
+            {
+                for scoped_dir in sorted_subdirectories_desc(&pkg_dir) {
+                    push_node_modules_roots(&mut roots, &scoped_dir.join("node_modules"));
+                    push_node_modules_roots(
+                        &mut roots,
+                        &scoped_dir.join("lib").join("node_modules"),
+                    );
+                }
+            }
+        }
+        for version_dir in sorted_subdirectories_desc(&volta.join("tools").join("image").join("node"))
+        {
+            push_node_modules_roots(&mut roots, &version_dir.join("node_modules"));
+            push_node_modules_roots(&mut roots, &version_dir.join("lib").join("node_modules"));
+        }
+    }
+
+    if let Some(pnpm_home) = env_dir(&env_lookup, "PNPM_HOME") {
+        collect_pnpm_global_roots(&pnpm_home, &mut roots);
+    }
+    collect_pnpm_global_roots(&local_app_data.join("pnpm"), &mut roots);
+
+    let mut mise_bases = Vec::new();
+    if let Some(mise_dir) = env_dir(&env_lookup, "MISE_DATA_DIR") {
+        mise_bases.push(mise_dir.join("installs").join("node"));
+    }
+    mise_bases.push(local_app_data.join("mise").join("installs").join("node"));
+    for mise_base in mise_bases {
+        for version_dir in sorted_subdirectories_desc(&mise_base) {
+            push_node_modules_roots(&mut roots, &version_dir.join("node_modules"));
+            push_node_modules_roots(&mut roots, &version_dir.join("lib").join("node_modules"));
+        }
+    }
+
+    let scoop = user_profile.join("scoop");
+    push_node_modules_roots(
+        &mut roots,
+        &scoop
+            .join("persist")
+            .join("nodejs")
+            .join("bin")
+            .join("node_modules"),
+    );
+    push_node_modules_roots(
+        &mut roots,
+        &scoop
+            .join("persist")
+            .join("nodejs-lts")
+            .join("bin")
+            .join("node_modules"),
+    );
+    push_node_modules_roots(
+        &mut roots,
+        &scoop
+            .join("apps")
+            .join("nodejs")
+            .join("current")
+            .join("node_modules"),
+    );
+    push_node_modules_roots(
+        &mut roots,
+        &scoop
+            .join("apps")
+            .join("nodejs-lts")
+            .join("current")
+            .join("node_modules"),
+    );
+
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        push_unique_path(&mut unique, &mut seen, root);
+    }
+    unique
+}
+
 fn package_candidates() -> Vec<PathBuf> {
-    let home = home_dir();
+    let home = platform::home_dir();
     let mut roots = Vec::new();
     if let Some(value) = env::var_os("AURA_PI_PACKAGE") {
         roots.push(PathBuf::from(value));
@@ -579,25 +881,186 @@ fn package_candidates() -> Vec<PathBuf> {
     push_node_modules_roots(&mut roots, &home.join(".local/lib/node_modules"));
 
     #[cfg(target_os = "windows")]
-    if let Some(appdata) = env::var_os("APPDATA") {
-        push_node_modules_roots(&mut roots, &PathBuf::from(appdata).join("npm/node_modules"));
-    }
+    roots.extend(windows_package_candidates(&home, env_var_lookup));
 
     roots
 }
 
+fn manager_program_candidates(program: &str, is_windows: bool) -> Vec<String> {
+    let trimmed = program.trim();
+    if !is_windows {
+        return vec![trimmed.to_string()];
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".exe") || lower.ends_with(".bat") {
+        vec![trimmed.to_string()]
+    } else {
+        vec![format!("{trimmed}.cmd"), trimmed.to_string()]
+    }
+}
+
 async fn global_manager_root(program: &str, config: &Value) -> Option<PathBuf> {
-    let mut command = Command::new(program);
-    command.args(["root", "-g"]);
-    if let Some(path) = configured_environment_path(config) {
-        command.env("PATH", path);
+    for candidate in manager_program_candidates(program, cfg!(target_os = "windows")) {
+        let mut command = platform::background_tokio_command(&candidate);
+        command.args(["root", "-g"]);
+        if let Some(path) = configured_environment_path(config) {
+            command.env("PATH", path);
+        }
+        let Ok(output) = command.output().await else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !value.is_empty() {
+            return Some(PathBuf::from(value));
+        }
     }
-    let output = command.output().await.ok()?;
-    if !output.status.success() {
-        return None;
+    None
+}
+
+fn derive_node_candidates_from_package_root(
+    package_root: &Path,
+    node_name: &str,
+    include_direct_node_modules: bool,
+) -> Vec<PathBuf> {
+    let mut derived = Vec::new();
+    for ancestor in package_root.ancestors() {
+        if ancestor.file_name().and_then(|name| name.to_str()) != Some("node_modules") {
+            continue;
+        }
+        let Some(parent) = ancestor.parent() else {
+            continue;
+        };
+        if parent.file_name().and_then(|name| name.to_str()) == Some("lib") {
+            if let Some(prefix) = parent.parent() {
+                derived.push(prefix.join("bin").join(node_name));
+                if include_direct_node_modules {
+                    derived.push(prefix.join(node_name));
+                }
+            }
+        } else if include_direct_node_modules {
+            derived.push(parent.join(node_name));
+            derived.push(parent.join("bin").join(node_name));
+        }
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!value.is_empty()).then(|| PathBuf::from(value))
+    derived
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_node_candidates_with_base(
+    package_root: &Path,
+    pi_bin_dir: Option<&Path>,
+    home: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
+    let appdata = env_dir(&env_lookup, "APPDATA")
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+    let local_app_data = env_dir(&env_lookup, "LOCALAPPDATA")
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    let user_profile = env_dir(&env_lookup, "USERPROFILE").unwrap_or_else(|| home.to_path_buf());
+    let program_files =
+        env_dir(&env_lookup, "ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let program_files_x86 = env_dir(&env_lookup, "ProgramFiles(x86)")
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+
+    let mut candidates = Vec::new();
+    if let Some(bin_dir) = pi_bin_dir {
+        candidates.push(bin_dir.join("node.exe"));
+    }
+    candidates.extend(derive_node_candidates_from_package_root(
+        package_root,
+        "node.exe",
+        true,
+    ));
+
+    candidates.push(program_files.join("nodejs").join("node.exe"));
+    candidates.push(program_files_x86.join("nodejs").join("node.exe"));
+    candidates.push(
+        local_app_data
+            .join("Programs")
+            .join("nodejs")
+            .join("node.exe"),
+    );
+    if let Some(nvm_symlink) = env_dir(&env_lookup, "NVM_SYMLINK") {
+        candidates.push(nvm_symlink.join("node.exe"));
+    }
+
+    let mut nvm_bases = Vec::new();
+    if let Some(nvm_home) = env_dir(&env_lookup, "NVM_HOME") {
+        nvm_bases.push(nvm_home);
+    }
+    nvm_bases.push(appdata.join("nvm"));
+    for nvm_base in nvm_bases {
+        for version_dir in sorted_subdirectories_desc(&nvm_base) {
+            candidates.push(version_dir.join("node.exe"));
+        }
+    }
+
+    let mut fnm_bases = Vec::new();
+    if let Some(fnm_dir) = env_dir(&env_lookup, "FNM_DIR") {
+        fnm_bases.push(fnm_dir.join("node-versions"));
+    }
+    fnm_bases.push(appdata.join("fnm").join("node-versions"));
+    fnm_bases.push(local_app_data.join("fnm").join("node-versions"));
+    for fnm_base in fnm_bases {
+        for version_dir in sorted_subdirectories_desc(&fnm_base) {
+            candidates.push(version_dir.join("installation").join("node.exe"));
+            candidates.push(version_dir.join("installation").join("bin").join("node.exe"));
+        }
+    }
+
+    let mut volta_bases = Vec::new();
+    if let Some(volta_home) = env_dir(&env_lookup, "VOLTA_HOME") {
+        volta_bases.push(volta_home);
+    }
+    volta_bases.push(local_app_data.join("Volta"));
+    volta_bases.push(home.join(".volta"));
+    for volta in volta_bases {
+        candidates.push(volta.join("bin").join("node.exe"));
+        for version_dir in sorted_subdirectories_desc(&volta.join("tools").join("image").join("node"))
+        {
+            candidates.push(version_dir.join("node.exe"));
+            candidates.push(version_dir.join("bin").join("node.exe"));
+        }
+    }
+
+    let mut mise_bases = Vec::new();
+    if let Some(mise_dir) = env_dir(&env_lookup, "MISE_DATA_DIR") {
+        mise_bases.push(mise_dir.join("installs").join("node"));
+    }
+    mise_bases.push(local_app_data.join("mise").join("installs").join("node"));
+    for mise_base in mise_bases {
+        for version_dir in sorted_subdirectories_desc(&mise_base) {
+            candidates.push(version_dir.join("node.exe"));
+            candidates.push(version_dir.join("bin").join("node.exe"));
+        }
+    }
+
+    let scoop = user_profile.join("scoop");
+    candidates.push(scoop.join("shims").join("node.exe"));
+    candidates.push(
+        scoop
+            .join("apps")
+            .join("nodejs")
+            .join("current")
+            .join("node.exe"),
+    );
+    candidates.push(
+        scoop
+            .join("apps")
+            .join("nodejs-lts")
+            .join("current")
+            .join("node.exe"),
+    );
+
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for path in candidates {
+        push_unique_path(&mut unique, &mut seen, path);
+    }
+    unique
 }
 
 fn node_candidates_with_bin_dir(
@@ -605,7 +1068,7 @@ fn node_candidates_with_bin_dir(
     pi_bin_dir: Option<&Path>,
     config: &Value,
 ) -> Vec<PathBuf> {
-    let home = home_dir();
+    let home = platform::home_dir();
     let mut candidates = Vec::new();
     let node_name = if cfg!(target_os = "windows") {
         "node.exe"
@@ -615,20 +1078,11 @@ fn node_candidates_with_bin_dir(
     if let Some(bin_dir) = pi_bin_dir {
         candidates.push(bin_dir.join(node_name));
     }
-    let root_text = package_root.to_string_lossy();
-    let marker = format!(
-        "{}lib{}node_modules{}",
-        std::path::MAIN_SEPARATOR,
-        std::path::MAIN_SEPARATOR,
-        std::path::MAIN_SEPARATOR
-    );
-    if let Some(index) = root_text.find(&marker) {
-        candidates.push(
-            PathBuf::from(&root_text[..index])
-                .join("bin")
-                .join(node_name),
-        );
-    }
+    candidates.extend(derive_node_candidates_from_package_root(
+        package_root,
+        node_name,
+        cfg!(target_os = "windows"),
+    ));
     if let Some(path) = configured_environment_path(config) {
         candidates.extend(env::split_paths(path).map(|dir| dir.join(node_name)));
     }
@@ -687,6 +1141,14 @@ fn node_candidates_with_bin_dir(
         }
     }
 
+    #[cfg(target_os = "windows")]
+    candidates.extend(windows_node_candidates_with_base(
+        package_root,
+        pi_bin_dir,
+        &home,
+        env_var_lookup,
+    ));
+
     let mut seen = HashSet::new();
     candidates
         .into_iter()
@@ -713,7 +1175,7 @@ async fn inspect_node(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    let output = Command::new(path)
+    let output = platform::background_tokio_command(path)
         .args(["-p", "process.versions.node"])
         .output()
         .await
@@ -734,7 +1196,7 @@ async fn locate_pi(cfg: &Value) -> Result<PiLocation, String> {
     let mut candidates: Vec<PackageCandidate> = Vec::new();
 
     if let Some(path_str) = configured_path {
-        let expanded = expand_home(path_str);
+        let expanded = platform::expand_home(path_str);
         fs::canonicalize(&expanded).map_err(|error| {
             format!("Configured Pi Binary Path '{path_str}' is unavailable: {error}")
         })?;
@@ -833,27 +1295,35 @@ async fn locate_pi(cfg: &Value) -> Result<PiLocation, String> {
     }
 }
 
-fn worker_path() -> Result<PathBuf, String> {
-    let dir = config::config_path().with_file_name("runtime");
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let path = dir.join("pi-worker.cjs");
-    if fs::read_to_string(&path).ok().as_deref() != Some(WORKER_SOURCE) {
-        let tmp = dir.join(format!("pi-worker.{}.tmp", Uuid::new_v4()));
-        fs::write(&tmp, WORKER_SOURCE).map_err(|error| error.to_string())?;
-        if let Err(error) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            if fs::read_to_string(&path).ok().as_deref() != Some(WORKER_SOURCE) {
+fn write_worker_source_to(path: &Path, content: &[u8]) -> Result<PathBuf, String> {
+    if fs::read(path).ok().as_deref() != Some(content) {
+        if let Err(error) = platform::atomic_write_bytes(path, content) {
+            if fs::read(path).ok().as_deref() != Some(content) {
                 return Err(error.to_string());
             }
         }
     }
-    Ok(path)
+    Ok(path.to_path_buf())
+}
+
+fn worker_path() -> Result<PathBuf, String> {
+    let path = config::config_path()
+        .with_file_name("runtime")
+        .join("pi-worker.cjs");
+    write_worker_source_to(&path, WORKER_SOURCE.as_bytes())
 }
 
 impl PiBridge {
     pub async fn initialize(cfg: &Value) -> Result<Self, String> {
+        Self::initialize_with_handler(cfg, None).await
+    }
+
+    pub async fn initialize_with_handler(
+        cfg: &Value,
+        host_tool_handler: Option<HostToolHandler>,
+    ) -> Result<Self, String> {
         let location = locate_pi(cfg).await?;
-        let fs_root = fs::canonicalize(expand_home(
+        let fs_root = fs::canonicalize(platform::expand_home(
             cfg.get("fsRoot").and_then(Value::as_str).unwrap_or("~/"),
         ))
         .map_err(|error| format!("Aura Filesystem Root is unavailable: {error}"))?;
@@ -886,7 +1356,7 @@ impl PiBridge {
             .unwrap_or(true);
 
         let worker = worker_path()?;
-        let mut command = Command::new(&location.node_path);
+        let mut command = platform::background_tokio_command(&location.node_path);
         command
             .arg(worker)
             .current_dir(&fs_root)
@@ -917,6 +1387,7 @@ impl PiBridge {
                 disabled_mcp_servers: disabled_mcp_servers.clone(),
                 core_tools: core_tools.clone(),
                 allow_skill_tools,
+                bridge_aura_config: true,
                 allowed_mcp_prefixes: HashSet::new(),
                 allow_model_tools,
                 fs_root: fs_root.clone(),
@@ -924,6 +1395,7 @@ impl PiBridge {
                 shell_allowlist: (*shell_allowlist).clone(),
                 shell_denylist: (*shell_denylist).clone(),
             }),
+            host_tool_handler: host_tool_handler.clone(),
         });
 
         let pending = worker_inner.clone();
@@ -999,6 +1471,47 @@ impl PiBridge {
                             }
                         });
                     }
+                    Some("hostToolCall") => {
+                        let Some(id) = message
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                        else {
+                            continue;
+                        };
+                        let name = message
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
+                        let worker = pending.clone();
+                        tokio::spawn(async move {
+                            let result = match worker.host_tool_handler.as_ref() {
+                                Some(handler) => handler(name, args).await,
+                                None => Err("Host tool handler is not configured.".to_string()),
+                            };
+                            let response = match result {
+                                Ok(val) => json!({
+                                    "type": "hostToolResponse",
+                                    "id": id,
+                                    "ok": true,
+                                    "result": val,
+                                }),
+                                Err(error) => json!({
+                                    "type": "hostToolResponse",
+                                    "id": id,
+                                    "ok": false,
+                                    "error": error,
+                                }),
+                            };
+                            if let Ok(line) = serde_json::to_string(&response) {
+                                let mut stdin = worker.stdin.lock().await;
+                                let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
+                                let _ = stdin.flush().await;
+                            }
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -1042,6 +1555,7 @@ impl PiBridge {
                 "allowModelTools": allow_model_tools,
                 "codemodeMode": codemode_mode,
                 "authorizeViaHost": true,
+                "bridgeAuraConfig": true,
             }),
             std::time::Duration::from_secs(120),
         )
@@ -1079,6 +1593,7 @@ impl PiBridge {
             .iter()
             .filter(|tool| {
                 tool.name != "codemode"
+                    && tool.name != "aura_config"
                     && (configured.contains(&tool.name)
                         || core_tools.contains(&tool.name)
                         || (effective_skill_bridge
@@ -1135,6 +1650,7 @@ impl PiBridge {
                 "allowModelTools": allow_model_tools,
                 "codemodeMode": codemode_mode,
                 "authorizeViaHost": true,
+                "bridgeAuraConfig": true,
             }),
             std::time::Duration::from_secs(30),
         )
@@ -1180,6 +1696,7 @@ impl PiBridge {
             respawn_lock: Arc::new(Mutex::new(())),
             active_cache: Arc::new(Mutex::new(initial_active)),
             init_config: Arc::new(cfg.clone()),
+            host_tool_handler,
             version: location.version,
             node_version: location.node_version,
             tools: Arc::new(tools),
@@ -1234,7 +1751,9 @@ impl PiBridge {
             return Ok(current);
         }
 
-        let rebuilt = Box::pin(Self::initialize(&self.init_config)).await?;
+        let rebuilt =
+            Box::pin(Self::initialize_with_handler(&self.init_config, self.host_tool_handler.clone()))
+                .await?;
         let fresh_worker = rebuilt.current_worker();
         let cached_active: Vec<String> = self
             .active_cache
@@ -1364,7 +1883,7 @@ impl PiBridge {
     }
 
     pub fn is_tool_allowed(&self, name: &str) -> bool {
-        if name == "codemode" {
+        if name == "codemode" || name == "aura_config" {
             return false;
         }
         if name.starts_with("mcp__") {
@@ -1782,6 +2301,7 @@ fn authorize_tool_call(policy: &AuthorityPolicy, name: &str, args: &Value) -> Re
         return Err("Nested codemode calls are not allowed.".into());
     }
     let bridged_allowed = policy.core_tools.contains(name)
+        || (policy.bridge_aura_config && name == "aura_config")
         || (policy.allow_skill_tools && matches!(name, "list_skills" | "read_skill"));
     let mcp_allowed = if let Some(rest) = name.strip_prefix("mcp__") {
         if let Some((server, _)) = rest.split_once("__") {
@@ -1858,6 +2378,7 @@ fn classify_tool(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::process::Command;
 
     #[test]
     fn ignores_only_unsigned_integer_schema_format_noise() {
@@ -2152,6 +2673,7 @@ export async function createAgentSession() {
             disabled_mcp_servers: HashSet::new(),
             core_tools: HashSet::new(),
             allow_skill_tools: true,
+            bridge_aura_config: true,
             allowed_mcp_prefixes: extract_mcp_wildcard_prefixes(&HashSet::from([
                 "mcp__cua_driver__*".to_string(),
             ])),
@@ -2163,6 +2685,7 @@ export async function createAgentSession() {
         };
 
         assert!(authorize_tool_call(&policy, "codemode", &json!({})).is_err());
+        assert!(authorize_tool_call(&policy, "aura_config", &json!({"action": "tree"})).is_ok());
         assert!(authorize_tool_call(&policy, "mcp__secret__ping", &json!({})).is_err());
         assert!(authorize_tool_call(&policy, "mcp__cua_driver__health_report", &json!({})).is_ok());
         assert!(authorize_tool_call(&policy, "list_skills", &json!({})).is_ok());
@@ -2469,6 +2992,222 @@ export async function createAgentSession(options = {}) {
     }
 
     #[tokio::test]
+    async fn aura_config_bridged_in_codemode_with_default_active_false_and_host_ipc() {
+        let node_available = Command::new("node")
+            .arg("--version")
+            .output()
+            .await
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !node_available {
+            eprintln!("Skipping aura_config Pi bridge test because node is unavailable.");
+            return;
+        }
+
+        let base = env::temp_dir().join(format!("aura-pi-host-ipc-{}", Uuid::new_v4()));
+        let fs_root = base.join("workspace");
+        let pkg_root = base.join("global/v11/hash/node_modules/@earendil-works/pi-coding-agent");
+        let bin_dir = base.join("bin");
+        let shim_path = bin_dir.join("pi");
+        let cli_js = pkg_root.join("dist/bundle/cli.js");
+        let index_js = pkg_root.join("dist/index.js");
+
+        fs::create_dir_all(&fs_root).expect("fs_root");
+        fs::create_dir_all(cli_js.parent().expect("bundle dir")).expect("bundle dir");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        fs::write(
+            pkg_root.join("package.json"),
+            json!({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": "1.5.2",
+                "type": "module",
+                "exports": { ".": { "import": "./dist/index.js" } }
+            })
+            .to_string(),
+        )
+        .expect("package.json");
+        fs::write(&cli_js, "// cli").expect("cli.js");
+        fs::write(
+            &shim_path,
+            format!("#!/bin/sh\n# cmd-shim-target={}\n", cli_js.display()),
+        )
+        .expect("shim");
+
+        fs::write(
+            &index_js,
+            r#"
+export const SessionManager = { inMemory(cwd) { return { cwd }; } };
+export function getAgentDir() { return process.cwd(); }
+export const SettingsManager = { create() { return {}; } };
+export class DefaultResourceLoader {
+  constructor(opts) { this.extensionFactories = opts.extensionFactories || []; }
+  async reload() {}
+  getSkills() { return { skills: [] }; }
+}
+export function createCodemodeExtension() {
+  return (pi) => {
+    pi.registerTool({
+      name: 'codemode',
+      description: 'codemode',
+      parameters: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } } },
+      exposure: 'model-only',
+      defaultActive: false,
+      prepareLoadout(loadout) {
+        const names = loadout.callable.map(t => t.name).sort().join(',');
+        return { descriptions: { codemode: `callable=[${names}]` } };
+      },
+      async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+        const callable = ctx.tools.map(t => t.name);
+        if (!callable.includes(params.tool)) {
+          return { content: [{ type: 'text', text: `not-callable:${params.tool}` }], isError: true };
+        }
+        const outcome = await ctx.executeTool(params.tool, params.args || {});
+        return { content: outcome.result?.content || [], isError: outcome.isError };
+      }
+    });
+  };
+}
+export function createToolSearchExtension() { return () => {}; }
+export function createMcpExtension() { return () => {}; }
+export async function createAgentSession(options = {}) {
+  const registry = new Map();
+  const defs = new Map();
+  const handlers = new Map();
+  let active = [];
+  const mkTool = (name) => ({
+    name, description: `${name} tool`, parameters: { type: 'object', properties: {} }, exposure: 'direct',
+    async execute() { return { content: [{ type: 'text', text: `ran:${name}` }], details: {} }; }
+  });
+  for (const t of [mkTool('read'), mkTool('replace'), mkTool('write')]) {
+    defs.set(t.name, t);
+    registry.set(t.name, t);
+  }
+  const runner = {
+    hasHandlers(type) { return (handlers.get(type) || []).length > 0; },
+    async emitToolCall(event) {
+      for (const h of handlers.get('tool_call') || []) {
+        const res = await h(event, {});
+        if (res && res.block) return res;
+      }
+      return undefined;
+    },
+    async emit(event) {
+      for (const h of handlers.get(event.type) || []) {
+        await h(event, {});
+      }
+    },
+    createToolContext(callId) {
+      return {
+        get tools() { return session._getCallableTools(); },
+        async executeTool(name, args) {
+          const blocked = await session._beforeToolCall({ toolCall: { id: `${callId}/1`, name }, args }, callId);
+          if (blocked && blocked.block) {
+            return { result: { content: [{ type: 'text', text: blocked.reason }] }, isError: true };
+          }
+          const t = registry.get(name);
+          const result = await t.execute(`${callId}/1`, args);
+          return { result, isError: Boolean(result.isError) };
+        }
+      };
+    }
+  };
+  const api = {
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+    },
+    registerTool(def) {
+      defs.set(def.name, def);
+      registry.set(def.name, {
+        ...def,
+        execute: (id, args, sig, onUpd, ctx) => def.execute(id, args, sig, onUpd, ctx ?? runner.createToolContext(id))
+      });
+    }
+  };
+  for (const item of options.resourceLoader?.extensionFactories || []) {
+    const factory = typeof item === 'function' ? item : item.factory;
+    await factory(api);
+  }
+  const session = {
+    state: { tools: [] },
+    _toolRegistry: registry,
+    _toolDefinitions: new Map([...defs.entries()].map(([k, v]) => [k, { definition: v }])),
+    _getToolExposure(name) { return defs.get(name)?.exposure || 'direct'; },
+    _findLastAssistantMessage() { return undefined; },
+    _getCallableTools(act = new Set(active)) {
+      return [...registry.values()].filter(t => {
+        const exp = defs.get(t.name)?.exposure || 'direct';
+        return exp === 'codemode' || exp === 'deferred' || (exp === 'direct' && act.has(t.name));
+      });
+    },
+    async _beforeToolCall({ toolCall, args }, parentId) {
+      return runner.emitToolCall({ type: 'tool_call', toolName: toolCall.name, toolCallId: toolCall.id, ...(parentId ? { parentToolCallId: parentId } : {}), input: args });
+    },
+    async _afterToolCall() { return undefined; },
+    async bindExtensions() { await runner.emit({ type: 'session_start' }); },
+    getAllTools() { return [...defs.values()].map(d => ({ name: d.name, description: d.description, sourceInfo: { source: 'fixture' } })); },
+    getToolDefinition(name) { return defs.get(name); },
+    resourceLoader: options.resourceLoader,
+    setActiveToolsByName(names) {
+      active = [...names];
+      session.state.tools = active.map(n => registry.get(n)).filter(Boolean);
+    },
+    getActiveToolNames() { return [...active]; },
+    extensionRunner: runner,
+    dispose() {}
+  };
+  return { session };
+}
+"#,
+        )
+        .expect("fake index.js");
+
+        let handler: HostToolHandler = Arc::new(|name, args| {
+            Box::pin(async move {
+                assert_eq!(name, "aura_config");
+                Ok(json!({ "echoAction": args["action"], "ok": true }))
+            })
+        });
+
+        let cfg = json!({
+            "piBinaryPath": shim_path,
+            "fsRoot": fs_root,
+            "piTools": ["read", "replace", "write"],
+            "piCodemodeMode": "hybrid",
+        });
+
+        let bridge = PiBridge::initialize_with_handler(&cfg, Some(handler))
+            .await
+            .expect("bridge initialize with handler");
+
+        // aura_config must NEVER be exposed as a top-level Pi tool
+        assert!(!bridge.is_tool_allowed("aura_config"));
+        assert!(bridge.allowed_tool("aura_config").is_none());
+        let visible = bridge.visible_tools().await.expect("visible tools");
+        assert!(
+            !visible.iter().any(|t| t.name == "aura_config"),
+            "aura_config must remain defaultActive: false and excluded from top-level visible_tools"
+        );
+        // Meanwhile codemode has aura_config in its callable loadout
+        let cm = bridge.codemode_tool().expect("codemode present");
+        assert!(cm.description.contains("aura_config"));
+
+        // Executing aura_config inside codemode triggers hostToolCall -> hostToolResponse
+        let res = bridge
+            .execute("codemode", json!({"tool": "aura_config", "args": {"action": "tree"}}))
+            .await
+            .expect("codemode aura_config hostToolCall");
+        assert_eq!(res.get("isError").and_then(Value::as_bool), Some(false));
+        assert!(res["logText"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("\"echoAction\": \"tree\""));
+
+        bridge.shutdown().await;
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
     #[ignore = "requires the user's local Pi installation and Aura Pi tool selection"]
     async fn current_config_enforces_activation_allowlist_and_authority() {
         let cfg = config::effective(&config::load(), None);
@@ -2581,5 +3320,297 @@ export async function createAgentSession(options = {}) {
         println!("Pi ls result: {result}");
         assert!(result.get("content").and_then(Value::as_array).is_some());
         bridge.shutdown().await;
+    }
+
+    #[test]
+    fn write_worker_source_to_overwrites_existing_file_and_skips_unchanged() {
+        let base = env::temp_dir().join(format!("aura-worker-write-{}", Uuid::new_v4()));
+        let worker = base.join("runtime").join("pi-worker.cjs");
+        let old_bytes = b"// old worker v1\n";
+        let new_bytes = b"// new worker v2\n";
+
+        let written = write_worker_source_to(&worker, old_bytes).expect("initial worker write");
+        assert_eq!(written, worker);
+        assert_eq!(fs::read(&worker).expect("read initial"), old_bytes);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = worker.parent().expect("worker parent");
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).expect("lock parent");
+            let write_blocked = fs::write(parent.join("probe.tmp"), b"x").is_err();
+            let skipped = write_worker_source_to(&worker, old_bytes);
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).expect("unlock parent");
+            if write_blocked {
+                assert!(
+                    skipped.is_ok(),
+                    "identical worker source should skip writing without touching parent dir"
+                );
+            }
+        }
+
+        write_worker_source_to(&worker, old_bytes).expect("noop rewrite with identical content");
+        assert_eq!(fs::read(&worker).expect("read after noop"), old_bytes);
+
+        write_worker_source_to(&worker, new_bytes).expect("overwrite existing worker file");
+        assert_eq!(fs::read(&worker).expect("read overwritten"), new_bytes);
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn manager_program_candidates_handles_windows_cmd_shims_and_unix() {
+        assert_eq!(
+            manager_program_candidates("npm", true),
+            vec!["npm.cmd".to_string(), "npm".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("pnpm", true),
+            vec!["pnpm.cmd".to_string(), "pnpm".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("npm.cmd", true),
+            vec!["npm.cmd".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("NPM.CMD", true),
+            vec!["NPM.CMD".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("yarn.exe", true),
+            vec!["yarn.exe".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("tool.bat", true),
+            vec!["tool.bat".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("npm", false),
+            vec!["npm".to_string()]
+        );
+        assert_eq!(
+            manager_program_candidates("pnpm", false),
+            vec!["pnpm".to_string()]
+        );
+    }
+
+    #[test]
+    fn windows_node_discovery_covers_nvm_fnm_volta_mise_scoop_and_program_files() {
+        let base = env::temp_dir().join(format!("aura-win-node-{}", Uuid::new_v4()));
+        let home = base.join("Users").join("dev");
+        let appdata = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let pf = base.join("Program Files");
+        let pf86 = base.join("Program Files (x86)");
+        let nvm_home = base.join("nvm4w");
+        let nvm_symlink = base.join("nodejs-symlink");
+        let volta_home = local.join("Volta");
+
+        let expected_nodes = vec![
+            pf.join("nodejs").join("node.exe"),
+            pf86.join("nodejs").join("node.exe"),
+            local.join("Programs").join("nodejs").join("node.exe"),
+            nvm_symlink.join("node.exe"),
+            nvm_home.join("v22.19.0").join("node.exe"),
+            appdata.join("nvm").join("v20.11.0").join("node.exe"),
+            appdata
+                .join("fnm")
+                .join("node-versions")
+                .join("v22.1.0")
+                .join("installation")
+                .join("node.exe"),
+            local
+                .join("fnm")
+                .join("node-versions")
+                .join("v22.2.0")
+                .join("installation")
+                .join("node.exe"),
+            volta_home.join("bin").join("node.exe"),
+            volta_home
+                .join("tools")
+                .join("image")
+                .join("node")
+                .join("22.19.0")
+                .join("node.exe"),
+            local
+                .join("mise")
+                .join("installs")
+                .join("node")
+                .join("22.19.0")
+                .join("node.exe"),
+            home.join("scoop").join("shims").join("node.exe"),
+            home.join("scoop")
+                .join("apps")
+                .join("nodejs")
+                .join("current")
+                .join("node.exe"),
+            home.join("scoop")
+                .join("apps")
+                .join("nodejs-lts")
+                .join("current")
+                .join("node.exe"),
+        ];
+        for path in &expected_nodes {
+            fs::create_dir_all(path.parent().expect("node parent")).expect("create node parent");
+            fs::write(path, b"").expect("create node.exe fixture");
+        }
+
+        let pkg_root = appdata
+            .join("fnm")
+            .join("node-versions")
+            .join("v22.1.0")
+            .join("installation")
+            .join("node_modules")
+            .join("@earendil-works")
+            .join("pi-coding-agent");
+        fs::create_dir_all(&pkg_root).expect("create fnm pkg root");
+
+        let env_map = HashMap::from([
+            ("APPDATA", appdata.to_string_lossy().to_string()),
+            ("LOCALAPPDATA", local.to_string_lossy().to_string()),
+            ("USERPROFILE", home.to_string_lossy().to_string()),
+            ("ProgramFiles", pf.to_string_lossy().to_string()),
+            ("ProgramFiles(x86)", pf86.to_string_lossy().to_string()),
+            ("NVM_HOME", nvm_home.to_string_lossy().to_string()),
+            ("NVM_SYMLINK", nvm_symlink.to_string_lossy().to_string()),
+            ("VOLTA_HOME", volta_home.to_string_lossy().to_string()),
+        ]);
+        let candidates = windows_node_candidates_with_base(&pkg_root, None, &home, |key| {
+            env_map.get(key).cloned()
+        });
+
+        for expected in &expected_nodes {
+            assert!(
+                candidates.contains(expected),
+                "missing Windows node candidate {}",
+                expected.display()
+            );
+        }
+        assert_eq!(
+            candidates.first(),
+            Some(
+                &appdata
+                    .join("fnm")
+                    .join("node-versions")
+                    .join("v22.1.0")
+                    .join("installation")
+                    .join("node.exe")
+            ),
+            "node.exe directly beside fnm installation/node_modules should have top priority"
+        );
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn windows_pi_binary_and_package_discovery_covers_all_managers() {
+        let base = env::temp_dir().join(format!("aura-win-pi-{}", Uuid::new_v4()));
+        let home = base.join("Users").join("dev");
+        let appdata = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let pf = base.join("Program Files");
+        let pf86 = base.join("Program Files (x86)");
+        let nvm_home = base.join("nvm4w");
+        let nvm_symlink = base.join("nodejs-symlink");
+        let volta_home = local.join("Volta");
+        let pnpm_home = local.join("pnpm");
+
+        let fnm_install = appdata
+            .join("fnm")
+            .join("node-versions")
+            .join("v22.1.0")
+            .join("installation");
+        let local_fnm_install = local
+            .join("fnm")
+            .join("node-versions")
+            .join("v22.2.0")
+            .join("installation");
+        let nvm_ver = nvm_home.join("v22.19.0");
+        let mise_ver = local.join("mise").join("installs").join("node").join("22.19.0");
+        let volta_pkg = volta_home
+            .join("tools")
+            .join("image")
+            .join("packages")
+            .join("@earendil-works/pi-coding-agent");
+
+        for dir in [
+            &fnm_install,
+            &local_fnm_install,
+            &nvm_ver,
+            &mise_ver,
+            &volta_pkg,
+        ] {
+            fs::create_dir_all(dir).expect("create manager version dir");
+        }
+        fs::create_dir_all(pnpm_home.join("global").join("5").join("node_modules"))
+            .expect("create pnpm global");
+
+        let env_map = HashMap::from([
+            ("APPDATA", appdata.to_string_lossy().to_string()),
+            ("LOCALAPPDATA", local.to_string_lossy().to_string()),
+            ("USERPROFILE", home.to_string_lossy().to_string()),
+            ("ProgramFiles", pf.to_string_lossy().to_string()),
+            ("ProgramFiles(x86)", pf86.to_string_lossy().to_string()),
+            ("NVM_HOME", nvm_home.to_string_lossy().to_string()),
+            ("NVM_SYMLINK", nvm_symlink.to_string_lossy().to_string()),
+            ("VOLTA_HOME", volta_home.to_string_lossy().to_string()),
+            ("PNPM_HOME", pnpm_home.to_string_lossy().to_string()),
+        ]);
+
+        let bins = windows_pi_binary_candidates(&home, |key| env_map.get(key).cloned());
+        for dir in [
+            pf.join("nodejs"),
+            pf86.join("nodejs"),
+            local.join("Programs").join("nodejs"),
+            nvm_symlink.clone(),
+            volta_home.join("bin"),
+            pnpm_home.clone(),
+            home.join("scoop").join("shims"),
+            appdata.join("npm"),
+            fnm_install.clone(),
+            nvm_ver.clone(),
+        ] {
+            for shim in ["pi.cmd", "pi.exe", "pi.ps1", "pi"] {
+                let expected = dir.join(shim);
+                assert!(
+                    bins.contains(&expected),
+                    "missing Windows pi binary candidate {}",
+                    expected.display()
+                );
+            }
+        }
+
+        let pkgs = windows_package_candidates(&home, |key| env_map.get(key).cloned());
+        let expected_pkg_parents = [
+            appdata.join("npm").join("node_modules"),
+            pf.join("nodejs").join("node_modules"),
+            nvm_symlink.join("node_modules"),
+            nvm_ver.join("node_modules"),
+            fnm_install.join("node_modules"),
+            local_fnm_install.join("node_modules"),
+            volta_pkg.join("node_modules"),
+            pnpm_home.join("global").join("5").join("node_modules"),
+            mise_ver.join("node_modules"),
+            home.join("scoop")
+                .join("persist")
+                .join("nodejs")
+                .join("bin")
+                .join("node_modules"),
+            home.join("scoop")
+                .join("apps")
+                .join("nodejs")
+                .join("current")
+                .join("node_modules"),
+        ];
+        for nm in expected_pkg_parents {
+            let expected = nm.join("@earendil-works/pi-coding-agent");
+            assert!(
+                pkgs.contains(&expected),
+                "missing Windows package candidate {}",
+                expected.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(base);
     }
 }
