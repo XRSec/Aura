@@ -320,7 +320,7 @@
     inspectorTab: 'args',
     selectedLogId: '',
     inspectorOpen: false,
-    appVersion: '1.1.3',
+    appVersion: '1.1.4',
     piVersion: '',
     detectedTunnelBinary: '',
     pendingClearOauthSecret: false,
@@ -951,7 +951,7 @@
   }
 
   function renderVersionReadouts() {
-    const v = String(state.appVersion || '1.1.3').replace(/^v/i, '');
+    const v = String(state.appVersion || '1.1.4').replace(/^v/i, '');
     const tag = document.getElementById('sidebar-version-tag');
     if (tag) tag.textContent = `v${v}`;
     const core = document.getElementById('pref-core-version');
@@ -5187,7 +5187,7 @@
     } catch (_) {}
 
     try {
-      state.appVersion = (await window.api.getAppVersion()) || '1.1.3';
+      state.appVersion = (await window.api.getAppVersion()) || '1.1.4';
     } catch (_) {}
     renderVersionReadouts();
 

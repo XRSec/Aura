@@ -250,7 +250,7 @@
     },
     getTokens: async () => [],
     getActiveTokens: async () => [],
-    getAppVersion: async () => '1.1.3',
+    getAppVersion: async () => '1.1.4',
     logRuntime: async () => {},
     getRecentLogs: async () => ({ mcpLogs: [], tunnelLogs: [], appRuntimeLogs: [], httpLogs: [] }),
     clearLogs: async () => ({ ok: true }),
