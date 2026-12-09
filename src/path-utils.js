@@ -168,7 +168,9 @@
   }
 
   function tunnelBinaryFallback(mode, os) {
-    const base = mode === 'openai' ? 'tunnel-client' : 'cloudflared';
+    const base = mode === 'openai'
+      ? 'tunnel-client'
+      : (mode === 'tailscale-funnel' ? 'tailscale' : 'cloudflared');
     return normalizePlatform(os) === 'windows' ? `${base}.exe` : base;
   }
 

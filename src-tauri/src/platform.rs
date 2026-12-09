@@ -143,17 +143,50 @@ fn is_tunnel_client_mode(mode: &str) -> bool {
     matches!(mode.trim(), "openai" | "relay")
 }
 
-pub(crate) fn tunnel_binary_name(mode: &str) -> &'static str {
+fn is_tailscale_mode(mode: &str) -> bool {
+    matches!(mode.trim(), "tailscale-funnel" | "tailscale_funnel" | "tailscale")
+}
+
+pub(crate) fn tunnel_binary_name_for_os(mode: &str, windows: bool) -> &'static str {
     if is_tunnel_client_mode(mode) {
-        #[cfg(target_os = "windows")]
-        return "tunnel-client.exe";
-        #[cfg(not(target_os = "windows"))]
-        return "tunnel-client";
+        if windows {
+            "tunnel-client.exe"
+        } else {
+            "tunnel-client"
+        }
+    } else if is_tailscale_mode(mode) {
+        if windows {
+            "tailscale.exe"
+        } else {
+            "tailscale"
+        }
+    } else if windows {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
     }
-    #[cfg(target_os = "windows")]
-    return "cloudflared.exe";
-    #[cfg(not(target_os = "windows"))]
-    return "cloudflared";
+}
+
+pub(crate) fn tunnel_binary_name(mode: &str) -> &'static str {
+    tunnel_binary_name_for_os(mode, cfg!(target_os = "windows"))
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const MACOS_TAILSCALE_APP_BINARY: &str =
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+pub(crate) fn extra_tunnel_binary_paths(mode: &str) -> Vec<PathBuf> {
+    if !is_tailscale_mode(mode) {
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![PathBuf::from(MACOS_TAILSCALE_APP_BINARY)]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
@@ -192,6 +225,9 @@ pub(crate) fn windows_tunnel_binary_dirs(
     let pf_cloudflared = program_files.join("cloudflared");
     let pf86_cloudflared = program_files_x86.join("cloudflared");
     let local_cloudflared = local_app_data.join("cloudflared");
+    let pf_tailscale = program_files.join("Tailscale");
+    let pf86_tailscale = program_files_x86.join("Tailscale");
+    let local_tailscale = local_app_data.join("Tailscale");
     let local_tunnel_client = local_app_data.join("Programs").join("tunnel-client");
     let pf_tunnel_client = program_files.join("tunnel-client");
     let home_local_bin = home.join(".local").join("bin");
@@ -217,6 +253,22 @@ pub(crate) fn windows_tunnel_binary_dirs(
             pf_cloudflared,
             pf86_cloudflared,
             local_cloudflared,
+        ] {
+            push_unique_path(&mut dirs, &mut seen, dir);
+        }
+    } else if is_tailscale_mode(mode) {
+        for dir in [
+            pf_tailscale,
+            pf86_tailscale,
+            local_tailscale,
+            winget_links,
+            scoop_shims,
+            home_local_bin,
+            home_bin,
+            home_go_bin,
+            home_cargo_bin,
+            local_app_data,
+            program_files,
         ] {
             push_unique_path(&mut dirs, &mut seen, dir);
         }
@@ -315,6 +367,9 @@ pub(crate) fn default_tunnel_binary_paths(
         if !dir.as_os_str().is_empty() {
             push_unique_path(&mut paths, &mut seen, dir.join(name));
         }
+    }
+    for extra in extra_tunnel_binary_paths(mode) {
+        push_unique_path(&mut paths, &mut seen, extra);
     }
     paths
 }
@@ -526,6 +581,86 @@ mod tests {
         let mut tokio_cmd = background_tokio_command("echo");
         configure_background_tokio_command(&mut tokio_cmd);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_binary_discovery_covers_macos_app_bundle_and_windows_paths() {
+        assert_eq!(tunnel_binary_name_for_os("tailscale-funnel", false), "tailscale");
+        assert_eq!(tunnel_binary_name_for_os("tailscale-funnel", true), "tailscale.exe");
+        assert_eq!(
+            tunnel_binary_name("tailscale-funnel"),
+            if cfg!(target_os = "windows") {
+                "tailscale.exe"
+            } else {
+                "tailscale"
+            }
+        );
+
+        // Windows directory probing includes ProgramFiles, ProgramFiles(x86), LOCALAPPDATA, WinGet, Scoop
+        let env_map = HashMap::from([
+            ("LOCALAPPDATA", "/win/localappdata"),
+            ("USERPROFILE", "/win/home"),
+            ("ProgramFiles", "/win/ProgramFiles"),
+            ("ProgramFiles(x86)", "/win/ProgramFilesX86"),
+        ]);
+        let home = Path::new("/win/home");
+        let lookup = |key: &str| env_map.get(key).map(|value| (*value).to_string());
+        let win_dirs = windows_tunnel_binary_dirs("tailscale-funnel", lookup, home);
+        let expected_win_paths = [
+            PathBuf::from("/win/ProgramFiles/Tailscale/tailscale.exe"),
+            PathBuf::from("/win/ProgramFilesX86/Tailscale/tailscale.exe"),
+            PathBuf::from("/win/localappdata/Tailscale/tailscale.exe"),
+            PathBuf::from("/win/localappdata/Microsoft/WinGet/Links/tailscale.exe"),
+            PathBuf::from("/win/home/scoop/shims/tailscale.exe"),
+        ];
+        let win_candidates: Vec<PathBuf> = win_dirs
+            .iter()
+            .map(|dir| dir.join(tunnel_binary_name_for_os("tailscale-funnel", true)))
+            .collect();
+        for expected in &expected_win_paths {
+            assert!(
+                win_candidates.contains(expected),
+                "missing expected Windows tailscale path {:?} in {:?}",
+                expected,
+                win_candidates
+            );
+        }
+        assert_eq!(
+            win_dirs.first(),
+            Some(&PathBuf::from("/win/ProgramFiles/Tailscale"))
+        );
+
+        // macOS probing includes /Applications/Tailscale.app/Contents/MacOS/Tailscale (capital T)
+        let candidates = default_tunnel_binary_paths("tailscale-funnel", Some("/nonexistent/bin"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                candidates.contains(&PathBuf::from(MACOS_TAILSCALE_APP_BINARY)),
+                "macOS default_tunnel_binary_paths must include {}",
+                MACOS_TAILSCALE_APP_BINARY
+            );
+            assert!(candidates.contains(&PathBuf::from("/opt/homebrew/bin/tailscale")));
+            assert!(candidates.contains(&PathBuf::from("/usr/local/bin/tailscale")));
+        }
+
+        // Locating a fake tailscale executable via PATH works cleanly
+        let dir = env::temp_dir().join(format!("aura-ts-locate-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let bin_path = dir.join(tunnel_binary_name("tailscale-funnel"));
+        fs::write(&bin_path, "#!/bin/sh\nexit 0\n").expect("write dummy tailscale");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin_path, perms).expect("chmod");
+        }
+        let path_str = dir.to_string_lossy().to_string();
+        assert_eq!(
+            locate_tunnel_binary("tailscale-funnel", "", Some(&path_str)),
+            Some(bin_path)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

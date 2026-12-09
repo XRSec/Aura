@@ -60,6 +60,10 @@
       pickCfConfig: () => invoke('pick_cf_config'),
       inspectCfConfig: path => invoke('get_cf_hostnames', { customPath: path || '' }),
       discoverTunnelBinaries: mode => invoke('discover_tunnel_binaries', { mode }),
+      inspectTailscaleStatus: (binaryPath, funnelPort) => invoke('inspect_tailscale_status', {
+        binaryPath: binaryPath ?? null,
+        funnelPort: funnelPort ?? null
+      }),
       discoverAcmeCerts: () => invoke('discover_acme_certs'),
       pickCertFile: () => invoke('pick_cert_file'),
       pickKeyFile: () => invoke('pick_key_file'),
@@ -82,6 +86,7 @@
       cfConfigPath: '',
       listenHost: '127.0.0.1',
       listenPort: 3000,
+      funnelPort: 443,
       tunnelId: '',
       tunnelApiKey: '',
       binaryPath: '',
@@ -94,6 +99,20 @@
       cfConfigPath: '',
       listenHost: '127.0.0.1',
       listenPort: 3000,
+      funnelPort: 443,
+      tunnelId: '',
+      tunnelApiKey: '',
+      binaryPath: '',
+      sslCertPath: '',
+      sslKeyPath: ''
+    },
+    'tailscale-funnel': {
+      mcpUrl: '',
+      mcpPath: '/mcp',
+      cfConfigPath: '',
+      listenHost: '127.0.0.1',
+      listenPort: 3000,
+      funnelPort: 443,
       tunnelId: '',
       tunnelApiKey: '',
       binaryPath: '',
@@ -106,6 +125,7 @@
       cfConfigPath: '',
       listenHost: '127.0.0.1',
       listenPort: 3000,
+      funnelPort: 443,
       tunnelId: '',
       tunnelApiKey: '',
       binaryPath: '',
@@ -118,6 +138,7 @@
       cfConfigPath: '',
       listenHost: '127.0.0.1',
       listenPort: 3000,
+      funnelPort: 443,
       tunnelId: '',
       tunnelApiKey: '',
       binaryPath: '',
@@ -218,7 +239,7 @@
     saveConfig: async cfg => {
       if (cfg && typeof cfg === 'object') {
         const mode = stubProviderConfigs[cfg.tunnelMode] ? cfg.tunnelMode : stubConfig.tunnelMode;
-        const providerKeys = ['mcpUrl', 'mcpPath', 'cfConfigPath', 'listenHost', 'listenPort', 'tunnelId', 'tunnelApiKey', 'binaryPath', 'sslCertPath', 'sslKeyPath'];
+        const providerKeys = ['mcpUrl', 'mcpPath', 'cfConfigPath', 'listenHost', 'listenPort', 'funnelPort', 'tunnelId', 'tunnelApiKey', 'binaryPath', 'sslCertPath', 'sslKeyPath'];
         for (const [k, v] of Object.entries(cfg)) {
           if (k === 'oauthClientSecret') {
             if (v) stubConfig.oauthClientSecretConfigured = true;
@@ -265,6 +286,14 @@
     pickCfConfig: async () => null,
     inspectCfConfig: async path => ({ path: path || '', exists: false, hostnames: [], error: null }),
     discoverTunnelBinaries: async () => [],
+    inspectTailscaleStatus: async () => ({
+      installed: false,
+      binaryPath: null,
+      backendState: null,
+      dnsName: null,
+      url: null,
+      error: 'Tauri runtime unavailable'
+    }),
     discoverAcmeCerts: async () => [],
     pickCertFile: async () => null,
     pickKeyFile: async () => null,

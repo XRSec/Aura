@@ -5,8 +5,26 @@ use std::{
 };
 use uuid::Uuid;
 
-const PROVIDERS: [&str; 4] = ["cloudflare-named", "cloudflare-quick", "openai", "custom"];
+const PROVIDERS: [&str; 5] = [
+    "cloudflare-named",
+    "cloudflare-quick",
+    "tailscale-funnel",
+    "openai",
+    "custom",
+];
 const DEFAULT_PROVIDER: &str = "cloudflare-named";
+pub(crate) const ALLOWED_FUNNEL_PORTS: [u16; 3] = [443, 8443, 10000];
+
+pub(crate) fn parse_funnel_port(value: Option<&Value>) -> Option<u16> {
+    let port = value
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())?;
+    ALLOWED_FUNNEL_PORTS.contains(&port).then_some(port)
+}
+
+pub(crate) fn normalize_funnel_port(value: Option<&Value>) -> u16 {
+    parse_funnel_port(value).unwrap_or(443)
+}
 
 pub(crate) fn create_mcp_path() -> String {
     let hex = Uuid::new_v4().simple().to_string();
@@ -14,12 +32,18 @@ pub(crate) fn create_mcp_path() -> String {
 }
 
 fn provider_defaults(mode: &str) -> Value {
+    let default_mcp_url = match mode {
+        "openai" => "OpenAI Secure Tunnel (Auth: None)",
+        "tailscale-funnel" => "",
+        _ => "https://mcp.yourdomain.com",
+    };
     json!({
-        "mcpUrl": if mode == "openai" { "OpenAI Secure Tunnel (Auth: None)" } else { "https://mcp.yourdomain.com" },
+        "mcpUrl": default_mcp_url,
         "mcpPath": create_mcp_path(),
         "cfConfigPath": "",
         "listenHost": "127.0.0.1",
         "listenPort": 3000,
+        "funnelPort": 443,
         "tunnelId": "",
         "tunnelApiKey": "",
         "binaryPath": "",
@@ -309,6 +333,7 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
         "cfConfigPath",
         "listenHost",
         "listenPort",
+        "funnelPort",
         "tunnelId",
         "tunnelApiKey",
         "binaryPath",
@@ -343,7 +368,14 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
             if let Some(provider_object) = provider.as_object_mut() {
                 for key in PROVIDER_KEYS {
                     if let Some(value) = changes.get(*key) {
-                        provider_object.insert((*key).to_string(), value.clone());
+                        if *key == "funnelPort" {
+                            provider_object.insert(
+                                (*key).to_string(),
+                                json!(normalize_funnel_port(Some(value))),
+                            );
+                        } else {
+                            provider_object.insert((*key).to_string(), value.clone());
+                        }
                     }
                 }
                 if let Some(value) = changes.get("sslKeyPath") {
@@ -480,5 +512,62 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!entries.iter().any(|name| name.contains(".tmp.")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_funnel_defaults_and_funnel_port_validation() {
+        let cfg = default_config();
+        let ts = cfg
+            .pointer("/providerConfigs/tailscale-funnel")
+            .expect("tailscale-funnel defaults present");
+        assert_eq!(ts.get("mcpUrl").and_then(Value::as_str), Some(""));
+        assert_eq!(ts.get("funnelPort").and_then(Value::as_u64), Some(443));
+        assert_eq!(ts.get("cfConfigPath").and_then(Value::as_str), Some(""));
+
+        let eff = effective(&cfg, Some("tailscale-funnel"));
+        assert_eq!(
+            eff.get("tunnelMode").and_then(Value::as_str),
+            Some("tailscale-funnel")
+        );
+        assert_eq!(eff.get("funnelPort").and_then(Value::as_u64), Some(443));
+        assert_eq!(eff.get("mcpUrl").and_then(Value::as_str), Some(""));
+
+        for valid_port in [443u64, 8443, 10000] {
+            let updated = update(
+                default_config(),
+                &json!({
+                    "tunnelMode": "tailscale-funnel",
+                    "funnelPort": valid_port
+                }),
+            );
+            assert_eq!(
+                updated
+                    .pointer("/providerConfigs/tailscale-funnel/funnelPort")
+                    .and_then(Value::as_u64),
+                Some(valid_port)
+            );
+        }
+
+        for invalid_port in [json!(80), json!(8080), json!(0), json!("8443")] {
+            let updated = update(
+                default_config(),
+                &json!({
+                    "tunnelMode": "tailscale-funnel",
+                    "funnelPort": invalid_port
+                }),
+            );
+            assert_eq!(
+                updated
+                    .pointer("/providerConfigs/tailscale-funnel/funnelPort")
+                    .and_then(Value::as_u64),
+                Some(443)
+            );
+        }
+
+        assert_eq!(parse_funnel_port(Some(&json!(443))), Some(443));
+        assert_eq!(parse_funnel_port(Some(&json!(8443))), Some(8443));
+        assert_eq!(parse_funnel_port(Some(&json!(10000))), Some(10000));
+        assert_eq!(parse_funnel_port(Some(&json!(8080))), None);
+        assert_eq!(parse_funnel_port(Some(&json!("443"))), None);
     }
 }

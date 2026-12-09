@@ -199,8 +199,11 @@ test('getPlatformPlaceholders & tunnelBinaryFallback adapt cleanly for Windows, 
 
   assert.equal(PathUtils.tunnelBinaryFallback('cloudflare-named', 'windows'), 'cloudflared.exe');
   assert.equal(PathUtils.tunnelBinaryFallback('openai', 'windows'), 'tunnel-client.exe');
+  assert.equal(PathUtils.tunnelBinaryFallback('tailscale-funnel', 'windows'), 'tailscale.exe');
   assert.equal(PathUtils.tunnelBinaryFallback('cloudflare-named', 'macos'), 'cloudflared');
   assert.equal(PathUtils.tunnelBinaryFallback('openai', 'linux'), 'tunnel-client');
+  assert.equal(PathUtils.tunnelBinaryFallback('tailscale-funnel', 'macos'), 'tailscale');
+  assert.equal(PathUtils.tunnelBinaryFallback('tailscale-funnel', 'linux'), 'tailscale');
 });
 
 test('integration checks: pi-worker windowsHide and index.html platform CSS/script wiring', () => {
@@ -401,4 +404,56 @@ test('cfConfigPath required UX & validation in cloudflare-named mode', () => {
   );
   assert.match(rendererSrc, /'Required':\s*'必填'/);
   assert.match(rendererSrc, /'Please select or enter a Cloudflare config file path \(config\.yml\)\.':\s*'请填写或选择 Cloudflare 配置文件路径（config\.yml）'/);
+});
+
+test('Tailscale Funnel UI, funnelPort selector, shim & collapsible guide card', () => {
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'src/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer.js'), 'utf8');
+  const shimSrc = fs.readFileSync(path.join(repoRoot, 'src/tauri-shim.js'), 'utf8');
+
+  // Tunnel mode option and funnelPort row
+  assert.match(
+    htmlSrc,
+    /<select class="field-select" id="tunnel-mode-select"[\s\S]*?<option value="tailscale-funnel"[^>]*>Tailscale Funnel \(Permanent \*\.ts\.net\)<\/option>/
+  );
+  assert.match(
+    htmlSrc,
+    /<div class="pref-row" id="row-funnel-port"[^>]*>[\s\S]*?<select class="field-select is-mono" id="funnel-port-select"[\s\S]*?<option value="443"[^>]*>443 \(Default\)<\/option>[\s\S]*?<option value="8443">8443<\/option>[\s\S]*?<option value="10000">10000<\/option>/
+  );
+  assert.match(htmlSrc, /id="ts-funnel-status-hint"/);
+
+  // Collapsible #ts-funnel-guide-card sibling after #cf-named-guide-card, default collapsed
+  const cfCardIdx = htmlSrc.indexOf('id="cf-named-guide-card"');
+  const tsCardIdx = htmlSrc.indexOf('id="ts-funnel-guide-card"');
+  assert.ok(cfCardIdx > 0 && tsCardIdx > cfCardIdx);
+  const tsCardSection = htmlSrc.slice(tsCardIdx, tsCardIdx + 900);
+  assert.match(
+    tsCardSection,
+    /id="ts-funnel-guide-card"[^>]*>\s*<button type="button" class="disclosure-head" id="ts-funnel-guide-btn" aria-expanded="false" aria-controls="ts-funnel-guide-body">/
+  );
+  assert.match(tsCardSection, /id="ts-funnel-guide-toggle-label"[^>]*data-i18n="Expand"/);
+  assert.match(tsCardSection, /<div class="disclosure-body" id="ts-funnel-guide-body"><\/div>/);
+  assert.doesNotMatch(tsCardSection, /id="ts-funnel-guide-body"[^>]*class="[^"]*is-open/);
+
+  // Renderer wiring: MODE_META, guide renderer, disclosure binding, status inspection, platform install cmds, i18n
+  assert.match(rendererSrc, /'tailscale-funnel':\s*'Tailscale Funnel · \*\.ts\.net'/);
+  assert.match(rendererSrc, /'Tailscale Funnel \(Permanent \*\.ts\.net\)':\s*'Tailscale Funnel（永久 \*\.ts\.net 域名）'/);
+  assert.match(rendererSrc, /'Funnel HTTPS Port':\s*'Funnel HTTPS 端口'/);
+  assert.match(rendererSrc, /function renderTailscaleFunnelGuide\(\)/);
+  assert.match(rendererSrc, /renderGuideSteps\(tsGuideBody,\s*steps\)/);
+  assert.match(rendererSrc, /brew install --cask tailscale/);
+  assert.match(rendererSrc, /winget install Tailscale\.Tailscale/);
+  assert.match(rendererSrc, /https:\/\/tailscale\.com\/install\.sh/);
+  assert.match(rendererSrc, /tailscale funnel --https=\$\{funnelPort\}/);
+  assert.match(rendererSrc, /https:\/\/tailscale\.com\/download/);
+  assert.match(
+    rendererSrc,
+    /bindDisclosureToggle\('ts-funnel-guide-btn',\s*'ts-funnel-guide-body',\s*'ts-funnel-guide-toggle-label',\s*\{\s*onToggle:\s*open\s*=>\s*\{\s*if\s*\(open\)\s*renderTailscaleFunnelGuide\(\);\s*\}\s*\}\)/
+  );
+  assert.match(rendererSrc, /'ts-funnel-guide-btn',\s*'ts-funnel-guide-toggle-label'/);
+  assert.match(rendererSrc, /window\.api\.inspectTailscaleStatus/);
+
+  // Tauri shim wiring
+  assert.match(shimSrc, /inspectTailscaleStatus:\s*\(binaryPath,\s*funnelPort\)\s*=>\s*invoke\('inspect_tailscale_status'/);
+  assert.match(shimSrc, /'tailscale-funnel':\s*\{[\s\S]*?funnelPort:\s*443/);
 });

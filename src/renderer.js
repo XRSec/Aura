@@ -4,6 +4,7 @@
   const MODE_LABELS = {
     'cloudflare-named': 'Cloudflare Named Tunnel (Recommended)',
     'cloudflare-quick': 'Cloudflare Quick Tunnel (Random URL)',
+    'tailscale-funnel': 'Tailscale Funnel (Permanent *.ts.net)',
     openai: 'OpenAI Secure MCP Tunnel (Private Ingress)',
     custom: 'Custom / Bring Your Own Tunnel'
   };
@@ -11,6 +12,7 @@
   const MODE_META = {
     'cloudflare-named': 'Cloudflare Named · TLS',
     'cloudflare-quick': 'Cloudflare Quick · Ephemeral',
+    'tailscale-funnel': 'Tailscale Funnel · *.ts.net',
     openai: 'OpenAI Private Tunnel',
     custom: 'Custom Proxy · TLS'
   };
@@ -43,6 +45,8 @@
     'Open ChatGPT Connectors ↗': '打开 ChatGPT 连接器 ↗',
     'Cloudflare Named Tunnel Setup Guide': 'Cloudflare Named Tunnel 配置指南',
     'How to create a tunnel, write config.yml (Tunnel ID + credentials JSON), and bind DNS': '如何创建隧道、手动编写 config.yml（Tunnel ID 与凭据 JSON）并绑定域名 DNS',
+    'Tailscale Funnel Setup Guide': 'Tailscale Funnel 配置指南',
+    'How to install Tailscale, enable MagicDNS + HTTPS & Funnel ACL, and connect with a permanent *.ts.net URL': '如何安装 Tailscale、开启 MagicDNS / HTTPS 与 Funnel 权限，并使用永久 *.ts.net 域名连接',
     'Expand': '展开',
     'Collapse': '收起',
     'Gemini Developer Mode & MCP endpoints': 'Gemini 开发者模式与 MCP 端点',
@@ -158,10 +162,13 @@
     'Tunnel Mode': '隧道模式',
     'Cloudflare Named Tunnel (Recommended)': 'Cloudflare 命名隧道（推荐）',
     'Cloudflare Quick Tunnel (Random URL)': 'Cloudflare 快速隧道（随机 URL）',
+    'Tailscale Funnel (Permanent *.ts.net)': 'Tailscale Funnel（永久 *.ts.net 域名）',
     'OpenAI Secure MCP Tunnel (Private Ingress)': 'OpenAI 安全 MCP 隧道（私有入口）',
     'Custom / Bring Your Own Tunnel': '自定义 / 使用自有隧道',
     'MCP Bind & Port': 'MCP 监听地址与端口',
     'Tunnel Binary': '隧道程序路径',
+    'Funnel HTTPS Port': 'Funnel HTTPS 端口',
+    '443 (Default)': '443（默认）',
     'Cloudflare Config': 'Cloudflare 配置文件',
     'Required': '必填',
     'Required in Named Tunnel mode (config.yml).': 'Named Tunnel 模式下必填（config.yml）。',
@@ -251,12 +258,18 @@
     'You may need to download the tunnel binary:': '可能需要下载隧道程序：',
     'OpenAI tunnel-client (Releases)': 'OpenAI tunnel-client（发布版本）',
     'Cloudflare cloudflared (Releases)': 'Cloudflare cloudflared（发布版本）',
+    'Tailscale (Download)': 'Tailscale（官方下载）',
+    'Open Tailscale Funnel Approval ↗': '在浏览器中打开 Tailscale Funnel 授权链接 ↗',
     'Cloudflare tunnel failed to start within the timeout. Please check if your cloudflared config (config.yml) is correct and the token/credentials are valid.': 'Cloudflare 隧道未能按时启动。请检查您的 cloudflared 配置文件 (config.yml) 是否正确，或授权凭据是否有效。',
     'Cloudflare Quick Tunnel failed to start within the timeout. It may be blocked by your network or Cloudflare is currently experiencing delays.': 'Cloudflare 快速隧道未能按时启动。可能是网络限制，或者 Cloudflare 服务器有延迟。',
+    'Tailscale Funnel failed to start within the timeout. Please check that Tailscale is running with MagicDNS, HTTPS Certificates, and Funnel enabled.': 'Tailscale Funnel 未能按时启动。请确认 Tailscale 正在运行，且已开启 MagicDNS、HTTPS 证书与 Funnel 权限。',
     'OpenAI tunnel failed to start within the timeout. Please check your network connection and verify your Tunnel ID/API Key.': 'OpenAI 隧道未能按时启动。请检查网络连接以及您的 Tunnel ID / API Key 是否正确。',
     'Tunnel failed to start within the timeout. Please check your network and configuration.': '隧道未能按时启动。请检查网络和相关配置。',
     'Requires Cloudflare config in Named/Quick tunnel mode.': 'Named/Quick 隧道模式需要配置 cloudflared。',
+    'Requires Tailscale CLI with MagicDNS, HTTPS Certificates, and Funnel enabled.': '需要本机已登录 Tailscale 且开启 MagicDNS、HTTPS 证书与 Funnel 权限。',
     'Requires OpenAI tunnel-client setup.': '需要配置 OpenAI tunnel-client。',
+    'Auto-detected from tailscale status (*.ts.net)': '自动从本机 tailscale status 探测（*.ts.net）',
+    'Invalid Funnel HTTPS port. Choose 443, 8443, or 10000.': '无效的 Funnel HTTPS 端口，请选择 443、8443 或 10000。',
     'Open setup docs': '打开配置文档',
     'Optional SSL: Auto-scans ~/.acme.sh for certificates or select local cert/key for HTTPS proxy.': '可选 SSL：自动扫描 ~/.acme.sh 证书或选择本地证书/私钥启用 HTTPS 代理。',
     'Checking...': '检查中...',
@@ -323,6 +336,7 @@
     appVersion: '1.1.4',
     piVersion: '',
     detectedTunnelBinary: '',
+    tailscaleStatus: null,
     pendingClearOauthSecret: false,
     platform: typeof PathUtils.detectPlatform === 'function' ? PathUtils.detectPlatform() : 'linux',
     domReady: false
@@ -689,12 +703,12 @@
 
   window.api.onUrlUpdated(url => {
     if (!state.domReady) return;
-    if (state.tunnelMode === 'cloudflare-quick') {
+    if (state.tunnelMode === 'cloudflare-quick' || state.tunnelMode === 'tailscale-funnel') {
       const mcpUrlInput = document.getElementById('mcp-url');
       if (mcpUrlInput) {
         mcpUrlInput.value = url || '';
       }
-      if (savedSnapshot && savedSnapshot.tunnelMode === 'cloudflare-quick') {
+      if (savedSnapshot && savedSnapshot.tunnelMode === state.tunnelMode) {
         savedSnapshot.mcpUrl = url || '';
       }
       updateDirtyState();
@@ -901,6 +915,7 @@
         renderPiPlaceholder();
       }
       updateTunnelHint();
+      updateTailscaleStatusHint();
       updateDynamicPlaceholders();
       updateAdminPassHint();
       updateSecretToggleButtons();
@@ -911,6 +926,9 @@
       }
       if (document.getElementById('cf-named-guide-body')?.classList.contains('is-open')) {
         renderCloudflareNamedGuide();
+      }
+      if (document.getElementById('ts-funnel-guide-body')?.classList.contains('is-open')) {
+        renderTailscaleFunnelGuide();
       }
       renderActiveLogStream();
       updateDirtyState();
@@ -1029,6 +1047,8 @@
         displayMsg = t('Cloudflare tunnel failed to start within the timeout. Please check if your cloudflared config (config.yml) is correct and the token/credentials are valid.');
       } else if (displayMsg.includes('cloudflare-quick')) {
         displayMsg = t('Cloudflare Quick Tunnel failed to start within the timeout. It may be blocked by your network or Cloudflare is currently experiencing delays.');
+      } else if (displayMsg.includes('tailscale-funnel')) {
+        displayMsg = t('Tailscale Funnel failed to start within the timeout. Please check that Tailscale is running with MagicDNS, HTTPS Certificates, and Funnel enabled.');
       } else if (displayMsg.includes('openai')) {
         displayMsg = t('OpenAI tunnel failed to start within the timeout. Please check your network connection and verify your Tunnel ID/API Key.');
       } else {
@@ -1064,6 +1084,22 @@
 
     card.append(title, message);
 
+    const tsLoginMatch = String(errMsg || '').match(/https:\/\/login\.tailscale\.com\/[^\s)'"<>]+/i);
+    if (tsLoginMatch?.[0]) {
+      const authUrl = tsLoginMatch[0].replace(/[.,;]+$/, '');
+      const links = document.createElement('div');
+      links.className = 'modal-links';
+      const a = document.createElement('a');
+      a.href = '#';
+      a.textContent = `${t('Open Tailscale Funnel Approval ↗')} (${authUrl})`;
+      a.addEventListener('click', e => {
+        e.preventDefault();
+        window.api.openExternal(authUrl);
+      });
+      links.appendChild(a);
+      card.appendChild(links);
+    }
+
     if (isExecutableMissing) {
       const links = document.createElement('div');
       links.className = 'modal-links';
@@ -1085,7 +1121,8 @@
       };
       links.append(
         mkLink('OpenAI tunnel-client (Releases)', 'https://github.com/openai/tunnel-client/releases/latest'),
-        mkLink('Cloudflare cloudflared (Releases)', 'https://github.com/cloudflare/cloudflared/releases/latest')
+        mkLink('Cloudflare cloudflared (Releases)', 'https://github.com/cloudflare/cloudflared/releases/latest'),
+        mkLink('Tailscale (Download)', 'https://tailscale.com/download')
       );
       card.appendChild(links);
     }
@@ -1297,6 +1334,29 @@
       };
     }
 
+    if (mode === 'tailscale-funnel' && (!rawUrl || rawUrl.includes('mcp.yourdomain.com'))) {
+      const tsErr = state.tailscaleStatus?.error;
+      return {
+        isOpenai: false,
+        displayValue: zh
+          ? '尚未探测到本机 *.ts.net 永久域名'
+          : 'Local *.ts.net domain not detected yet',
+        copyValue: '',
+        copyDisabled: true,
+        isWarningBox: true,
+        warningText: tsErr
+          ? tsErr
+          : (zh
+            ? '请确认本机已安装并登录 Tailscale，且在管理台开启了 MagicDNS、HTTPS 证书与 Funnel 权限。'
+            : 'Ensure Tailscale is installed and running with MagicDNS, HTTPS Certificates, and Funnel enabled.'),
+        warningActionLabel: zh ? '检查 Tailscale 配置 →' : 'Inspect Tailscale Setup →',
+        warningAction: () => {
+          setWorkspace('tunnel');
+          document.getElementById('tunnel-mode-select')?.focus();
+        }
+      };
+    }
+
     const isPlaceholder = !rawUrl || rawUrl.includes('mcp.yourdomain.com');
     const isHttp = /^http:\/\//i.test(rawUrl);
     const fullUrl = isPlaceholder ? (zh ? '尚未配置公网 HTTPS 端点 URL' : 'Public HTTPS endpoint URL not configured') : formatServerMcpUrl(rawUrl, mcpPath);
@@ -1452,8 +1512,8 @@
         notice.className = 'exposure-summary-bar is-warning';
         const span = document.createElement('span');
         span.textContent = zh
-          ? '当前处于 OpenAI 私有隧道模式，Gemini 连接器需要 Cloudflare 或自定义 HTTPS 公网端点。'
-          : 'OpenAI Private Tunnel cannot route to Gemini Connectors. Switch Tunnel Mode to Cloudflare Named, Quick, or Custom HTTPS.';
+          ? '当前处于 OpenAI 私有隧道模式，Gemini 连接器需要 Cloudflare、Tailscale Funnel 或自定义 HTTPS 公网端点。'
+          : 'OpenAI Private Tunnel cannot route to Gemini Connectors. Switch Tunnel Mode to Cloudflare Named, Quick, Tailscale Funnel, or Custom HTTPS.';
         const jumpBtn = document.createElement('button');
         jumpBtn.type = 'button';
         jumpBtn.className = 'inline-link-btn';
@@ -2413,7 +2473,8 @@
       ['pi-tools-disclosure-btn', 'pi-tools-toggle-label'],
       ['local-sandbox-disclosure-btn', 'local-sandbox-toggle-label'],
       ['instructions-disclosure-btn', 'instructions-toggle-label'],
-      ['cf-named-guide-btn', 'cf-named-guide-toggle-label']
+      ['cf-named-guide-btn', 'cf-named-guide-toggle-label'],
+      ['ts-funnel-guide-btn', 'ts-funnel-guide-toggle-label']
     ];
     for (const [btnId, labelId] of pairs) {
       updateDisclosureToggleLabel(document.getElementById(btnId), document.getElementById(labelId));
@@ -2594,6 +2655,80 @@
       }
     ];
     renderGuideSteps(cfGuideBody, steps);
+  }
+
+  /**
+   * Render step-by-step Tailscale Funnel setup guide into #ts-funnel-guide-body.
+   */
+  function renderTailscaleFunnelGuide() {
+    const tsGuideBody = document.getElementById('ts-funnel-guide-body');
+    if (!tsGuideBody) return;
+    const zh = isZh();
+    const funnelPort = String(document.getElementById('funnel-port-select')?.value || savedSnapshot?.funnelPort || '443').trim() || '443';
+    const listenPort = String(document.getElementById('listen-port')?.value || savedSnapshot?.listenPort || '3000').trim() || '3000';
+    const installCmd = state.platform === 'windows'
+      ? 'winget install Tailscale.Tailscale\ntailscale up'
+      : (state.platform === 'linux'
+        ? 'curl -fsSL https://tailscale.com/install.sh | sh\nsudo tailscale up'
+        : 'brew install --cask tailscale\ntailscale up');
+    const adminAclSnippet = [
+      '"nodeAttrs": [',
+      '  {',
+      '    "target": ["autogroup:member"],',
+      '    "attr": ["funnel"]',
+      '  }',
+      ']'
+    ].join('\n');
+    const funnelCmd = `tailscale funnel --https=${funnelPort} http://127.0.0.1:${listenPort}`;
+
+    const steps = zh ? [
+      {
+        title: '1. 安装并登录 Tailscale',
+        cmd: installCmd,
+        note: state.platform === 'macos'
+          ? '也可通过 Mac App Store 安装 Tailscale（Aura 会自动识别 /Applications/Tailscale.app/Contents/MacOS/Tailscale），安装后打开应用登录或运行 tailscale up。'
+          : '安装完成后运行 tailscale up 在浏览器中登录你的 Tailscale 账号。'
+      },
+      {
+        title: '2. 在 Tailscale Admin Console 开启 MagicDNS、HTTPS Certificates 与 Funnel 权限',
+        cmd: adminAclSnippet,
+        note: '前往 https://login.tailscale.com/admin/dns 开启 MagicDNS 与 HTTPS Certificates；并确认 Access Controls (ACL) 包含上方 funnel 属性。'
+      },
+      {
+        title: '3. 检查本机 *.ts.net 域名',
+        cmd: 'tailscale status',
+        note: '确认本机已在线并获得永久 <machine>.<tailnet>.ts.net 域名；Aura 切换至 Tailscale Funnel 模式时也会自动探测并回填该公网地址。'
+      },
+      {
+        title: '4. 回到 Aura 点击连接（Connect）',
+        cmd: funnelCmd,
+        note: '无需手动在终端运行该命令：Aura 会前台托管上述 tailscale funnel 进程，断开或退出时自动撤回公网暴露。首次连接若日志或弹窗提示 https://login.tailscale.com/... 授权链接，在浏览器中打开批准一次即可重新点击 Connect。'
+      }
+    ] : [
+      {
+        title: '1. Install and sign in to Tailscale',
+        cmd: installCmd,
+        note: state.platform === 'macos'
+          ? 'You can also install Tailscale from the Mac App Store (Aura automatically detects /Applications/Tailscale.app/Contents/MacOS/Tailscale), then sign in via the app or tailscale up.'
+          : 'After installing, run tailscale up and sign in to your Tailscale account in the browser.'
+      },
+      {
+        title: '2. Enable MagicDNS, HTTPS Certificates, and Funnel ACL in Tailscale Admin Console',
+        cmd: adminAclSnippet,
+        note: 'Open https://login.tailscale.com/admin/dns to enable MagicDNS and HTTPS Certificates, and verify your Access Controls (ACL) include the funnel attribute above.'
+      },
+      {
+        title: '3. Verify your local *.ts.net domain',
+        cmd: 'tailscale status',
+        note: 'Confirm this device is online with a permanent <machine>.<tailnet>.ts.net hostname; Aura automatically detects and fills this public URL when Tailscale Funnel mode is selected.'
+      },
+      {
+        title: '4. Return to Aura and click Connect',
+        cmd: funnelCmd,
+        note: 'You do not need to run this manually: Aura manages tailscale funnel in the foreground and automatically closes public exposure when you disconnect or quit. On first run, if a https://login.tailscale.com/... approval link appears, open and approve it once, then click Connect again.'
+      }
+    ];
+    renderGuideSteps(tsGuideBody, steps);
   }
 
   /* =====================================================================
@@ -2879,7 +3014,7 @@
       autoHint.style.fontSize = '11.5px';
       const fallbackBin = typeof PathUtils.tunnelBinaryFallback === 'function'
         ? PathUtils.tunnelBinaryFallback(mode, state.platform)
-        : (mode === 'openai' ? 'tunnel-client' : 'cloudflared');
+        : (mode === 'openai' ? 'tunnel-client' : (mode === 'tailscale-funnel' ? 'tailscale' : 'cloudflared'));
       autoHint.textContent = detected?.path || fallbackBin;
       autoOpt.append(autoText, autoHint);
       autoOpt.addEventListener('click', e => {
@@ -2887,6 +3022,9 @@
         binaryInput.value = '';
         setMenuVisibility(menu, binaryInput, binaryArrow, false);
         updateDirtyState();
+        if (state.tunnelMode === 'tailscale-funnel') {
+          void refreshTailscaleStatus();
+        }
       });
       menu.appendChild(autoOpt);
 
@@ -2911,6 +3049,9 @@
           binaryInput.value = entry.path;
           setMenuVisibility(menu, binaryInput, binaryArrow, false);
           updateDirtyState();
+          if (state.tunnelMode === 'tailscale-funnel') {
+            void refreshTailscaleStatus();
+          }
         });
         menu.appendChild(item);
       }
@@ -3009,18 +3150,117 @@
     }
   }
 
+  function formatTailscaleUrl(dnsName, funnelPort) {
+    const clean = String(dnsName || '').trim().replace(/\.+$/, '').toLowerCase();
+    if (!clean || !clean.endsWith('.ts.net')) return '';
+    const port = Number(funnelPort) || 443;
+    return port === 443 ? `https://${clean}` : `https://${clean}:${port}`;
+  }
+
+  function updateTailscaleUrlForPort(funnelPort) {
+    const urlInput = document.getElementById('mcp-url');
+    if (!urlInput) return;
+    if (state.tailscaleStatus?.dnsName) {
+      const nextUrl = formatTailscaleUrl(state.tailscaleStatus.dnsName, funnelPort);
+      if (nextUrl) {
+        urlInput.value = nextUrl;
+        state.tailscaleStatus.url = nextUrl;
+        updateTailscaleStatusHint();
+        return;
+      }
+    }
+    const existing = urlInput.value.trim();
+    if (existing && existing.includes('.ts.net')) {
+      try {
+        const parsed = new URL(existing.includes('://') ? existing : `https://${existing}`);
+        const nextUrl = formatTailscaleUrl(parsed.hostname, funnelPort);
+        if (nextUrl) urlInput.value = nextUrl;
+      } catch (_) {}
+    }
+  }
+
+  function updateTailscaleStatusHint() {
+    const hintEl = document.getElementById('ts-funnel-status-hint');
+    if (!hintEl) return;
+    if (state.tunnelMode !== 'tailscale-funnel') {
+      hintEl.style.display = 'none';
+      hintEl.textContent = '';
+      hintEl.className = 'pref-hint';
+      return;
+    }
+    const status = state.tailscaleStatus;
+    hintEl.style.display = 'block';
+    hintEl.className = 'pref-hint';
+    if (!status) {
+      hintEl.textContent = t('Checking...');
+      return;
+    }
+    if (status.error) {
+      hintEl.classList.add(status.installed ? 'is-warning' : 'is-error');
+      hintEl.textContent = status.error;
+      return;
+    }
+    if (status.url) {
+      hintEl.classList.add('is-success');
+      hintEl.textContent = isZh()
+        ? `已探测到 Tailscale 永久域名（${status.backendState || 'Running'}）✓`
+        : `Detected Tailscale permanent domain (${status.backendState || 'Running'}) ✓`;
+      return;
+    }
+    hintEl.textContent = '';
+  }
+
+  async function refreshTailscaleStatus() {
+    if (typeof window.api?.inspectTailscaleStatus !== 'function') return null;
+    const hintEl = document.getElementById('ts-funnel-status-hint');
+    if (hintEl && state.tunnelMode === 'tailscale-funnel') {
+      hintEl.style.display = 'block';
+      hintEl.className = 'pref-hint';
+      hintEl.textContent = t('Checking...');
+    }
+    const binaryPath = document.getElementById('openai-binary-path')?.value?.trim() || '';
+    const funnelPort = Number(document.getElementById('funnel-port-select')?.value || 443) || 443;
+    try {
+      const res = await window.api.inspectTailscaleStatus(binaryPath, funnelPort);
+      state.tailscaleStatus = res || null;
+      if (state.tunnelMode !== 'tailscale-funnel') return res;
+      const urlInput = document.getElementById('mcp-url');
+      if (urlInput && res?.url) {
+        urlInput.value = res.url;
+      }
+      updateTailscaleStatusHint();
+      renderBridgeState();
+      renderConnectWorkspace();
+      return res;
+    } catch (err) {
+      state.tailscaleStatus = {
+        installed: false,
+        binaryPath: null,
+        backendState: null,
+        dnsName: null,
+        url: null,
+        error: err?.message || String(err)
+      };
+      updateTailscaleStatusHint();
+      renderConnectWorkspace();
+      return state.tailscaleStatus;
+    }
+  }
+
   function updateDynamicPlaceholders() {
     const urlInput = document.getElementById('mcp-url');
     if (urlInput) {
       urlInput.placeholder = state.tunnelMode === 'cloudflare-quick'
         ? t('Generated automatically when bridge starts')
-        : 'https://mcp.yourdomain.com';
+        : (state.tunnelMode === 'tailscale-funnel'
+          ? t('Auto-detected from tailscale status (*.ts.net)')
+          : 'https://mcp.yourdomain.com');
     }
     const binaryInput = document.getElementById('openai-binary-path');
     if (binaryInput) {
       const fallbackBin = typeof PathUtils.tunnelBinaryFallback === 'function'
         ? PathUtils.tunnelBinaryFallback(state.tunnelMode, state.platform)
-        : (state.tunnelMode === 'openai' ? 'tunnel-client' : 'cloudflared');
+        : (state.tunnelMode === 'openai' ? 'tunnel-client' : (state.tunnelMode === 'tailscale-funnel' ? 'tailscale' : 'cloudflared'));
       const binName = state.detectedTunnelBinary || fallbackBin;
       binaryInput.placeholder = `${t('Auto detect')}: ${binName}`;
     }
@@ -3060,6 +3300,18 @@
         window.api.openExternal('https://github.com/openai/tunnel-client/releases/latest');
       });
       hintEl.appendChild(link);
+    } else if (state.tunnelMode === 'tailscale-funnel') {
+      hintEl.appendChild(document.createTextNode(`${t('Requires Tailscale CLI with MagicDNS, HTTPS Certificates, and Funnel enabled.')} `));
+      const link = document.createElement('a');
+      link.href = '#';
+      link.style.color = 'var(--accent-ink)';
+      link.style.textDecoration = 'none';
+      link.textContent = 'tailscale.com/download';
+      link.addEventListener('click', e => {
+        e.preventDefault();
+        window.api.openExternal('https://tailscale.com/download');
+      });
+      hintEl.appendChild(link);
     } else if (state.tunnelMode === 'custom') {
       hintEl.appendChild(document.createTextNode(t('Optional SSL: Auto-scans ~/.acme.sh for certificates or select local cert/key for HTTPS proxy.')));
     } else {
@@ -3085,8 +3337,10 @@
 
     const rowMap = {
       'row-tunnel-binary': mode !== 'custom',
+      'row-funnel-port': mode === 'tailscale-funnel',
       'row-cf-config': mode === 'cloudflare-named',
       'cf-named-guide-card': mode === 'cloudflare-named',
+      'ts-funnel-guide-card': mode === 'tailscale-funnel',
       'row-openai-id': mode === 'openai',
       'row-openai-key': mode === 'openai',
       'row-ssl-cert': mode === 'custom',
@@ -3095,11 +3349,11 @@
     };
     for (const [id, show] of Object.entries(rowMap)) {
       const el = document.getElementById(id);
-      if (el) el.style.display = show ? 'grid' : 'none';
+      if (el) el.style.display = show ? (id.endsWith('-guide-card') ? 'block' : 'grid') : 'none';
     }
 
     if (urlInput) {
-      urlInput.readOnly = mode === 'cloudflare-quick';
+      urlInput.readOnly = mode === 'cloudflare-quick' || mode === 'tailscale-funnel';
     }
     const cfConfigInput = document.getElementById('cf-config-path');
     if (cfConfigInput) {
@@ -3111,9 +3365,12 @@
     }
 
     updateTunnelHint();
+    updateTailscaleStatusHint();
 
     if (mode === 'openai' || mode === 'cloudflare-quick') {
       await reloadTunnelBinaries(mode);
+    } else if (mode === 'tailscale-funnel') {
+      await Promise.all([reloadTunnelBinaries(mode), refreshTailscaleStatus()]);
     } else if (mode === 'cloudflare-named') {
       await Promise.all([reloadCfConfigFiles(), reloadCfHostnames(), reloadTunnelBinaries(mode)]);
     } else {
@@ -3136,11 +3393,14 @@
     const isQuickPlaceholder = mode === 'cloudflare-quick'
       && !state.running
       && String(providerConfig.mcpUrl || '').includes('mcp.yourdomain.com');
+    const isTailscalePlaceholder = mode === 'tailscale-funnel'
+      && String(providerConfig.mcpUrl || '').includes('mcp.yourdomain.com');
 
     setVal('tunnel-mode-select', mode);
     setVal('cf-config-path', providerConfig.cfConfigPath || '');
-    setVal('mcp-url', isQuickPlaceholder ? '' : (providerConfig.mcpUrl || ''));
+    setVal('mcp-url', (isQuickPlaceholder || isTailscalePlaceholder) ? '' : (providerConfig.mcpUrl || ''));
     setVal('listen-port', providerConfig.listenPort || 3000);
+    setVal('funnel-port-select', String(providerConfig.funnelPort || 443));
     setVal('openai-binary-path', providerConfig.binaryPath || providerConfig.openaiBinaryPath || providerConfig.cfBinaryPath || '');
     setVal('openai-tunnel-id', providerConfig.tunnelId || providerConfig.openaiTunnelId || '');
     setVal('openai-api-key', providerConfig.tunnelApiKey || providerConfig.openaiApiKey || '');
@@ -4160,6 +4420,7 @@
       mcpUrl: document.getElementById('mcp-url')?.value?.trim() || '',
       listenHost: document.getElementById('listen-host')?.value || '127.0.0.1',
       listenPort: String(document.getElementById('listen-port')?.value || '').trim(),
+      funnelPort: String(document.getElementById('funnel-port-select')?.value || '443').trim(),
       binaryPath: document.getElementById('openai-binary-path')?.value?.trim() || '',
       tunnelId: document.getElementById('openai-tunnel-id')?.value?.trim() || '',
       tunnelApiKey: document.getElementById('openai-api-key')?.value?.trim() || '',
@@ -4201,6 +4462,10 @@
       ))
       || (cur.tunnelMode === 'cloudflare-quick' && (
         cur.binaryPath !== savedSnapshot.binaryPath
+      ))
+      || (cur.tunnelMode === 'tailscale-funnel' && (
+        cur.binaryPath !== savedSnapshot.binaryPath
+        || cur.funnelPort !== savedSnapshot.funnelPort
       ))
       || (cur.tunnelMode === 'openai' && (
         cur.binaryPath !== savedSnapshot.binaryPath
@@ -4286,6 +4551,7 @@
       mcpPath: providerConfig.mcpPath || '/mcp',
       listenHost: providerConfig.listenHost || '127.0.0.1',
       listenPort: String(providerConfig.listenPort || 3000),
+      funnelPort: String(providerConfig.funnelPort || 443),
       binaryPath: providerConfig.binaryPath || providerConfig.openaiBinaryPath || providerConfig.cfBinaryPath || '',
       tunnelId: providerConfig.tunnelId || providerConfig.openaiTunnelId || '',
       tunnelApiKey: providerConfig.tunnelApiKey || providerConfig.openaiApiKey || '',
@@ -4392,6 +4658,15 @@
         document.getElementById('cf-config-path')?.focus();
         return;
       }
+      if (cur.tunnelMode === 'tailscale-funnel') {
+        const funnelPort = Number(cur.funnelPort);
+        if (![443, 8443, 10000].includes(funnelPort)) {
+          setWorkspace('tunnel');
+          showToast(t('Invalid Funnel HTTPS port. Choose 443, 8443, or 10000.'), 'warning');
+          document.getElementById('funnel-port-select')?.focus();
+          return;
+        }
+      }
       if (cur.tunnelMode === 'custom') {
         const sslCheck = await validateCustomSslInputs();
         if (!sslCheck.valid) {
@@ -4432,6 +4707,7 @@
           tunnelMode: cur.tunnelMode,
           listenHost: cur.listenHost,
           listenPort: Number(cur.listenPort),
+          funnelPort: Number(cur.funnelPort) || 443,
           cfConfigPath: cur.cfConfigPath,
           mcpUrl: cur.mcpUrl,
           binaryPath: cur.binaryPath,
@@ -4678,11 +4954,17 @@
       }
     }
 
-    // Cloudflare Named Tunnel setup guide disclosure
+    // Cloudflare Named Tunnel & Tailscale Funnel setup guide disclosures
     const cfGuideBody = document.getElementById('cf-named-guide-body');
+    const tsGuideBody = document.getElementById('ts-funnel-guide-body');
     bindDisclosureToggle('cf-named-guide-btn', 'cf-named-guide-body', 'cf-named-guide-toggle-label', {
       onToggle: open => {
         if (open) renderCloudflareNamedGuide();
+      }
+    });
+    bindDisclosureToggle('ts-funnel-guide-btn', 'ts-funnel-guide-body', 'ts-funnel-guide-toggle-label', {
+      onToggle: open => {
+        if (open) renderTailscaleFunnelGuide();
       }
     });
     document.getElementById('mcp-url')?.addEventListener('input', () => {
@@ -4690,6 +4972,13 @@
     });
     document.getElementById('listen-port')?.addEventListener('input', () => {
       if (cfGuideBody?.classList.contains('is-open')) renderCloudflareNamedGuide();
+      if (tsGuideBody?.classList.contains('is-open')) renderTailscaleFunnelGuide();
+    });
+    document.getElementById('funnel-port-select')?.addEventListener('change', e => {
+      updateTailscaleUrlForPort(e.target.value);
+      if (tsGuideBody?.classList.contains('is-open')) renderTailscaleFunnelGuide();
+      renderConnectWorkspace();
+      updateDirtyState();
     });
 
     document.getElementById('oauth-client-id')?.addEventListener('input', () => {
@@ -4903,7 +5192,15 @@
       renderConnectWorkspace();
       scheduleUpdateDirtyState();
     });
-    document.getElementById('openai-binary-path')?.addEventListener('input', scheduleUpdateDirtyState);
+    const debouncedRefreshTailscale = debounce(() => {
+      if (state.tunnelMode === 'tailscale-funnel') {
+        void refreshTailscaleStatus();
+      }
+    }, 300);
+    document.getElementById('openai-binary-path')?.addEventListener('input', () => {
+      scheduleUpdateDirtyState();
+      debouncedRefreshTailscale();
+    });
     document.getElementById('openai-tunnel-id')?.addEventListener('input', () => {
       renderConnectWorkspace();
       scheduleUpdateDirtyState();
@@ -5181,6 +5478,9 @@
           }
           if (document.getElementById('cf-named-guide-body')?.classList.contains('is-open')) {
             renderCloudflareNamedGuide();
+          }
+          if (document.getElementById('ts-funnel-guide-body')?.classList.contains('is-open')) {
+            renderTailscaleFunnelGuide();
           }
         }
       }

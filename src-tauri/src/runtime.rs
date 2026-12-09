@@ -3979,7 +3979,7 @@ impl RuntimeControl {
         let result = async {
             let mut stored_config = config::load_from(&self.config_path);
             ensure_environment_path(Some(app), &mut stored_config, &self.config_path).await;
-            let effective = config::effective(&stored_config, None);
+            let mut effective = config::effective(&stored_config, None);
             self.set_debug_mode(
                 effective
                     .get("debugMode")
@@ -4009,6 +4009,66 @@ impl RuntimeControl {
                 return Err(
                     "OpenAI Secure Tunnel mode requires Aura MCP to listen on a loopback address."
                         .into(),
+                );
+            }
+            if mode == "tailscale-funnel" && !loopback_listen_host(&host) {
+                return Err(
+                    "Tailscale Funnel mode requires Aura MCP to listen on a loopback address (e.g. 127.0.0.1)."
+                        .into(),
+                );
+            }
+            if mode == "tailscale-funnel" {
+                let funnel_port = match effective.get("funnelPort") {
+                    None | Some(Value::Null) => 443u16,
+                    Some(val) => config::parse_funnel_port(Some(val)).ok_or_else(|| {
+                        "Invalid Tailscale Funnel port. Allowed ports are 443, 8443, or 10000."
+                            .to_string()
+                    })?,
+                };
+                let configured_bin = effective
+                    .get("binaryPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let env_path = configured_environment_path(&effective);
+                let ts_status = inspect_tailscale_status_impl(
+                    Some(configured_bin),
+                    Some(funnel_port),
+                    env_path,
+                )
+                .await;
+                if !ts_status.installed {
+                    return Err(ts_status.error.unwrap_or_else(|| {
+                        "Tailscale CLI not found. Install Tailscale or configure Tunnel Binary Path in Network & Tunnel."
+                            .into()
+                    }));
+                }
+                if ts_status.backend_state.as_deref() != Some("Running") {
+                    return Err(ts_status.error.unwrap_or_else(|| {
+                        "Tailscale is not running. Start Tailscale and sign in (e.g. run 'tailscale up')."
+                            .into()
+                    }));
+                }
+                let funnel_url = ts_status.url.ok_or_else(|| {
+                    ts_status.error.unwrap_or_else(|| {
+                        "Tailscale MagicDNS *.ts.net domain is unavailable. Enable MagicDNS and HTTPS Certificates in Tailscale Admin Console."
+                            .into()
+                    })
+                })?;
+                if let Some(obj) = effective.as_object_mut() {
+                    obj.insert("mcpUrl".into(), Value::String(funnel_url.clone()));
+                    obj.insert("funnelPort".into(), json!(funnel_port));
+                }
+                stored_config = config::update_provider(
+                    stored_config,
+                    "tailscale-funnel",
+                    &json!({"mcpUrl": funnel_url, "funnelPort": funnel_port}),
+                );
+                let _ = config::write_to(&self.config_path, &stored_config);
+                let _ = app.emit("url-updated", funnel_url.clone());
+                emit_tunnel(
+                    app,
+                    "info",
+                    &format!("Resolved Tailscale Funnel endpoint: {funnel_url}"),
                 );
             }
 
@@ -4595,11 +4655,234 @@ fn prepare_cloudflare_named_tunnel(effective: &Value) -> Result<(Vec<String>, Op
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TailscaleStatusSnapshot {
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub backend_state: Option<String>,
+    pub dns_name: Option<String>,
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
+pub(crate) fn build_tailscale_funnel_url(dns_name: &str, funnel_port: u16) -> Result<String, String> {
+    if !matches!(funnel_port, 443 | 8443 | 10000) {
+        return Err(format!(
+            "Invalid Tailscale Funnel port {funnel_port}. Allowed ports are 443, 8443, or 10000."
+        ));
+    }
+    let cleaned = dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    if cleaned.is_empty()
+        || !cleaned.ends_with(".ts.net")
+        || cleaned.contains('/')
+        || cleaned.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "Invalid Tailscale DNSName '{dns_name}': expected a *.ts.net domain."
+        ));
+    }
+    if funnel_port == 443 {
+        Ok(format!("https://{cleaned}"))
+    } else {
+        Ok(format!("https://{cleaned}:{funnel_port}"))
+    }
+}
+
+pub(crate) fn parse_tailscale_status_json(
+    raw: &str,
+    funnel_port: u16,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|error| format!("Failed to parse 'tailscale status --json' output: {error}"))?;
+    let backend_state = parsed
+        .get("BackendState")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let dns_name = parsed
+        .pointer("/Self/DNSName")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.ends_with(".ts.net") && !s.contains('/') && !s.chars().any(char::is_whitespace));
+    let url = match dns_name.as_deref() {
+        Some(dns) => Some(build_tailscale_funnel_url(dns, funnel_port)?),
+        None => None,
+    };
+    Ok((backend_state, dns_name, url))
+}
+
+pub(crate) async fn inspect_tailscale_status_impl(
+    binary_path: Option<&str>,
+    funnel_port: Option<u16>,
+    environment_path: Option<&str>,
+) -> TailscaleStatusSnapshot {
+    let port = match funnel_port {
+        Some(p) if matches!(p, 443 | 8443 | 10000) => p,
+        Some(other) => {
+            return TailscaleStatusSnapshot {
+                installed: false,
+                binary_path: None,
+                backend_state: None,
+                dns_name: None,
+                url: None,
+                error: Some(format!(
+                    "Invalid Tailscale Funnel port {other}. Allowed ports are 443, 8443, or 10000."
+                )),
+            };
+        }
+        None => 443,
+    };
+
+    let configured = binary_path.unwrap_or_default();
+    let Some(binary) = locate_binary("tailscale-funnel", configured, environment_path) else {
+        return TailscaleStatusSnapshot {
+            installed: false,
+            binary_path: None,
+            backend_state: None,
+            dns_name: None,
+            url: None,
+            error: Some(
+                "Tailscale CLI not found. Install Tailscale or configure Tunnel Binary Path in Network & Tunnel."
+                    .into(),
+            ),
+        };
+    };
+    let binary_str = binary.to_string_lossy().to_string();
+
+    let mut command = platform::background_tokio_command(&binary);
+    if let Some(path) = environment_path {
+        command.env("PATH", path);
+    }
+    command
+        .args(["status", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(Duration::from_secs(5), command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return TailscaleStatusSnapshot {
+                installed: true,
+                binary_path: Some(binary_str),
+                backend_state: None,
+                dns_name: None,
+                url: None,
+                error: Some(format!("Failed to execute 'tailscale status --json': {error}")),
+            };
+        }
+        Err(_) => {
+            return TailscaleStatusSnapshot {
+                installed: true,
+                binary_path: Some(binary_str),
+                backend_state: None,
+                dns_name: None,
+                url: None,
+                error: Some(
+                    "Timed out running 'tailscale status --json' (5s). Ensure Tailscale is running."
+                        .into(),
+                ),
+            };
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    match parse_tailscale_status_json(&stdout, port) {
+        Ok((backend_state, dns_name, url)) => {
+            let state_opt = (!backend_state.is_empty()).then_some(backend_state.clone());
+            let error = if backend_state != "Running" {
+                let state_label = if backend_state.is_empty() {
+                    "Unknown"
+                } else {
+                    backend_state.as_str()
+                };
+                Some(format!(
+                    "Tailscale is not running (BackendState: {state_label}). Start Tailscale and sign in (e.g. run 'tailscale up')."
+                ))
+            } else if dns_name.is_none() {
+                Some(
+                    "Tailscale is running, but no *.ts.net DNSName was found. Enable MagicDNS and HTTPS Certificates in Tailscale Admin Console."
+                        .into(),
+                )
+            } else {
+                None
+            };
+            TailscaleStatusSnapshot {
+                installed: true,
+                binary_path: Some(binary_str),
+                backend_state: state_opt,
+                dns_name,
+                url,
+                error,
+            }
+        }
+        Err(parse_err) => {
+            let error = if !output.status.success() && !stderr.is_empty() {
+                format!("'tailscale status --json' failed ({}): {stderr}", output.status)
+            } else {
+                parse_err
+            };
+            TailscaleStatusSnapshot {
+                installed: true,
+                binary_path: Some(binary_str),
+                backend_state: None,
+                dns_name: None,
+                url: None,
+                error: Some(error),
+            }
+        }
+    }
+}
+
+fn extract_tailscale_login_url(line: &str) -> Option<String> {
+    let idx = line.find("https://login.tailscale.com/")?;
+    let rest = &line[idx..];
+    let token = rest.split_whitespace().next()?;
+    let cleaned = token.trim_end_matches(|c: char| {
+        matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | '\'' | '"' | '>')
+    });
+    (cleaned.len() > "https://login.tailscale.com/".len()).then(|| cleaned.to_string())
+}
+
+fn extract_tailscale_funnel_url(line: &str) -> Option<String> {
+    let mut remaining = line;
+    while let Some(idx) = remaining.find("https://") {
+        let rest = &remaining[idx..];
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let cleaned = token.trim_end_matches(|c: char| {
+            matches!(c, ')' | ']' | '}' | ',' | '.' | ';' | '\'' | '"' | '>' | '/')
+        });
+        if let Ok(parsed) = Url::parse(cleaned) {
+            if parsed.scheme() == "https" {
+                if let Some(host) = parsed.host_str() {
+                    let host_lower = host.to_ascii_lowercase();
+                    if host_lower.ends_with(".ts.net") {
+                        return Some(match parsed.port() {
+                            Some(port) if port != 443 => format!("https://{host_lower}:{port}"),
+                            _ => format!("https://{host_lower}"),
+                        });
+                    }
+                }
+            }
+        }
+        remaining = &rest["https://".len()..];
+    }
+    None
+}
+
 fn tunnel_line_is_ready(mode: &str, line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     match mode {
         "cloudflare-named" => lower.contains("registered tunnel connection"),
         "cloudflare-quick" => lower.contains("https://") && lower.contains(".trycloudflare.com"),
+        "tailscale-funnel" => {
+            lower.contains("available on the internet")
+                || (lower.contains("https://") && lower.contains(".ts.net"))
+        }
         "openai" => {
             lower.contains("connected") || lower.contains("registered") || lower.contains("ready")
         }
@@ -4627,16 +4910,39 @@ async fn wait_for_tunnel_ready(
     let timeout = match mode {
         "cloudflare-quick" => Duration::from_secs(20),
         "cloudflare-named" => Duration::from_secs(20),
+        "tailscale-funnel" => Duration::from_secs(15),
         "openai" => Duration::from_secs(5),
         _ => Duration::from_secs(2),
     };
     let started = tokio::time::Instant::now();
     let openai_stable_after = Duration::from_millis(1800);
+    let tailscale_stable_after = Duration::from_millis(2500);
     let mut recent_lines: std::collections::VecDeque<String> =
         std::collections::VecDeque::with_capacity(5);
 
+    let format_tailscale_auth_error = |auth_url: &str| {
+        format!(
+            "Tailscale Funnel requires one-time approval in your browser. Open {auth_url} to enable Funnel, then click Connect again."
+        )
+    };
+
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            while let Ok(line) = startup_rx.try_recv() {
+                if mode == "tailscale-funnel" {
+                    if let Some(auth_url) = extract_tailscale_login_url(&line) {
+                        clear_tunnel_pid_file();
+                        return Err(format_tailscale_auth_error(&auth_url));
+                    }
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if recent_lines.len() >= 5 {
+                        recent_lines.pop_front();
+                    }
+                    recent_lines.push_back(trimmed.to_string());
+                }
+            }
             return Err(format!(
                 "{mode} tunnel exited before becoming ready: {status}.{}",
                 format_recent_tunnel_output(&recent_lines)
@@ -4646,9 +4952,21 @@ async fn wait_for_tunnel_ready(
         if mode == "openai" && started.elapsed() >= openai_stable_after {
             return Ok(());
         }
+        if mode == "tailscale-funnel" && started.elapsed() >= tailscale_stable_after {
+            while let Ok(line) = startup_rx.try_recv() {
+                if let Some(auth_url) = extract_tailscale_login_url(&line) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    clear_tunnel_pid_file();
+                    return Err(format_tailscale_auth_error(&auth_url));
+                }
+            }
+            return Ok(());
+        }
         if started.elapsed() >= timeout {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            clear_tunnel_pid_file();
             return Err(format!(
                 "{mode} tunnel did not become ready within {} seconds.{}",
                 timeout.as_secs(),
@@ -4657,8 +4975,18 @@ async fn wait_for_tunnel_ready(
         }
 
         match tokio::time::timeout(Duration::from_millis(200), startup_rx.recv()).await {
-            Ok(Some(line)) if tunnel_line_is_ready(mode, &line) => return Ok(()),
             Ok(Some(line)) => {
+                if mode == "tailscale-funnel" {
+                    if let Some(auth_url) = extract_tailscale_login_url(&line) {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        clear_tunnel_pid_file();
+                        return Err(format_tailscale_auth_error(&auth_url));
+                    }
+                }
+                if tunnel_line_is_ready(mode, &line) {
+                    return Ok(());
+                }
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     if recent_lines.len() >= 5 {
@@ -4752,7 +5080,9 @@ fn windows_tasklist_matches_tunnel(csv_output: &str, pid: u32) -> bool {
             return false;
         }
         let image_name = fields[0].trim().to_ascii_lowercase();
-        image_name.contains("cloudflared") || image_name.contains("tunnel-client")
+        image_name.contains("cloudflared")
+            || image_name.contains("tunnel-client")
+            || image_name.contains("tailscale")
     })
 }
 
@@ -4781,7 +5111,9 @@ pub async fn cleanup_stale_tunnel_process() {
             .filter(|out| out.status.success())
             .map(|out| {
                 let comm = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                comm.contains("cloudflared") || comm.contains("tunnel-client")
+                comm.contains("cloudflared")
+                    || comm.contains("tunnel-client")
+                    || comm.contains("tailscale")
             })
             .unwrap_or(false);
         if is_tunnel {
@@ -4881,6 +5213,20 @@ async fn start_tunnel(
                 "http2",
                 "--url",
                 &format!("http://{}:{port}", local_origin_host(host)),
+            ]);
+        }
+        "tailscale-funnel" => {
+            let funnel_port = match effective.get("funnelPort") {
+                None | Some(Value::Null) => 443u16,
+                Some(val) => config::parse_funnel_port(Some(val)).ok_or_else(|| {
+                    "Invalid Tailscale Funnel port. Allowed ports are 443, 8443, or 10000."
+                        .to_string()
+                })?,
+            };
+            command.args([
+                "funnel".to_string(),
+                format!("--https={funnel_port}"),
+                format!("http://{}:{port}", local_origin_host(host)),
             ]);
         }
         "openai" => {
@@ -5001,6 +5347,16 @@ async fn pipe_tunnel_output<R>(
                 cfg = config::update_provider(cfg, "cloudflare-quick", &json!({"mcpUrl": url}));
                 let _ = config::write(&cfg);
                 let _ = app.emit("url-updated", url.to_string());
+            }
+        } else if mode == "tailscale-funnel" {
+            if let Some(url) = extract_tailscale_funnel_url(trimmed) {
+                if let Some(state) = web_state.as_ref() {
+                    state.set_resource_url(&url, &mcp_path);
+                }
+                let mut cfg = config::load();
+                cfg = config::update_provider(cfg, "tailscale-funnel", &json!({"mcpUrl": url}));
+                let _ = config::write(&cfg);
+                let _ = app.emit("url-updated", url);
             }
         }
     }
@@ -5320,6 +5676,85 @@ mod tests {
             "Your quick Tunnel has been created! Visit https://example.trycloudflare.com"
         ));
         assert!(tunnel_line_is_ready("openai", "tunnel connected"));
+        assert!(tunnel_line_is_ready(
+            "tailscale-funnel",
+            "Available on the internet:"
+        ));
+        assert!(tunnel_line_is_ready(
+            "tailscale-funnel",
+            "https://my-mac.tail1234.ts.net/"
+        ));
+        assert!(!tunnel_line_is_ready(
+            "tailscale-funnel",
+            "Starting tailscale funnel..."
+        ));
+    }
+
+    #[test]
+    fn tailscale_status_json_and_url_extraction() {
+        let running_json = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "DNSName": "My-Mac.Tail1234.ts.net."
+            }
+        }"#;
+        let (state, dns, url_443) =
+            parse_tailscale_status_json(running_json, 443).expect("parse running status");
+        assert_eq!(state, "Running");
+        assert_eq!(dns.as_deref(), Some("my-mac.tail1234.ts.net"));
+        assert_eq!(url_443.as_deref(), Some("https://my-mac.tail1234.ts.net"));
+
+        let (_, _, url_8443) =
+            parse_tailscale_status_json(running_json, 8443).expect("parse 8443");
+        assert_eq!(
+            url_8443.as_deref(),
+            Some("https://my-mac.tail1234.ts.net:8443")
+        );
+
+        let (_, _, url_10000) =
+            parse_tailscale_status_json(running_json, 10000).expect("parse 10000");
+        assert_eq!(
+            url_10000.as_deref(),
+            Some("https://my-mac.tail1234.ts.net:10000")
+        );
+
+        assert!(parse_tailscale_status_json(running_json, 8080).is_err());
+
+        let stopped_json = r#"{"BackendState": "Stopped", "Self": {"DNSName": ""}}"#;
+        let (stopped_state, stopped_dns, stopped_url) =
+            parse_tailscale_status_json(stopped_json, 443).expect("parse stopped");
+        assert_eq!(stopped_state, "Stopped");
+        assert!(stopped_dns.is_none());
+        assert!(stopped_url.is_none());
+
+        let non_ts_json = r#"{"BackendState": "Running", "Self": {"DNSName": "local.example.com."}}"#;
+        let (_, non_ts_dns, non_ts_url) =
+            parse_tailscale_status_json(non_ts_json, 443).expect("parse non ts.net");
+        assert!(non_ts_dns.is_none());
+        assert!(non_ts_url.is_none());
+
+        assert_eq!(
+            extract_tailscale_login_url(
+                "To enable Funnel, visit: https://login.tailscale.com/f/funnel?node=n12345abc."
+            )
+            .as_deref(),
+            Some("https://login.tailscale.com/f/funnel?node=n12345abc")
+        );
+        assert_eq!(
+            extract_tailscale_login_url("(https://login.tailscale.com/a/abc_123)")
+                .as_deref(),
+            Some("https://login.tailscale.com/a/abc_123")
+        );
+        assert!(extract_tailscale_login_url("https://my-mac.tail1234.ts.net/").is_none());
+
+        assert_eq!(
+            extract_tailscale_funnel_url("https://my-mac.tail1234.ts.net:8443/").as_deref(),
+            Some("https://my-mac.tail1234.ts.net:8443")
+        );
+        assert_eq!(
+            extract_tailscale_funnel_url("Serving https://my-mac.tail1234.ts.net/").as_deref(),
+            Some("https://my-mac.tail1234.ts.net")
+        );
     }
 
     #[test]
@@ -5331,6 +5766,18 @@ mod tests {
         assert!(windows_tasklist_matches_tunnel(
             "\"TUNNEL-CLIENT.EXE\",\"9876\",\"Services\",\"0\",\"8,192 K\"\r\n",
             9876
+        ));
+        assert!(windows_tasklist_matches_tunnel(
+            "\"tailscale.exe\",\"5555\",\"Console\",\"1\",\"14,200 K\"\r\n",
+            5555
+        ));
+        assert!(windows_tasklist_matches_tunnel(
+            "\"TAILSCALE.EXE\",\"6666\",\"Services\",\"0\",\"14,200 K\"\r\n",
+            6666
+        ));
+        assert!(!windows_tasklist_matches_tunnel(
+            "\"tailscale.exe\",\"55550\",\"Console\",\"1\",\"14,200 K\"",
+            5555
         ));
         assert!(!windows_tasklist_matches_tunnel(
             "\"notepad.exe\",\"4321\",\"Console\",\"1\",\"4,000 K\"",
@@ -5398,6 +5845,39 @@ mod tests {
             .expect("ready signal should complete startup");
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tailscale_funnel_aborts_on_login_approval_url_and_accepts_ready_line() {
+        let mut child = platform::background_tokio_command("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn test child");
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(
+            "Funnel is not enabled. Visit https://login.tailscale.com/f/funnel?node=n99999 to enable."
+                .into(),
+        )
+        .expect("send approval line");
+        let err = wait_for_tunnel_ready(&mut child, "tailscale-funnel", rx)
+            .await
+            .expect_err("login approval URL must abort startup");
+        assert!(err.contains("https://login.tailscale.com/f/funnel?node=n99999"));
+
+        let mut ready_child = platform::background_tokio_command("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .spawn()
+            .expect("spawn ready child");
+        let (ready_tx, ready_rx) = mpsc::unbounded_channel();
+        ready_tx
+            .send("Available on the internet:".into())
+            .expect("send ready line");
+        wait_for_tunnel_ready(&mut ready_child, "tailscale-funnel", ready_rx)
+            .await
+            .expect("tailscale ready line should complete startup");
+        let _ = ready_child.kill().await;
+        let _ = ready_child.wait().await;
     }
 
     #[tokio::test]

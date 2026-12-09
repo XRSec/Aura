@@ -220,6 +220,15 @@ fn discover_tunnel_binaries_impl(mode: &str) -> Vec<BinaryPathOption> {
             });
         }
     }
+    for candidate in platform::extra_tunnel_binary_paths(mode) {
+        let path = candidate.to_string_lossy().to_string();
+        if seen.insert(path.clone()) {
+            options.push(BinaryPathOption {
+                detected: platform::is_executable_file(&candidate),
+                path,
+            });
+        }
+    }
     options
 }
 
@@ -562,6 +571,35 @@ async fn discover_tunnel_binaries(mode: String) -> Result<Vec<BinaryPathOption>,
 }
 
 #[tauri::command]
+async fn inspect_tailscale_status(
+    binary_path: Option<String>,
+    funnel_port: Option<u16>,
+) -> Result<Value, String> {
+    let loaded = config::load();
+    let env_path = loaded
+        .get("environmentPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let effective_binary = match binary_path {
+        Some(path) => path,
+        None => loaded
+            .pointer("/providerConfigs/tailscale-funnel/binaryPath")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    };
+    let snapshot = runtime::inspect_tailscale_status_impl(
+        Some(effective_binary.as_str()),
+        funnel_port,
+        env_path.as_deref(),
+    )
+    .await;
+    serde_json::to_value(snapshot).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn discover_acme_certs() -> Vec<Value> {
     Vec::new()
 }
@@ -832,6 +870,7 @@ pub fn run() {
             open_external,
             pick_cf_config,
             discover_tunnel_binaries,
+            inspect_tailscale_status,
             discover_acme_certs,
             pick_cert_file,
             pick_key_file,

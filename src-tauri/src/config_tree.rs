@@ -11,9 +11,10 @@ pub const CORE_TOOL_CATALOG: [&str; 5] = [
     "read_skill",
 ];
 
-pub const PROVIDER_MODES: [&str; 4] = [
+pub const PROVIDER_MODES: [&str; 5] = [
     "cloudflare-named",
     "cloudflare-quick",
+    "tailscale-funnel",
     "openai",
     "custom",
 ];
@@ -116,6 +117,7 @@ enum ValueValidator {
     NonEmptyString,
     HostString,
     PortU16,
+    FunnelPort,
     McpPath,
     TokenValidity,
     Enum(&'static [&'static str]),
@@ -173,6 +175,10 @@ fn schema_boolean() -> Value {
 
 fn schema_port() -> Value {
     json!({"type": "integer", "minimum": 1, "maximum": 65535})
+}
+
+fn schema_funnel_port() -> Value {
+    json!({"type": "integer", "enum": [443, 8443, 10000], "default": 443})
 }
 
 fn schema_string_array() -> Value {
@@ -258,7 +264,7 @@ fn schema_shell_policy() -> Value {
 }
 
 fn schema_tunnel_mode() -> Value {
-    json!({"type": "string", "enum": ["cloudflare-named", "cloudflare-quick", "openai", "custom"]})
+    json!({"type": "string", "enum": PROVIDER_MODES})
 }
 
 fn schema_token_validity() -> Value {
@@ -289,6 +295,7 @@ fn schema_provider_configs() -> Value {
                 },
                 "listenHost": {"type": "string", "minLength": 1},
                 "listenPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "funnelPort": {"type": "integer", "enum": [443, 8443, 10000], "default": 443},
                 "tunnelId": {"type": "string"},
                 "tunnelApiKey": {"type": "string", "writeOnly": true},
                 "binaryPath": {"type": "string"},
@@ -515,6 +522,15 @@ macro_rules! provider_group {
                 "Local bind port (1..=65535) for the Aura MCP HTTP server.",
                 ValueValidator::PortU16,
                 schema_port,
+            ),
+            provider_rw_leaf(
+                concat!($branch_path, "/funnelPort"),
+                $branch_path,
+                $mode,
+                "funnelPort",
+                "Tailscale Funnel public HTTPS port (443, 8443, or 10000).",
+                ValueValidator::FunnelPort,
+                schema_funnel_port,
             ),
             provider_rw_leaf(
                 concat!($branch_path, "/tunnelId"),
@@ -936,11 +952,21 @@ const NODES: &[ConfigNode] = &[
         "/tunnel/mode",
         "/tunnel",
         "tunnelMode",
-        "Active tunnel provider mode (\"cloudflare-named\", \"cloudflare-quick\", \"openai\", or \"custom\").",
+        "Active tunnel provider mode (\"cloudflare-named\", \"cloudflare-quick\", \"tailscale-funnel\", \"openai\", or \"custom\").",
         false,
         true,
         ValueValidator::Enum(&PROVIDER_MODES),
         schema_tunnel_mode,
+    ),
+    rw_leaf(
+        "/tunnel/funnelPort",
+        "/tunnel",
+        "funnelPort",
+        "Tailscale Funnel public HTTPS port (443, 8443, or 10000) for the active provider.",
+        false,
+        true,
+        ValueValidator::FunnelPort,
+        schema_funnel_port,
     ),
     rw_leaf(
         "/tunnel/tunnelId",
@@ -1049,7 +1075,7 @@ const NODES: &[ConfigNode] = &[
     },
 ];
 
-const PROVIDER_NODES: [[ConfigNode; 11]; 4] = [
+const PROVIDER_NODES: [[ConfigNode; 12]; 5] = [
     provider_group!(
         "cloudflare-named",
         "/tunnel/providers/cloudflare-named",
@@ -1061,6 +1087,13 @@ const PROVIDER_NODES: [[ConfigNode; 11]; 4] = [
         "cloudflare-quick",
         "/tunnel/providers/cloudflare-quick",
         "Cloudflare Quick Tunnel",
+        ValueValidator::String,
+        schema_string
+    ),
+    provider_group!(
+        "tailscale-funnel",
+        "/tunnel/providers/tailscale-funnel",
+        "Tailscale Funnel",
         ValueValidator::String,
         schema_string
     ),
@@ -1449,6 +1482,19 @@ fn validate_by_kind(
             }
             Ok(json!(port))
         }
+        ValueValidator::FunnelPort => {
+            let Some(port) = value.as_u64() else {
+                return Err(format!(
+                    "Invalid value for '{path}': expected integer Funnel port (443, 8443, or 10000). Expected schema: {schema_str}"
+                ));
+            };
+            if !matches!(port, 443 | 8443 | 10000) {
+                return Err(format!(
+                    "Invalid funnelPort {port} for '{path}': allowed values are 443, 8443, or 10000. Expected schema: {schema_str}"
+                ));
+            }
+            Ok(json!(port))
+        }
         ValueValidator::McpPath => {
             let Some(text) = value.as_str() else {
                 return Err(format!(
@@ -1586,6 +1632,7 @@ fn validate_by_kind(
                         | "sslKeyPath" => (ValueValidator::String, schema_string()),
                         "listenHost" => (ValueValidator::HostString, schema_non_empty_string()),
                         "listenPort" => (ValueValidator::PortU16, schema_port()),
+                        "funnelPort" => (ValueValidator::FunnelPort, schema_funnel_port()),
                         other => {
                             return Err(format!(
                                 "Unknown provider field '{other}' for '{mode}' in '{path}'."
@@ -2090,5 +2137,98 @@ mod tests {
             );
             assert_eq!(ok_pc.new_value["cloudflare-quick"]["cfConfigPath"], "");
         }
+    }
+
+    #[test]
+    fn tailscale_funnel_mode_and_funnel_port_validation() {
+        let mut cfg = config::effective(&config::default_config(), Some("tailscale-funnel"));
+        let pi = PiSnapshot::default();
+        let path = PathBuf::from("/tmp/aura-config.json");
+        let oauth = json!({"activeTokenCount": 0, "sessions": []});
+        let ctx = test_ctx(&cfg, &pi, &path, &oauth);
+
+        let mode_set = prepare_set(Some("/tunnel/mode"), Some(&json!("tailscale-funnel")), &ctx)
+            .expect("tailscale-funnel must be a valid tunnel mode");
+        assert_eq!(mode_set.new_value, "tailscale-funnel");
+        assert!(mode_set.restart_recommended);
+
+        let ts_tree = execute_tree(Some("/tunnel/providers/tailscale-funnel"))
+            .expect("tailscale-funnel provider branch must exist");
+        let ts_children = ts_tree["children"].as_array().expect("ts children");
+        assert!(ts_children
+            .iter()
+            .any(|c| c["path"] == "/tunnel/providers/tailscale-funnel/funnelPort"));
+
+        let active_fp = execute_get(Some("/tunnel/funnelPort"), &ctx)
+            .expect("active /tunnel/funnelPort leaf must exist");
+        assert_eq!(active_fp["value"], 443);
+        assert_eq!(active_fp["restartRecommended"], true);
+
+        for valid_port in [443, 8443, 10000] {
+            let active_set = prepare_set(Some("/tunnel/funnelPort"), Some(&json!(valid_port)), &ctx)
+                .expect("valid active funnelPort");
+            assert_eq!(active_set.new_value, valid_port);
+            assert!(active_set.restart_recommended);
+
+            let provider_set = prepare_set(
+                Some("/tunnel/providers/tailscale-funnel/funnelPort"),
+                Some(&json!(valid_port)),
+                &ctx,
+            )
+            .expect("valid provider funnelPort");
+            assert_eq!(provider_set.new_value, valid_port);
+
+            let map_set = prepare_set(
+                Some("/tunnel/providerConfigs"),
+                Some(&json!({
+                    "tailscale-funnel": { "funnelPort": valid_port, "cfConfigPath": "" }
+                })),
+                &ctx,
+            )
+            .expect("valid providerConfigs funnelPort");
+            assert_eq!(map_set.new_value["tailscale-funnel"]["funnelPort"], valid_port);
+        }
+
+        for invalid_port in [json!(80), json!(444), json!(8080), json!(0), json!("443"), json!(true)] {
+            assert!(
+                prepare_set(Some("/tunnel/funnelPort"), Some(&invalid_port), &ctx).is_err(),
+                "expected active /tunnel/funnelPort to reject {invalid_port}"
+            );
+            assert!(
+                prepare_set(
+                    Some("/tunnel/providers/tailscale-funnel/funnelPort"),
+                    Some(&invalid_port),
+                    &ctx,
+                )
+                .is_err(),
+                "expected provider funnelPort to reject {invalid_port}"
+            );
+            assert!(
+                prepare_set(
+                    Some("/tunnel/providerConfigs"),
+                    Some(&json!({ "tailscale-funnel": { "funnelPort": invalid_port } })),
+                    &ctx,
+                )
+                .is_err(),
+                "expected providerConfigs funnelPort to reject {invalid_port}"
+            );
+        }
+
+        // Apply set to config persists funnelPort under tailscale-funnel
+        let prepared = prepare_set(
+            Some("/tunnel/providers/tailscale-funnel/funnelPort"),
+            Some(&json!(8443)),
+            &ctx,
+        )
+        .expect("prepare 8443");
+        let applied = apply_set_to_config(config::default_config(), &prepared);
+        assert_eq!(
+            applied
+                .pointer("/providerConfigs/tailscale-funnel/funnelPort")
+                .and_then(Value::as_u64),
+            Some(8443)
+        );
+        cfg["tunnelMode"] = json!("tailscale-funnel");
+        assert!(prepare_set(Some("/tunnel/cfConfigPath"), Some(&json!("")), &test_ctx(&cfg, &pi, &path, &oauth)).is_ok());
     }
 }

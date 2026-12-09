@@ -2503,6 +2503,7 @@
                 <select class="field-select" id="tunnel-mode-select" aria-label="Tunnel mode">
                   <option value="cloudflare-named" data-i18n="Cloudflare Named Tunnel (Recommended)">Cloudflare Named Tunnel (Recommended)</option>
                   <option value="cloudflare-quick" data-i18n="Cloudflare Quick Tunnel (Random URL)">Cloudflare Quick Tunnel (Random URL)</option>
+                  <option value="tailscale-funnel" data-i18n="Tailscale Funnel (Permanent *.ts.net)">Tailscale Funnel (Permanent *.ts.net)</option>
                   <option value="openai" data-i18n="OpenAI Secure MCP Tunnel (Private Ingress)">OpenAI Secure MCP Tunnel (Private Ingress)</option>
                   <option value="custom" data-i18n="Custom / Bring Your Own Tunnel">Custom / Bring Your Own Tunnel</option>
                 </select>
@@ -2525,6 +2526,14 @@
                   </button>
                   <div class="combobox-dropdown" id="openai-binary-dropdown-menu" role="listbox" aria-label="Tunnel binary file paths"></div>
                 </div>
+              </div>
+              <div class="pref-row" id="row-funnel-port" style="display:none;">
+                <div class="pref-label" data-i18n="Funnel HTTPS Port">Funnel HTTPS Port</div>
+                <select class="field-select is-mono" id="funnel-port-select" aria-label="Tailscale Funnel HTTPS port">
+                  <option value="443" data-i18n="443 (Default)">443 (Default)</option>
+                  <option value="8443">8443</option>
+                  <option value="10000">10000</option>
+                </select>
               </div>
               <div class="pref-row" id="row-cf-config">
                 <div>
@@ -2581,12 +2590,15 @@
               </div>
               <div class="pref-row" id="row-mcp-url">
                 <div class="pref-label" data-i18n="Public Endpoint">Public Endpoint</div>
-                <div class="input-combobox" id="mcp-combobox-wrapper">
-                  <input type="text" class="field-input is-mono" id="mcp-url" data-dynamic-placeholder="true" placeholder="https://mcp.yourdomain.com" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-dropdown-menu" aria-expanded="false" aria-label="MCP endpoint URL" />
-                  <button type="button" class="combobox-arrow-btn" id="cf-hostname-arrow" title="Choose from detected cloudflared hostnames" aria-label="Choose detected Cloudflare hostname" aria-controls="cf-dropdown-menu" aria-expanded="false">
-                    <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
-                  </button>
-                  <div class="combobox-dropdown" id="cf-dropdown-menu" role="listbox" aria-label="Detected Cloudflare hostnames"></div>
+                <div>
+                  <div class="input-combobox" id="mcp-combobox-wrapper">
+                    <input type="text" class="field-input is-mono" id="mcp-url" data-dynamic-placeholder="true" placeholder="https://mcp.yourdomain.com" spellcheck="false" role="combobox" aria-haspopup="listbox" aria-controls="cf-dropdown-menu" aria-expanded="false" aria-label="MCP endpoint URL" />
+                    <button type="button" class="combobox-arrow-btn" id="cf-hostname-arrow" title="Choose from detected cloudflared hostnames" aria-label="Choose detected Cloudflare hostname" aria-controls="cf-dropdown-menu" aria-expanded="false">
+                      <svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5z"/></svg>
+                    </button>
+                    <div class="combobox-dropdown" id="cf-dropdown-menu" role="listbox" aria-label="Detected Cloudflare hostnames"></div>
+                  </div>
+                  <div class="pref-hint" id="ts-funnel-status-hint" role="status" aria-live="polite" style="display:none;"></div>
                 </div>
               </div>
               <div class="pref-row">
@@ -2605,6 +2617,18 @@
                 <span class="pill-tag" id="cf-named-guide-toggle-label" data-i18n="Expand">Expand</span>
               </button>
               <div class="disclosure-body" id="cf-named-guide-body"></div>
+            </div>
+
+            <!-- Collapsible Tailscale Funnel Step-by-Step Guide -->
+            <div class="surface-group" id="ts-funnel-guide-card" style="margin-top:10px; display:none;">
+              <button type="button" class="disclosure-head" id="ts-funnel-guide-btn" aria-expanded="false" aria-controls="ts-funnel-guide-body">
+                <div>
+                  <div class="section-title" data-i18n="Tailscale Funnel Setup Guide">Tailscale Funnel Setup Guide</div>
+                  <div class="section-meta" data-i18n="How to install Tailscale, enable MagicDNS + HTTPS & Funnel ACL, and connect with a permanent *.ts.net URL">How to install Tailscale, enable MagicDNS + HTTPS &amp; Funnel ACL, and connect with a permanent *.ts.net URL</div>
+                </div>
+                <span class="pill-tag" id="ts-funnel-guide-toggle-label" data-i18n="Expand">Expand</span>
+              </button>
+              <div class="disclosure-body" id="ts-funnel-guide-body"></div>
             </div>
           </div>
 
