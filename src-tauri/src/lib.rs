@@ -1,9 +1,13 @@
+mod checkpoint;
+mod cimd;
 mod config;
 mod config_tree;
+mod doctor;
 mod http_logger;
 mod pi;
 mod platform;
 mod runtime;
+mod safety;
 mod security;
 mod skills;
 
@@ -310,6 +314,7 @@ fn get_config(mode: Option<String>) -> Value {
 
 #[tauri::command]
 async fn save_config(
+    app: tauri::AppHandle,
     cfg: Value,
     runtime: tauri::State<'_, runtime::RuntimeManager>,
 ) -> Result<Value, String> {
@@ -323,6 +328,7 @@ async fn save_config(
             .unwrap_or(false),
     );
     runtime.sync_live_config(&updated).await;
+    sync_tray_safety_items(&app, &runtime.safety_state());
     Ok(config_for_frontend(
         &updated,
         cfg.get("tunnelMode").and_then(Value::as_str),
@@ -622,6 +628,42 @@ fn pick_key_file() -> Option<String> {
         .map(|path| path.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+fn pick_folder() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Select Folder to Mount")
+        .pick_folder()
+        .map(|path| path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_checkpoints() -> Vec<checkpoint::CheckpointEntry> {
+    checkpoint::list_checkpoints()
+}
+
+#[tauri::command]
+fn restore_checkpoint(id: String) -> Result<checkpoint::CheckpointEntry, String> {
+    checkpoint::restore_checkpoint(&id)
+}
+
+#[tauri::command]
+fn clear_checkpoints() -> Result<bool, String> {
+    checkpoint::clear_checkpoints()?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn run_doctor(
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+) -> Result<doctor::DoctorReport, String> {
+    let raw = config::load();
+    let effective = config::effective(&raw, None);
+    let running = runtime.is_running().await;
+    let safety = runtime.safety_state();
+    let pi_summary = runtime.pi_capabilities().await;
+    Ok(doctor::run_doctor(&effective, running, &safety, &pi_summary).await)
+}
+
 fn validate_ssl_files_impl(cert_path: &str, key_path: &str) -> Value {
     let cert_path = platform::expand_home(cert_path);
     let key_path = platform::expand_home(key_path);
@@ -647,6 +689,70 @@ async fn validate_ssl_files(cert_path: String, key_path: String) -> Result<Value
     tokio::task::spawn_blocking(move || validate_ssl_files_impl(&cert_path, &key_path))
         .await
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn get_safety_state(runtime: tauri::State<'_, runtime::RuntimeManager>) -> Result<Value, String> {
+    Ok(runtime.safety_state())
+}
+
+#[tauri::command]
+async fn set_kill_switch(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+    engaged: bool,
+) -> Result<Value, String> {
+    let snapshot = runtime.set_kill_switch(&app, engaged);
+    sync_tray_safety_items(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn set_security_profile(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+    profile: String,
+) -> Result<Value, String> {
+    let snapshot = runtime.set_security_profile(&app, &profile).await?;
+    sync_tray_safety_items(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn generate_pairing_code(
+    runtime: tauri::State<'_, runtime::RuntimeManager>,
+) -> Result<Value, String> {
+    let (code, expires_at) = runtime.auth.create_pairing_code().await;
+    Ok(json!({
+        "code": code,
+        "expiresAt": expires_at,
+        "ttlSeconds": cimd::PAIRING_CODE_TTL_MS / 1000
+    }))
+}
+
+struct TraySafetyItems {
+    kill_switch: tauri::menu::CheckMenuItem<tauri::Wry>,
+    profile_readonly: tauri::menu::CheckMenuItem<tauri::Wry>,
+    profile_standard: tauri::menu::CheckMenuItem<tauri::Wry>,
+    profile_power: tauri::menu::CheckMenuItem<tauri::Wry>,
+}
+
+fn sync_tray_safety_items(app: &tauri::AppHandle, snapshot: &Value) {
+    let Some(items) = app.try_state::<TraySafetyItems>() else {
+        return;
+    };
+    let kill = snapshot
+        .get("killSwitch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let profile = snapshot
+        .get("securityProfile")
+        .and_then(Value::as_str)
+        .unwrap_or("standard");
+    let _ = items.kill_switch.set_checked(kill);
+    let _ = items.profile_readonly.set_checked(profile == "readonly");
+    let _ = items.profile_standard.set_checked(profile == "standard");
+    let _ = items.profile_power.set_checked(profile == "power");
 }
 
 struct QuitState(std::sync::atomic::AtomicBool);
@@ -731,16 +837,108 @@ pub fn run() {
 
             let _ = app.set_menu(app_menu);
 
-            // 2. Setup Tray Icon Menu
-            let tray_quit_i =
-                tauri::menu::MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?;
+            // 2. Setup Tray Icon Menu with Emergency Kill Switch & Security Profile hot-switching
+            let initial_safety = app.state::<runtime::RuntimeManager>().safety_state();
+            let init_kill = initial_safety
+                .get("killSwitch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let init_profile = initial_safety
+                .get("securityProfile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard");
+
+            let tray_kill_i = tauri::menu::CheckMenuItem::with_id(
+                app,
+                "tray_kill_switch",
+                "Emergency Kill Switch (Pause MCP)",
+                true,
+                init_kill,
+                None::<&str>,
+            )?;
+            let tray_sep_1 = tauri::menu::PredefinedMenuItem::separator(app)?;
+            let tray_profile_ro_i = tauri::menu::CheckMenuItem::with_id(
+                app,
+                "tray_profile_readonly",
+                "Safety Profile: Read-Only (Fuse)",
+                true,
+                init_profile == "readonly",
+                None::<&str>,
+            )?;
+            let tray_profile_std_i = tauri::menu::CheckMenuItem::with_id(
+                app,
+                "tray_profile_standard",
+                "Safety Profile: Standard",
+                true,
+                init_profile == "standard",
+                None::<&str>,
+            )?;
+            let tray_profile_pwr_i = tauri::menu::CheckMenuItem::with_id(
+                app,
+                "tray_profile_power",
+                "Safety Profile: Power (Lazy · Full Access)",
+                true,
+                init_profile == "power",
+                None::<&str>,
+            )?;
+            let tray_sep_2 = tauri::menu::PredefinedMenuItem::separator(app)?;
             let tray_show_i =
                 tauri::menu::MenuItem::with_id(app, "tray_show", "Show Aura", true, None::<&str>)?;
-            let tray_menu = tauri::menu::Menu::with_items(app, &[&tray_show_i, &tray_quit_i])?;
+            let tray_quit_i =
+                tauri::menu::MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?;
 
-            let mut tray = tauri::tray::TrayIconBuilder::new()
+            app.manage(TraySafetyItems {
+                kill_switch: tray_kill_i.clone(),
+                profile_readonly: tray_profile_ro_i.clone(),
+                profile_standard: tray_profile_std_i.clone(),
+                profile_power: tray_profile_pwr_i.clone(),
+            });
+
+            let tray_menu = tauri::menu::Menu::with_items(
+                app,
+                &[
+                    &tray_kill_i,
+                    &tray_sep_1,
+                    &tray_profile_ro_i,
+                    &tray_profile_std_i,
+                    &tray_profile_pwr_i,
+                    &tray_sep_2,
+                    &tray_show_i,
+                    &tray_quit_i,
+                ],
+            )?;
+
+            let mut tray = tauri::tray::TrayIconBuilder::with_id("aura-tray")
                 .menu(&tray_menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
+                    "tray_kill_switch" => {
+                        let runtime = app.state::<runtime::RuntimeManager>();
+                        let current = runtime
+                            .safety_state()
+                            .get("killSwitch")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let next = runtime.set_kill_switch(app, !current);
+                        sync_tray_safety_items(app, &next);
+                    }
+                    "tray_profile_readonly"
+                    | "tray_profile_standard"
+                    | "tray_profile_power" => {
+                        let target = match event.id().as_ref() {
+                            "tray_profile_readonly" => "readonly",
+                            "tray_profile_power" => "power",
+                            _ => "standard",
+                        }
+                        .to_string();
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let runtime = handle.state::<runtime::RuntimeManager>();
+                            if let Ok(snapshot) = runtime.set_security_profile(&handle, &target).await
+                            {
+                                sync_tray_safety_items(&handle, &snapshot);
+                            }
+                        });
+                    }
                     "tray_quit" => {
                         app.state::<QuitState>()
                             .0
@@ -874,7 +1072,16 @@ pub fn run() {
             discover_acme_certs,
             pick_cert_file,
             pick_key_file,
-            validate_ssl_files
+            pick_folder,
+            validate_ssl_files,
+            get_safety_state,
+            set_kill_switch,
+            set_security_profile,
+            generate_pairing_code,
+            list_checkpoints,
+            restore_checkpoint,
+            clear_checkpoints,
+            run_doctor
         ]);
 
     let app = builder

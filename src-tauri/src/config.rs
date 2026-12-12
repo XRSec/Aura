@@ -153,6 +153,44 @@ fn normalize_codemode_mode(value: Option<&Value>) -> String {
     }
 }
 
+fn normalize_mounted_folders(value: Option<&Value>) -> Value {
+    let items = value
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let path = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let alias = item
+                        .get("alias")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches('@').to_string())
+                        .unwrap_or_default();
+                    let read_only = item
+                        .get("readOnly")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    Some(json!({
+                        "path": path,
+                        "alias": alias,
+                        "readOnly": read_only
+                    }))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Value::Array(items)
+}
+
+fn normalize_security_profile(value: Option<&Value>) -> String {
+    crate::safety::SecurityProfile::parse(value.and_then(Value::as_str).unwrap_or("standard"))
+        .as_str()
+        .to_string()
+}
+
 pub fn default_config() -> Value {
     let defaults = instruction_defaults();
     let mut providers = Map::new();
@@ -177,10 +215,14 @@ pub fn default_config() -> Value {
         "clientAutoApprove": true,
         "piCodemodeMode": "hybrid",
         "fsRoot": "~/",
+        "mountedFolders": [],
+        "protectSensitivePaths": false,
         "environmentPath": "",
         "shellPolicy": "unrestricted",
         "shellAllowlist": [],
         "shellDenylist": [],
+        "securityProfile": "standard",
+        "cimdAllowedHosts": [],
         "tokenValidity": "24h",
         "oauthClientId": "",
         "providerConfigs": Value::Object(providers)
@@ -322,8 +364,12 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
         "clientAutoApprove",
         "piCodemodeMode",
         "fsRoot",
+        "mountedFolders",
+        "protectSensitivePaths",
         "environmentPath",
         "shellPolicy",
+        "securityProfile",
+        "cimdAllowedHosts",
         "tokenValidity",
         "oauthClientId",
     ];
@@ -347,6 +393,16 @@ pub fn update(mut config: Value, payload: &Value) -> Value {
                     root.insert(
                         (*key).to_string(),
                         Value::String(normalize_codemode_mode(Some(value))),
+                    );
+                } else if *key == "securityProfile" {
+                    root.insert(
+                        (*key).to_string(),
+                        Value::String(normalize_security_profile(Some(value))),
+                    );
+                } else if *key == "mountedFolders" {
+                    root.insert(
+                        (*key).to_string(),
+                        normalize_mounted_folders(Some(value)),
                     );
                 } else {
                     root.insert((*key).to_string(), value.clone());

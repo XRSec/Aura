@@ -67,9 +67,19 @@
       discoverAcmeCerts: () => invoke('discover_acme_certs'),
       pickCertFile: () => invoke('pick_cert_file'),
       pickKeyFile: () => invoke('pick_key_file'),
+      pickFolder: () => invoke('pick_folder'),
       validateSslFiles: (certPath, keyPath) => invoke('validate_ssl_files', { certPath, keyPath }),
+      getSafetyState: () => invoke('get_safety_state'),
+      setKillSwitch: engaged => invoke('set_kill_switch', { engaged: Boolean(engaged) }),
+      setSecurityProfile: profile => invoke('set_security_profile', { profile }),
+      generatePairingCode: () => invoke('generate_pairing_code'),
+      listCheckpoints: () => invoke('list_checkpoints'),
+      restoreCheckpoint: id => invoke('restore_checkpoint', { id }),
+      clearCheckpoints: () => invoke('clear_checkpoints'),
+      runDoctor: () => invoke('run_doctor'),
       onUrlUpdated: callback => on('url-updated', callback),
       onServiceStateChanged: callback => on('service-state-changed', callback),
+      onSafetyStateChanged: callback => on('safety-state-changed', callback),
       onMcpLog: callback => on('mcp-log', callback),
       onHttpLog: callback => on('http-log', callback),
       onTunnelLog: callback => on('tunnel-log', callback),
@@ -297,9 +307,42 @@
     discoverAcmeCerts: async () => [],
     pickCertFile: async () => null,
     pickKeyFile: async () => null,
+    pickFolder: async () => null,
     validateSslFiles: async () => ({ valid: false, error: 'Tauri runtime unavailable' }),
+    getSafetyState: async () => ({
+      killSwitch: false,
+      securityProfile: stubConfig.securityProfile || 'standard',
+      readOnly: (stubConfig.securityProfile || 'standard') === 'readonly'
+    }),
+    setKillSwitch: async engaged => ({
+      killSwitch: Boolean(engaged),
+      securityProfile: stubConfig.securityProfile || 'standard',
+      readOnly: (stubConfig.securityProfile || 'standard') === 'readonly'
+    }),
+    setSecurityProfile: async profile => {
+      stubConfig.securityProfile = profile || 'standard';
+      return {
+        killSwitch: false,
+        securityProfile: stubConfig.securityProfile,
+        readOnly: stubConfig.securityProfile === 'readonly'
+      };
+    },
+    generatePairingCode: async () => ({
+      code: 'AURA-2468',
+      expiresAt: Date.now() + 120000,
+      ttlSeconds: 120
+    }),
+    listCheckpoints: async () => [],
+    restoreCheckpoint: async () => { throw new Error('Tauri runtime unavailable'); },
+    clearCheckpoints: async () => true,
+    runDoctor: async () => ({
+      generatedAt: Date.now(),
+      overallStatus: 'ok',
+      checks: [{ id: 'preview', title: 'Preview Mode', status: 'ok', detail: 'Running outside Tauri.' }]
+    }),
     onUrlUpdated: noopUnsub,
     onServiceStateChanged: noopUnsub,
+    onSafetyStateChanged: noopUnsub,
     onMcpLog: noopUnsub,
     onHttpLog: noopUnsub,
     onTunnelLog: noopUnsub,

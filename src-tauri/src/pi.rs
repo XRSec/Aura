@@ -104,9 +104,23 @@ struct AuthorityPolicy {
     allowed_mcp_prefixes: HashSet<String>,
     allow_model_tools: bool,
     fs_root: PathBuf,
+    mounted_folders: Vec<security::MountedFolder>,
+    protect_sensitive_paths: bool,
     shell_policy: String,
     shell_allowlist: HashSet<String>,
     shell_denylist: HashSet<String>,
+    safety: Arc<crate::safety::SafetyControl>,
+}
+
+impl AuthorityPolicy {
+    fn fs_scope(&self) -> security::FsScope {
+        security::FsScope {
+            primary_root: self.fs_root.clone(),
+            extra_mounts: self.mounted_folders.clone(),
+            protect_sensitive: self.protect_sensitive_paths,
+            unrestricted: self.safety.is_unrestricted_power(),
+        }
+    }
 }
 
 struct WorkerInner {
@@ -136,10 +150,7 @@ pub struct PiBridge {
     allow_skill_tools: bool,
     allowed_mcp_prefixes: Arc<HashSet<String>>,
     codemode_mode: String,
-    fs_root: PathBuf,
-    shell_policy: String,
-    shell_allowlist: Arc<HashSet<String>>,
-    shell_denylist: Arc<HashSet<String>>,
+    safety: Arc<crate::safety::SafetyControl>,
 }
 
 struct PiLocation {
@@ -1322,11 +1333,30 @@ impl PiBridge {
         cfg: &Value,
         host_tool_handler: Option<HostToolHandler>,
     ) -> Result<Self, String> {
+        let profile = crate::safety::SecurityProfile::parse(
+            cfg.get("securityProfile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard"),
+        );
+        Self::initialize_with_handler_and_safety(
+            cfg,
+            host_tool_handler,
+            Arc::new(crate::safety::SafetyControl::new(profile)),
+        )
+        .await
+    }
+
+    pub async fn initialize_with_handler_and_safety(
+        cfg: &Value,
+        host_tool_handler: Option<HostToolHandler>,
+        safety: Arc<crate::safety::SafetyControl>,
+    ) -> Result<Self, String> {
         let location = locate_pi(cfg).await?;
-        let fs_root = fs::canonicalize(platform::expand_home(
-            cfg.get("fsRoot").and_then(Value::as_str).unwrap_or("~/"),
-        ))
-        .map_err(|error| format!("Aura Filesystem Root is unavailable: {error}"))?;
+        let initial_scope = security::FsScope::from_config(cfg, safety.is_unrestricted_power());
+        let fs_root = fs::canonicalize(&initial_scope.primary_root)
+            .map_err(|error| format!("Aura Filesystem Root is unavailable: {error}"))?;
+        let mounted_folders = initial_scope.extra_mounts;
+        let protect_sensitive_paths = initial_scope.protect_sensitive;
         let allow_model_tools = cfg
             .get("piAllowModelTools")
             .and_then(Value::as_bool)
@@ -1391,9 +1421,12 @@ impl PiBridge {
                 allowed_mcp_prefixes: HashSet::new(),
                 allow_model_tools,
                 fs_root: fs_root.clone(),
+                mounted_folders: mounted_folders.clone(),
+                protect_sensitive_paths,
                 shell_policy: shell_policy.clone(),
                 shell_allowlist: (*shell_allowlist).clone(),
                 shell_denylist: (*shell_denylist).clone(),
+                safety: safety.clone(),
             }),
             host_tool_handler: host_tool_handler.clone(),
         });
@@ -1448,7 +1481,11 @@ impl PiBridge {
                                     .policy
                                     .read()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                authorize_tool_call(&policy, &name, &args)
+                                let res = authorize_tool_call(&policy, &name, &args);
+                                if res.is_ok() {
+                                    maybe_capture_pi_checkpoint(&policy.fs_scope(), &name, &args);
+                                }
+                                res
                             };
                             let response = match decision {
                                 Ok(()) => json!({
@@ -1709,10 +1746,7 @@ impl PiBridge {
             allow_skill_tools: effective_skill_bridge,
             allowed_mcp_prefixes: Arc::new(mcp_prefixes),
             codemode_mode,
-            fs_root,
-            shell_policy,
-            shell_allowlist,
-            shell_denylist,
+            safety,
         })
     }
 
@@ -1751,9 +1785,12 @@ impl PiBridge {
             return Ok(current);
         }
 
-        let rebuilt =
-            Box::pin(Self::initialize_with_handler(&self.init_config, self.host_tool_handler.clone()))
-                .await?;
+        let rebuilt = Box::pin(Self::initialize_with_handler_and_safety(
+            &self.init_config,
+            self.host_tool_handler.clone(),
+            self.safety.clone(),
+        ))
+        .await?;
         let fresh_worker = rebuilt.current_worker();
         let cached_active: Vec<String> = self
             .active_cache
@@ -2011,6 +2048,7 @@ impl PiBridge {
         Ok(activation)
     }
 
+    #[cfg(test)]
     pub async fn execute(&self, name: &str, args: Value) -> Result<Value, String> {
         self.execute_cancellable(name, args, None).await
     }
@@ -2030,6 +2068,14 @@ impl PiBridge {
             ));
         }
         self.validate_authority(name, &args)?;
+        {
+            let worker = self.current_worker();
+            let policy = worker
+                .policy
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            maybe_capture_pi_checkpoint(&policy.fs_scope(), name, &args);
+        }
         let mut payload = json!({"name": name, "args": args});
         if is_codemode {
             payload["directExecute"] = json!(true);
@@ -2045,12 +2091,38 @@ impl PiBridge {
         .await
     }
 
+    pub fn sync_sandbox_config(&self, cfg: &Value) {
+        let worker = self.current_worker();
+        let mut policy = worker
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scope = security::FsScope::from_config(cfg, policy.safety.is_unrestricted_power());
+        if let Ok(canon) = fs::canonicalize(&scope.primary_root) {
+            policy.fs_root = canon;
+        }
+        policy.mounted_folders = scope.extra_mounts;
+        policy.protect_sensitive_paths = scope.protect_sensitive;
+        if let Some(shell_policy) = cfg.get("shellPolicy").and_then(Value::as_str) {
+            policy.shell_policy = shell_policy.to_string();
+        }
+        policy.shell_allowlist = string_set(cfg.get("shellAllowlist"));
+        policy.shell_denylist = string_set(cfg.get("shellDenylist"));
+    }
+
     fn validate_authority(&self, name: &str, args: &Value) -> Result<(), String> {
+        let worker = self.current_worker();
+        let policy = worker
+            .policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scope = policy.fs_scope();
+        let effective_shell_policy = policy.safety.effective_shell_policy(&policy.shell_policy);
         validate_tool_authority(
-            &self.fs_root,
-            &self.shell_policy,
-            &self.shell_allowlist,
-            &self.shell_denylist,
+            &scope,
+            effective_shell_policy,
+            &policy.shell_allowlist,
+            &policy.shell_denylist,
             name,
             args,
         )
@@ -2108,12 +2180,19 @@ fn has_glob_meta(component: &str) -> bool {
     component.contains(['*', '?', '[', ']', '{', '}'])
 }
 
-fn validate_scoped_path_or_glob(fs_root: &Path, raw: &str) -> Result<(), String> {
+fn validate_scoped_path_or_glob(
+    scope: &security::FsScope,
+    raw: &str,
+    write: bool,
+) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    let normalized = security::normalize_pi_path_input(Path::new(trimmed))?;
+    if scope.unrestricted {
+        return Ok(());
+    }
+    let normalized = security::normalize_scoped_target(scope, Path::new(trimmed))?;
     let mut prefix = PathBuf::new();
     let mut saw_glob = false;
     for comp in normalized.components() {
@@ -2124,46 +2203,58 @@ fn validate_scoped_path_or_glob(fs_root: &Path, raw: &str) -> Result<(), String>
         if saw_glob {
             if matches!(comp, std::path::Component::ParentDir) {
                 return Err(
-                    "Access denied: Path resolves outside the configured Filesystem Root.".into(),
+                    "Access denied: Path resolves outside the configured Filesystem Root and Mounted Folders.".into(),
                 );
             }
         } else {
             prefix.push(comp.as_os_str());
         }
     }
-    if !saw_glob {
-        security::resolve_write_path(fs_root, &normalized)?;
+    let check_target = if !saw_glob {
+        normalized
+    } else if prefix.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        let check_base = if prefix.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            prefix
-        };
-        security::resolve_write_path(fs_root, &check_base)?;
+        prefix
+    };
+    if write {
+        security::resolve_scoped_write_path(scope, &check_target)?;
+    } else if fs::symlink_metadata(&check_target).is_ok() {
+        security::resolve_scoped_read_path(scope, &check_target)?;
+    } else {
+        // Non-existent glob prefix or relative path: validate containment cleanly.
+        let mut read_scope = scope.clone();
+        // Allow read-only mounts for read/search globs
+        for m in &mut read_scope.extra_mounts {
+            m.read_only = false;
+        }
+        security::resolve_scoped_write_path(&read_scope, &check_target)?;
     }
     Ok(())
 }
 
 fn validate_optional_str_field(
-    fs_root: &Path,
+    scope: &security::FsScope,
     args: &Value,
     field: &str,
+    write: bool,
 ) -> Result<(), String> {
     if let Some(val) = args.get(field) {
         if !val.is_null() {
             let text = val
                 .as_str()
                 .ok_or_else(|| format!("Tool '{field}' argument must be a string."))?;
-            validate_scoped_path_or_glob(fs_root, text)?;
+            validate_scoped_path_or_glob(scope, text, write)?;
         }
     }
     Ok(())
 }
 
 fn validate_optional_str_array_field(
-    fs_root: &Path,
+    scope: &security::FsScope,
     args: &Value,
     field: &str,
+    write: bool,
 ) -> Result<(), String> {
     if let Some(val) = args.get(field) {
         if !val.is_null() {
@@ -2174,11 +2265,35 @@ fn validate_optional_str_array_field(
                 let text = item
                     .as_str()
                     .ok_or_else(|| format!("Tool '{field}' entries must be strings."))?;
-                validate_scoped_path_or_glob(fs_root, text)?;
+                validate_scoped_path_or_glob(scope, text, write)?;
             }
         }
     }
     Ok(())
+}
+
+fn maybe_capture_pi_checkpoint(scope: &security::FsScope, name: &str, args: &Value) {
+    if !matches!(
+        name,
+        "write" | "write_file" | "edit" | "replace" | "replace_match" | "insert"
+    ) {
+        return;
+    }
+    let Some(raw) = args
+        .get("path")
+        .or_else(|| args.get("file"))
+        .or_else(|| args.get("filePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    if let Ok(resolved) = security::resolve_scoped_write_path(scope, Path::new(raw)) {
+        if resolved.is_file() {
+            let _ = crate::checkpoint::capture_before_edit(name, &resolved);
+        }
+    }
 }
 
 fn uses_model_in_call(name: &str, args: &Value) -> bool {
@@ -2212,7 +2327,7 @@ fn uses_model_in_call(name: &str, args: &Value) -> bool {
 }
 
 fn validate_tool_authority(
-    fs_root: &Path,
+    scope: &security::FsScope,
     shell_policy: &str,
     shell_allowlist: &HashSet<String>,
     shell_denylist: &HashSet<String>,
@@ -2221,20 +2336,34 @@ fn validate_tool_authority(
 ) -> Result<(), String> {
     if matches!(
         name,
-        "read" | "read_file" | "edit" | "write" | "write_file" | "grep" | "find" | "ls"
+        "read"
+            | "read_file"
+            | "edit"
+            | "write"
+            | "write_file"
+            | "replace"
+            | "replace_match"
+            | "insert"
+            | "grep"
+            | "find"
+            | "ls"
     ) {
+        let is_write = matches!(
+            name,
+            "write" | "write_file" | "edit" | "replace" | "replace_match" | "insert"
+        );
         if let Some(raw_path) = args.get("path") {
             if !raw_path.is_null() {
                 let path = raw_path
                     .as_str()
                     .ok_or_else(|| "Tool 'path' argument must be a string.".to_string())?;
                 let target = Path::new(path);
-                if matches!(name, "write" | "write_file") {
-                    security::resolve_write_path(fs_root, target)?;
+                if is_write {
+                    security::resolve_scoped_write_path(scope, target)?;
                 } else if has_glob_meta(path) {
-                    validate_scoped_path_or_glob(fs_root, path)?;
+                    validate_scoped_path_or_glob(scope, path, false)?;
                 } else {
-                    security::resolve_existing_path(fs_root, target)?;
+                    security::resolve_scoped_read_path(scope, target)?;
                 }
             }
         }
@@ -2257,16 +2386,17 @@ fn validate_tool_authority(
             | "ast_grep_outline"
             | "symbol_search"
     ) {
+        let is_write = matches!(name, "ast_grep_replace" | "undo_last_change");
         for key in ["path", "file", "filePath", "newFilePath", "analysisRoot"] {
-            validate_optional_str_field(fs_root, args, key)?;
+            validate_optional_str_field(scope, args, key, is_write)?;
         }
-        validate_optional_str_array_field(fs_root, args, "paths")?;
+        validate_optional_str_array_field(scope, args, "paths", is_write)?;
     }
     if name.starts_with("mcp__cua_driver__") {
         for key in ["screenshot_out_file", "debug_image_out", "output_dir"] {
-            validate_optional_str_field(fs_root, args, key)?;
+            validate_optional_str_field(scope, args, key, true)?;
         }
-        validate_optional_str_array_field(fs_root, args, "files")?;
+        validate_optional_str_array_field(scope, args, "files", false)?;
     }
     if matches!(name, "bash" | "powershell" | "execute_shell") {
         let command = args
@@ -2300,6 +2430,7 @@ fn authorize_tool_call(policy: &AuthorityPolicy, name: &str, args: &Value) -> Re
     if name == "codemode" {
         return Err("Nested codemode calls are not allowed.".into());
     }
+    policy.safety.check_tool_call(name, args)?;
     let bridged_allowed = policy.core_tools.contains(name)
         || (policy.bridge_aura_config && name == "aura_config")
         || (policy.allow_skill_tools && matches!(name, "list_skills" | "read_skill"));
@@ -2325,9 +2456,11 @@ fn authorize_tool_call(policy: &AuthorityPolicy, name: &str, args: &Value) -> Re
             "Capability '{name}' requires piAllowModelTools in Aura Settings."
         ));
     }
+    let scope = policy.fs_scope();
+    let effective_shell_policy = policy.safety.effective_shell_policy(&policy.shell_policy);
     validate_tool_authority(
-        &policy.fs_root,
-        &policy.shell_policy,
+        &scope,
+        effective_shell_policy,
         &policy.shell_allowlist,
         &policy.shell_denylist,
         name,
@@ -2679,9 +2812,14 @@ export async function createAgentSession() {
             ])),
             allow_model_tools: false,
             fs_root: canon_root.clone(),
+            mounted_folders: Vec::new(),
+            protect_sensitive_paths: false,
             shell_policy: "denylist".to_string(),
             shell_allowlist: HashSet::new(),
             shell_denylist: HashSet::from(["rm".to_string()]),
+            safety: Arc::new(crate::safety::SafetyControl::new(
+                crate::safety::SecurityProfile::Standard,
+            )),
         };
 
         assert!(authorize_tool_call(&policy, "codemode", &json!({})).is_err());
@@ -3254,20 +3392,19 @@ export async function createAgentSession(options = {}) {
             .expect_err("file tools must not escape Aura Filesystem Root");
         assert!(traversal.contains("outside the configured Filesystem Root"));
 
-        let allowlist_bridge = PiBridge {
-            shell_policy: "allowlist".into(),
-            shell_allowlist: Arc::new(HashSet::from(["echo".to_string()])),
-            ..bridge
-        };
-        let shell_error = allowlist_bridge
+        bridge.sync_sandbox_config(&json!({
+            "shellPolicy": "allowlist",
+            "shellAllowlist": ["echo"]
+        }));
+        let shell_error = bridge
             .validate_authority("bash", &json!({"command": "uname -a"}))
             .expect_err("shell compatibility execution must preserve Aura Shell Policy");
         assert!(shell_error.contains("not in Aura's shell allowlist"));
-        let chained = allowlist_bridge
+        let chained = bridge
             .validate_authority("bash", &json!({"command": "echo ok; uname -a"}))
             .expect_err("restricted shell policy must reject chained commands");
         assert!(chained.contains("Shell chaining"));
-        allowlist_bridge.shutdown().await;
+        bridge.shutdown().await;
     }
 
     #[tokio::test]

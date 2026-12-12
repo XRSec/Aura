@@ -89,6 +89,40 @@
     'Static OAuth Client (Optional)': '静态 OAuth 客户端凭据（可选）',
     'Leave blank to use automatic OAuth 2.1 DCR + PKCE + CIMD (recommended).': '留空时自动使用 OAuth 2.1 动态客户端注册 (DCR) + PKCE + CIMD（推荐）。',
     'Auto: DCR + PKCE': '自动：DCR + PKCE',
+    'Auto: CIMD + DCR + PKCE': '自动：CIMD + DCR + PKCE',
+    'Real-Time Safety Control': '实时安全控制面',
+    'Emergency Kill Switch': '一键急停熔断（Kill Switch）',
+    'Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions. Also available in the system tray.': '立即暂停全部 /mcp 请求（返回 HTTP 503）并中止正在执行的 Shell / Pi 任务；系统托盘也可随时切换。',
+    'Safety Profile': '安全档位（热切）',
+    'Hot-switch without restarting. Read-Only blocks writes/shell; Standard uses Sandbox rules; Power (Lazy) unlocks all shell commands & local paths.': '无需重启隧道或重做 OAuth。只读熔断拦截写入与 Shell；标准按沙箱规则运行；强力（懒人）全放行所有 Shell 命令与本机路径。',
+    'Read-Only': '只读熔断',
+    'Standard': '标准',
+    'Power': '强力',
+    'Power (Lazy)': '强力 (懒人)',
+    'Kill Switch Active': '急停熔断中',
+    'Lazy Mode (All Shell & Paths)': '懒人模式（Shell 全部可用 + 不限目录）',
+    'One-click preset: switches Safety Profile to Power (Lazy) so every shell command and local path works without folder rules.': '一键切换至强力（懒人）档位：所有 Shell 命令与本机路径全部放行，免配文件夹规则。',
+    'Enable Lazy Mode': '开启懒人模式',
+    'Lazy Mode Active': '懒人模式已开启',
+    'Extra Mounted Folders (Optional)': '额外挂载文件夹（可选）',
+    'Mount extra directories with optional @alias and Read-Only flag. Leave empty if you only need Filesystem Root or Lazy Mode.': '可按需挂载额外目录并设置 @别名 或只读（RO）；留空则仅用主根目录或懒人全放行。',
+    '+ Add Folder': '+ 添加文件夹',
+    'Protect Sensitive Paths': '保护敏感路径',
+    'Optional guard blocking .ssh, .aws, .gnupg, .env, and Aura config in Standard/Read-Only modes (bypassed in Power Lazy mode).': '可选防护：在标准/只读模式下拦截 .ssh、.aws、.gnupg、.env 与 Aura 配置（强力懒人模式下自动放行）。',
+    'Checkpoints': '编辑回滚',
+    'Doctor': '一键体检',
+    'Run Doctor': '重新体检',
+    'Restore': '一键恢复',
+    'Restored file from checkpoint': '已从快照恢复文件',
+    'No automatic edit checkpoints yet.': '暂无自动编辑快照（AI 修改文件前会自动留存）。',
+    'Running health checks...': '正在执行全链路健康体检...',
+    'Optional — leave empty to only use Filesystem Root or Lazy Mode.': '可选——留空即可（仅使用主根目录，或直接用懒人模式全放行）。',
+    'One-Time Pairing Code': '一次性配对码',
+    '2-minute single-use code (XXXX-XXXX) accepted on the OAuth consent page instead of your Admin Password.': '2 分钟单次有效配对码（XXXX-XXXX），可在 OAuth 授权页替代管理员密码使用。',
+    'Generate Code': '生成配对码',
+    'Pairing code copied': '配对码已复制',
+    'Expires in': '剩余有效',
+    'Expired — generate a new code': '已过期，请重新生成',
     'Static Client Active': '已配置静态客户端',
     'OAuth Client ID': 'OAuth Client ID',
     'Optional (blank = auto DCR)': '可选（留空自动 DCR）',
@@ -328,6 +362,8 @@
     codemode: 'hybrid',
     tunnelMode: 'cloudflare-named',
     shellPolicy: 'unrestricted',
+    mountedFolders: [],
+    protectSensitivePaths: false,
     diagStream: 'mcp',
     diagFilter: 'all',
     inspectorTab: 'args',
@@ -679,6 +715,95 @@
   window.api.onMcpLog(entry => handleIncomingLog('mcp', mcpLogs, 500, entry));
   window.api.onTunnelLog(entry => handleIncomingLog('tunnel', tunnelLogs, 1000, entry));
   window.api.onRuntimeLog(entry => handleIncomingLog('runtime', runtimeLogs, 1000, entry));
+
+  let pairingCodeTimer = null;
+  let activePairingCode = '';
+  let activePairingExpiresAt = 0;
+
+  function renderSafetyState(safety) {
+    const killSwitch = !!safety?.killSwitch;
+    const profile = ['readonly', 'standard', 'power'].includes(safety?.securityProfile)
+      ? safety.securityProfile
+      : 'standard';
+    state.killSwitch = killSwitch;
+    state.securityProfile = profile;
+
+    setSwitchChecked('kill-switch-toggle', killSwitch);
+    const pill = document.getElementById('safety-status-pill');
+    if (pill) {
+      pill.classList.remove('is-danger', 'is-warning', 'is-cyan');
+      if (killSwitch) {
+        pill.textContent = t('Kill Switch Active');
+        pill.classList.add('is-danger');
+      } else if (profile === 'readonly') {
+        pill.textContent = t('Read-Only');
+        pill.classList.add('is-warning');
+      } else if (profile === 'power') {
+        pill.textContent = t('Power (Lazy)');
+        pill.classList.add('is-cyan');
+      } else {
+        pill.textContent = t('Standard');
+      }
+    }
+
+    const lazyBtn = document.getElementById('lazy-mode-preset-btn');
+    if (lazyBtn) {
+      lazyBtn.textContent = t(profile === 'power' ? 'Lazy Mode Active' : 'Enable Lazy Mode');
+      lazyBtn.classList.toggle('btn-primary', profile === 'power');
+    }
+
+    const seg = document.getElementById('safety-profile-segmented');
+    if (seg) {
+      seg.querySelectorAll('.segmented-tab').forEach(btn => {
+        const active = btn.dataset.safetyProfile === profile;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-checked', String(active));
+      });
+      updateSlider(seg);
+    }
+  }
+
+  function updatePairingCodeDisplay() {
+    const badge = document.getElementById('pairing-code-display');
+    const copyBtn = document.getElementById('copy-pairing-code-btn');
+    const hint = document.getElementById('pairing-code-hint');
+    if (!badge || !copyBtn) return;
+
+    if (!activePairingCode) {
+      badge.style.display = 'none';
+      copyBtn.style.display = 'none';
+      return;
+    }
+
+    const remainingMs = activePairingExpiresAt - Date.now();
+    if (remainingMs <= 0) {
+      activePairingCode = '';
+      badge.style.display = 'none';
+      copyBtn.style.display = 'none';
+      if (hint) hint.textContent = t('Expired — generate a new code');
+      if (pairingCodeTimer) {
+        clearInterval(pairingCodeTimer);
+        pairingCodeTimer = null;
+      }
+      return;
+    }
+
+    const secs = Math.ceil(remainingMs / 1000);
+    badge.textContent = activePairingCode;
+    badge.style.display = 'inline-flex';
+    copyBtn.style.display = 'inline-flex';
+    if (hint) {
+      hint.textContent = `${t('Expires in')} ${secs}s`;
+    }
+  }
+
+  if (typeof window.api.onSafetyStateChanged === 'function') {
+    window.api.onSafetyStateChanged(snapshot => {
+      if (state.domReady) {
+        renderSafetyState(snapshot);
+      }
+    });
+  }
 
   window.api.onServiceStateChanged(async isRunning => {
     state.running = !!isRunning;
@@ -1272,7 +1397,7 @@
 
     const isStatic = hasStaticOAuthClient();
     if (modePill) {
-      modePill.textContent = t(isStatic ? 'Static Client Active' : 'Auto: DCR + PKCE');
+      modePill.textContent = t(isStatic ? 'Static Client Active' : 'Auto: CIMD + DCR + PKCE');
       modePill.className = `pill-tag ${isStatic ? 'is-cyan' : ''}`.trim();
     }
     if (copyIdBtn) {
@@ -2949,11 +3074,16 @@
     const configInput = document.getElementById('cf-config-path');
     const configArrow = document.getElementById('cf-config-arrow');
     const menu = document.getElementById('cf-config-dropdown-menu');
-    if (!configInput || !configArrow || !menu) return;
+    if (!configInput || !configArrow || !menu) return false;
 
     try {
       const configs = await window.api.discoverCfConfigs();
       if (Array.isArray(configs) && configs.length > 0) {
+        let autoFilled = false;
+        if (!configInput.value.trim()) {
+          configInput.value = configs[0];
+          autoFilled = true;
+        }
         menu.replaceChildren();
         for (const path of configs) {
           const item = document.createElement('div');
@@ -2980,12 +3110,19 @@
           menu.appendChild(item);
         }
         configArrow.style.display = 'flex';
+        if (autoFilled) {
+          await reloadCfHostnames();
+          updateDirtyState();
+        }
+        return autoFilled;
       } else {
         configArrow.style.display = 'none';
+        return false;
       }
     } catch (err) {
       console.error('Failed to discover Cloudflare configs:', err);
       configArrow.style.display = 'none';
+      return false;
     }
   }
 
@@ -3372,7 +3509,13 @@
     } else if (mode === 'tailscale-funnel') {
       await Promise.all([reloadTunnelBinaries(mode), refreshTailscaleStatus()]);
     } else if (mode === 'cloudflare-named') {
-      await Promise.all([reloadCfConfigFiles(), reloadCfHostnames(), reloadTunnelBinaries(mode)]);
+      await Promise.all([
+        (async () => {
+          const autoFilled = await reloadCfConfigFiles();
+          if (!autoFilled) await reloadCfHostnames();
+        })(),
+        reloadTunnelBinaries(mode)
+      ]);
     } else {
       await Promise.all([reloadAcmeCerts(), validateCustomSslInputs()]);
     }
@@ -3469,6 +3612,296 @@
         pill.className = 'pill-tag is-success';
         pill.textContent = t('Denylist');
       }
+    }
+  }
+
+  function normalizeMountedFoldersList(items) {
+    if (!Array.isArray(items)) return [];
+    return items
+      .map(item => ({
+        path: String(item?.path || '').trim(),
+        alias: String(item?.alias || '').trim().replace(/^@+/, ''),
+        readOnly: Boolean(item?.readOnly)
+      }))
+      .filter(item => item.path.length > 0);
+  }
+
+  function renderMountedFolders() {
+    const list = document.getElementById('mounted-folders-list');
+    if (!list) return;
+    list.replaceChildren();
+
+    if (!state.mountedFolders.length) {
+      const hint = document.createElement('div');
+      hint.className = 'pref-hint';
+      hint.style.padding = '4px 0';
+      hint.textContent = t('Optional — leave empty to only use Filesystem Root or Lazy Mode.');
+      list.appendChild(hint);
+      return;
+    }
+
+    state.mountedFolders.forEach((folder, index) => {
+      const row = document.createElement('div');
+      row.style.display = 'grid';
+      row.style.gridTemplateColumns = '1fr 120px auto auto';
+      row.style.gap = '6px';
+      row.style.alignItems = 'center';
+
+      const pathInput = document.createElement('input');
+      pathInput.type = 'text';
+      pathInput.className = 'field-input is-mono';
+      pathInput.value = folder.path;
+      pathInput.placeholder = '/path/to/folder';
+      pathInput.spellcheck = false;
+      pathInput.addEventListener('input', () => {
+        state.mountedFolders[index].path = pathInput.value.trim();
+        scheduleUpdateDirtyState();
+      });
+
+      const aliasInput = document.createElement('input');
+      aliasInput.type = 'text';
+      aliasInput.className = 'field-input is-mono';
+      aliasInput.value = folder.alias ? `@${folder.alias}` : '';
+      aliasInput.placeholder = '@alias';
+      aliasInput.spellcheck = false;
+      aliasInput.addEventListener('input', () => {
+        state.mountedFolders[index].alias = aliasInput.value.trim().replace(/^@+/, '');
+        scheduleUpdateDirtyState();
+      });
+
+      const roBtn = document.createElement('button');
+      roBtn.type = 'button';
+      roBtn.className = `btn btn-sm${folder.readOnly ? ' btn-primary' : ''}`;
+      roBtn.textContent = folder.readOnly ? 'RO' : 'RW';
+      roBtn.title = folder.readOnly ? 'Read-Only' : 'Read & Write';
+      roBtn.addEventListener('click', () => {
+        state.mountedFolders[index].readOnly = !state.mountedFolders[index].readOnly;
+        renderMountedFolders();
+        updateDirtyState();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-sm';
+      delBtn.textContent = '×';
+      delBtn.title = 'Remove folder';
+      delBtn.addEventListener('click', () => {
+        state.mountedFolders.splice(index, 1);
+        renderMountedFolders();
+        updateDirtyState();
+      });
+
+      row.append(pathInput, aliasInput, roBtn, delBtn);
+      list.appendChild(row);
+    });
+  }
+
+  async function renderCheckpointsPanel() {
+    const box = document.getElementById('checkpoints-container');
+    if (!box) return;
+    box.replaceChildren();
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.justifyContent = 'space-between';
+    header.style.alignItems = 'center';
+    header.style.marginBottom = '10px';
+    header.style.gap = '8px';
+
+    const title = document.createElement('span');
+    title.className = 'section-meta';
+    title.textContent = isZh()
+      ? 'Aura 在每次修改文件前自动静默保存快照（保留最近 50 份，恢复本身也可撤销）。'
+      : 'Aura silently snapshots files before AI edits (last 50 kept; restoring itself is undoable).';
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '6px';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'btn btn-sm';
+    refreshBtn.textContent = t('Refresh');
+    refreshBtn.addEventListener('click', () => { void renderCheckpointsPanel(); });
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'btn btn-sm';
+    clearBtn.textContent = t('Clear');
+    clearBtn.addEventListener('click', async () => {
+      if (typeof window.api?.clearCheckpoints === 'function') {
+        await window.api.clearCheckpoints();
+        await renderCheckpointsPanel();
+      }
+    });
+
+    actions.append(refreshBtn, clearBtn);
+    header.append(title, actions);
+    box.appendChild(header);
+
+    const items = typeof window.api?.listCheckpoints === 'function'
+      ? await window.api.listCheckpoints().catch(() => [])
+      : [];
+
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'pi-tools-empty';
+      empty.style.textAlign = 'center';
+      empty.style.padding = '32px 16px';
+      empty.textContent = t('No automatic edit checkpoints yet.');
+      box.appendChild(empty);
+      return;
+    }
+
+    const list = document.createElement('div');
+    list.style.display = 'flex';
+    list.style.flexDirection = 'column';
+    list.style.gap = '8px';
+
+    items.forEach(item => {
+      const card = document.createElement('div');
+      card.className = 'surface-group';
+      card.style.padding = '10px 12px';
+      card.style.display = 'flex';
+      card.style.justifyContent = 'space-between';
+      card.style.alignItems = 'center';
+      card.style.gap = '10px';
+
+      const info = document.createElement('div');
+      info.style.minWidth = '0';
+
+      const topLine = document.createElement('div');
+      topLine.style.display = 'flex';
+      topLine.style.alignItems = 'center';
+      topLine.style.gap = '8px';
+      topLine.style.flexWrap = 'wrap';
+
+      const toolTag = document.createElement('span');
+      toolTag.className = 'pill-tag';
+      toolTag.textContent = item.tool || 'edit';
+
+      const pathEl = document.createElement('code');
+      pathEl.className = 'is-mono';
+      pathEl.style.fontSize = '12px';
+      pathEl.style.wordBreak = 'break-all';
+      pathEl.textContent = item.path || '';
+
+      topLine.append(toolTag, pathEl);
+
+      const meta = document.createElement('div');
+      meta.className = 'pref-hint';
+      meta.style.marginTop = '4px';
+      const when = item.timestamp ? new Date(item.timestamp).toLocaleString() : '';
+      const kb = item.size >= 1024 ? `${(item.size / 1024).toFixed(1)} KB` : `${item.size || 0} B`;
+      meta.textContent = `${when} · ${kb} · #${item.id}`;
+
+      info.append(topLine, meta);
+
+      const restoreBtn = document.createElement('button');
+      restoreBtn.type = 'button';
+      restoreBtn.className = 'btn btn-sm';
+      restoreBtn.textContent = t('Restore');
+      restoreBtn.addEventListener('click', async () => {
+        try {
+          await window.api.restoreCheckpoint(item.id);
+          showToast(t('Restored file from checkpoint'), 'success');
+          await renderCheckpointsPanel();
+        } catch (err) {
+          showToast(String(err), 'error');
+        }
+      });
+
+      card.append(info, restoreBtn);
+      list.appendChild(card);
+    });
+
+    box.appendChild(list);
+  }
+
+  async function renderDoctorPanel() {
+    const box = document.getElementById('doctor-container');
+    if (!box) return;
+    box.replaceChildren();
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.justifyContent = 'space-between';
+    header.style.alignItems = 'center';
+    header.style.marginBottom = '10px';
+
+    const statusLabel = document.createElement('span');
+    statusLabel.className = 'section-meta';
+    statusLabel.textContent = t('Running health checks...');
+
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'btn btn-sm btn-primary';
+    runBtn.textContent = t('Run Doctor');
+    runBtn.addEventListener('click', () => { void renderDoctorPanel(); });
+
+    header.append(statusLabel, runBtn);
+    box.appendChild(header);
+
+    try {
+      const report = typeof window.api?.runDoctor === 'function'
+        ? await window.api.runDoctor()
+        : null;
+      if (!report || !Array.isArray(report.checks)) {
+        statusLabel.textContent = 'Doctor unavailable.';
+        return;
+      }
+      const okCount = report.checks.filter(c => c.status === 'ok').length;
+      statusLabel.textContent = isZh()
+        ? `体检完成：${okCount}/${report.checks.length} 项正常`
+        : `Health check complete: ${okCount}/${report.checks.length} OK`;
+
+      const list = document.createElement('div');
+      list.style.display = 'flex';
+      list.style.flexDirection = 'column';
+      list.style.gap = '8px';
+
+      report.checks.forEach(check => {
+        const card = document.createElement('div');
+        card.className = 'surface-group';
+        card.style.padding = '10px 12px';
+
+        const row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.justifyContent = 'space-between';
+        row.style.alignItems = 'center';
+        row.style.gap = '8px';
+
+        const title = document.createElement('strong');
+        title.style.fontSize = '13px';
+        title.textContent = check.title;
+
+        const badge = document.createElement('span');
+        badge.className = 'pill-tag ' + (check.status === 'ok' ? 'is-success' : (check.status === 'error' ? 'is-danger' : 'is-warning'));
+        badge.textContent = String(check.status || 'ok').toUpperCase();
+
+        row.append(title, badge);
+        card.appendChild(row);
+
+        const detail = document.createElement('div');
+        detail.className = 'pref-hint';
+        detail.style.marginTop = '4px';
+        detail.textContent = check.detail || '';
+        card.appendChild(detail);
+
+        if (check.hint) {
+          const hint = document.createElement('div');
+          hint.className = 'pref-hint';
+          hint.style.marginTop = '3px';
+          hint.style.color = 'var(--text-primary)';
+          hint.textContent = `→ ${check.hint}`;
+          card.appendChild(hint);
+        }
+
+        list.appendChild(card);
+      });
+      box.appendChild(list);
+    } catch (err) {
+      statusLabel.textContent = String(err);
     }
   }
 
@@ -4242,9 +4675,26 @@
     const mcpBox = document.getElementById('activity-table-container');
     const tunBox = document.getElementById('tunnel-table-container');
     const runBox = document.getElementById('runtime-table-container');
+    const cpBox = document.getElementById('checkpoints-container');
+    const docBox = document.getElementById('doctor-container');
+    const telemetryStrip = document.getElementById('diag-telemetry-strip');
     if (mcpBox) mcpBox.style.display = stream === 'mcp' ? 'block' : 'none';
     if (tunBox) tunBox.style.display = stream === 'tunnel' ? 'block' : 'none';
     if (runBox) runBox.style.display = stream === 'runtime' ? 'block' : 'none';
+    if (cpBox) cpBox.style.display = stream === 'checkpoints' ? 'block' : 'none';
+    if (docBox) docBox.style.display = stream === 'doctor' ? 'block' : 'none';
+    if (telemetryStrip) {
+      telemetryStrip.style.display = (stream === 'checkpoints' || stream === 'doctor') ? 'none' : '';
+    }
+
+    if (stream === 'checkpoints') {
+      void renderCheckpointsPanel();
+      return;
+    }
+    if (stream === 'doctor') {
+      void renderDoctorPanel();
+      return;
+    }
 
     updateTelemetryStrip();
 
@@ -4440,6 +4890,8 @@
       piDisabledMcpServers: Array.from(disabledMcpServerSet).sort(),
       mcpInstructions: document.getElementById('mcp-instructions')?.value || '',
       fsRoot: document.getElementById('fs-root')?.value?.trim() || '~/',
+      mountedFolders: normalizeMountedFoldersList(state.mountedFolders),
+      protectSensitivePaths: isSwitchChecked('protect-sensitive-toggle'),
       environmentPath: document.getElementById('environment-path')?.value || '',
       shellPolicy: state.shellPolicy,
       shellAllowlistRaw: document.getElementById('shell-allow')?.value || '',
@@ -4501,6 +4953,8 @@
     if (capsDirty) dirty.push('capabilities');
 
     const sandboxDirty = cur.fsRoot !== savedSnapshot.fsRoot
+      || JSON.stringify(cur.mountedFolders) !== JSON.stringify(savedSnapshot.mountedFolders || [])
+      || cur.protectSensitivePaths !== Boolean(savedSnapshot.protectSensitivePaths)
       || cur.environmentPath !== savedSnapshot.environmentPath
       || cur.shellPolicy !== savedSnapshot.shellPolicy
       || cur.shellAllowlistRaw.trim() !== savedSnapshot.shellAllowlistRaw.trim()
@@ -4578,6 +5032,8 @@
         ? config.mcpInstructions
         : currentMcpInstructionDefault(config.piEnabled === true, codemode),
       fsRoot: config.fsRoot || '~/',
+      mountedFolders: normalizeMountedFoldersList(config.mountedFolders),
+      protectSensitivePaths: Boolean(config.protectSensitivePaths),
       environmentPath: typeof config.environmentPath === 'string' ? config.environmentPath : '',
       shellPolicy: config.shellPolicy || 'unrestricted',
       shellAllowlistRaw,
@@ -4591,6 +5047,8 @@
     state.codemode = savedSnapshot.codemode;
     state.tunnelMode = savedSnapshot.tunnelMode;
     state.shellPolicy = savedSnapshot.shellPolicy;
+    state.mountedFolders = normalizeMountedFoldersList(savedSnapshot.mountedFolders);
+    state.protectSensitivePaths = Boolean(savedSnapshot.protectSensitivePaths);
 
     document.querySelectorAll('#codemode-segmented .segmented-tab').forEach(btn => {
       const active = btn.dataset.codemode === state.codemode;
@@ -4612,6 +5070,8 @@
     setVal('admin-pass', savedSnapshot.adminPass || '');
     setVal('token-validity-select', savedSnapshot.tokenValidity);
     setVal('fs-root', savedSnapshot.fsRoot);
+    setSwitchChecked('protect-sensitive-toggle', savedSnapshot.protectSensitivePaths);
+    renderMountedFolders();
     setVal('environment-path', savedSnapshot.environmentPath);
     setVal('shell-allow', savedSnapshot.shellAllowlistRaw);
     setVal('shell-deny', savedSnapshot.shellDenylistRaw);
@@ -4749,6 +5209,8 @@
       if (domains.includes('sandbox')) {
         Object.assign(payload, {
           fsRoot: cur.fsRoot || '~/',
+          mountedFolders: cur.mountedFolders,
+          protectSensitivePaths: cur.protectSensitivePaths,
           environmentPath: cur.environmentPath,
           shellPolicy: cur.shellPolicy,
           shellAllowlist: cur.shellAllowlistRaw.split(',').map(s => s.trim()).filter(Boolean),
@@ -5270,6 +5732,53 @@
       document.getElementById(id)?.addEventListener('input', scheduleUpdateDirtyState);
     });
 
+    document.getElementById('pick-fs-root-btn')?.addEventListener('click', async () => {
+      try {
+        const picked = await window.api?.pickFolder?.();
+        if (picked) {
+          const inp = document.getElementById('fs-root');
+          if (inp) inp.value = picked;
+          updateDirtyState();
+        }
+      } catch (err) {
+        console.error('Failed to pick folder:', err);
+      }
+    });
+
+    document.getElementById('add-mounted-folder-btn')?.addEventListener('click', async () => {
+      try {
+        const picked = await window.api?.pickFolder?.();
+        if (!picked) return;
+        const base = picked.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'folder';
+        const alias = base.toLowerCase().replace(/[^a-z0-9_-]+/g, '');
+        state.mountedFolders.push({ path: picked, alias, readOnly: false });
+        renderMountedFolders();
+        updateDirtyState();
+      } catch (err) {
+        console.error('Failed to add mounted folder:', err);
+      }
+    });
+
+    document.getElementById('protect-sensitive-toggle')?.addEventListener('click', () => {
+      const next = !isSwitchChecked('protect-sensitive-toggle');
+      setSwitchChecked('protect-sensitive-toggle', next);
+      state.protectSensitivePaths = next;
+      updateDirtyState();
+    });
+
+    document.getElementById('lazy-mode-preset-btn')?.addEventListener('click', async () => {
+      try {
+        const next = await window.api?.setSecurityProfile?.('power');
+        if (next) renderSafetyState(next);
+        updateShellStatus('unrestricted');
+        setSwitchChecked('protect-sensitive-toggle', false);
+        state.protectSensitivePaths = false;
+        showToast(t('Lazy Mode Active'), 'success');
+      } catch (err) {
+        showToast(String(err), 'error');
+      }
+    });
+
     // Diagnostics
     document.querySelectorAll('#log-stream-segmented .segmented-tab').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -5445,6 +5954,53 @@
     });
 
     // Floating Save & Discard Bar
+    document.getElementById('kill-switch-toggle')?.addEventListener('click', async () => {
+      const next = !state.killSwitch;
+      try {
+        const snapshot = await window.api.setKillSwitch(next);
+        renderSafetyState(snapshot);
+      } catch (err) {
+        showToast(String(err?.message || err), 'error');
+      }
+    });
+
+    document.querySelectorAll('#safety-profile-segmented .segmented-tab').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const profile = btn.dataset.safetyProfile || 'standard';
+        try {
+          const snapshot = await window.api.setSecurityProfile(profile);
+          renderSafetyState(snapshot);
+        } catch (err) {
+          showToast(String(err?.message || err), 'error');
+        }
+      });
+    });
+
+    document.getElementById('generate-pairing-code-btn')?.addEventListener('click', async () => {
+      try {
+        const result = await window.api.generatePairingCode();
+        if (result?.code) {
+          activePairingCode = String(result.code);
+          activePairingExpiresAt = Number(result.expiresAt) || (Date.now() + 120000);
+          updatePairingCodeDisplay();
+          if (pairingCodeTimer) clearInterval(pairingCodeTimer);
+          pairingCodeTimer = setInterval(updatePairingCodeDisplay, 1000);
+        }
+      } catch (err) {
+        showToast(String(err?.message || err), 'error');
+      }
+    });
+
+    document.getElementById('copy-pairing-code-btn')?.addEventListener('click', async () => {
+      if (!activePairingCode) return;
+      try {
+        await navigator.clipboard.writeText(activePairingCode);
+        showToast(t('Pairing code copied'), 'success');
+      } catch (err) {
+        showToast(String(err?.message || err), 'error');
+      }
+    });
+
     document.getElementById('discard-changes-btn')?.addEventListener('click', () => {
       void applySavedSnapshotToUI();
     });
@@ -5558,6 +6114,11 @@
     }
 
     await Promise.all([refreshTokens(), loadInitialLogs()]);
+    if (typeof window.api.getSafetyState === 'function') {
+      try {
+        renderSafetyState(await window.api.getSafetyState());
+      } catch (_) {}
+    }
     void checkForAppUpdate({ manual: false });
 
     setTimeout(() => document.body.classList.remove('animate-in'), 420);

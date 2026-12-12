@@ -103,6 +103,8 @@ pub struct PiSnapshot {
 
 pub struct RuntimeContext<'a> {
     pub running: bool,
+    pub kill_switch: bool,
+    pub security_profile: &'a str,
     pub config_path: &'a Path,
     pub effective_config: &'a Value,
     pub pi: &'a PiSnapshot,
@@ -179,6 +181,20 @@ fn schema_port() -> Value {
 
 fn schema_funnel_port() -> Value {
     json!({"type": "integer", "enum": [443, 8443, 10000], "default": 443})
+}
+
+fn schema_mounted_folders() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "alias": {"type": "string"},
+                "readOnly": {"type": "boolean"}
+            }
+        }
+    })
 }
 
 fn schema_string_array() -> Value {
@@ -622,6 +638,18 @@ const NODES: &[ConfigNode] = &[
         "Active OAuth token count and redacted session metadata (raw token values are never exposed).",
         schema_runtime_oauth,
     ),
+    ro_leaf(
+        "/runtime/killSwitch",
+        "/runtime",
+        "Whether Aura's local emergency Kill Switch is engaged (read-only; can only be toggled from the local tray or desktop UI).",
+        schema_boolean,
+    ),
+    ro_leaf(
+        "/runtime/securityProfile",
+        "/runtime",
+        "Active local safety profile (readonly, standard, or power; read-only to cloud agents).",
+        schema_string,
+    ),
     // /mcp
     branch(
         "/mcp",
@@ -941,6 +969,24 @@ const NODES: &[ConfigNode] = &[
         "Static OAuth client secret (write-only; returns configured status only).",
         true,
     ),
+    ro_leaf(
+        "/security/mountedFolders",
+        "/security",
+        "Additional mounted folders with optional @alias and readOnly flag (managed locally in Aura desktop UI).",
+        schema_mounted_folders,
+    ),
+    ro_leaf(
+        "/security/protectSensitivePaths",
+        "/security",
+        "Whether high-risk sensitive paths (.ssh, .aws, .env, etc.) are blocked in Standard/Read-Only modes (managed locally).",
+        schema_boolean,
+    ),
+    ro_leaf(
+        "/security/cimdAllowedHosts",
+        "/security",
+        "Optional host allowlist restricting OAuth Client ID Metadata Document (CIMD) fetches (read-only to cloud agents).",
+        schema_string_array,
+    ),
     // /tunnel
     branch(
         "/tunnel",
@@ -1230,6 +1276,23 @@ fn read_node_value(node: &ConfigNode, ctx: &RuntimeContext<'_>) -> Value {
         "/runtime/configPath" => Value::String(ctx.config_path.to_string_lossy().to_string()),
         "/runtime/pi" => serde_json::to_value(ctx.pi).unwrap_or(Value::Null),
         "/runtime/oauth" => ctx.oauth_summary.clone(),
+        "/runtime/killSwitch" => Value::Bool(ctx.kill_switch),
+        "/runtime/securityProfile" => Value::String(ctx.security_profile.to_string()),
+        "/security/mountedFolders" => ctx
+            .effective_config
+            .get("mountedFolders")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        "/security/protectSensitivePaths" => ctx
+            .effective_config
+            .get("protectSensitivePaths")
+            .cloned()
+            .unwrap_or(Value::Bool(false)),
+        "/security/cimdAllowedHosts" => ctx
+            .effective_config
+            .get("cimdAllowedHosts")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
         "/actions/reload" => json!({
             "action": "reload",
             "targets": ["pi", "config", "tunnel", "all"],
@@ -1825,6 +1888,8 @@ mod tests {
     ) -> RuntimeContext<'a> {
         RuntimeContext {
             running: true,
+            kill_switch: false,
+            security_profile: "standard",
             config_path: path,
             effective_config: effective,
             pi,

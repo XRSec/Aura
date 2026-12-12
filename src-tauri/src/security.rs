@@ -81,6 +81,7 @@ fn lexical_candidate(root: &Path, target: &Path) -> PathBuf {
     }
 }
 
+#[cfg(test)]
 fn ensure_inside(root: &Path, candidate: &Path) -> Result<(), String> {
     if candidate.starts_with(root) {
         Ok(())
@@ -89,6 +90,7 @@ fn ensure_inside(root: &Path, candidate: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 pub fn resolve_existing_path(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let root = canonical_root(root)?;
     let normalized = normalize_pi_path_input(target)?;
@@ -100,6 +102,7 @@ pub fn resolve_existing_path(root: &Path, target: &Path) -> Result<PathBuf, Stri
     Ok(real)
 }
 
+#[cfg(test)]
 pub fn resolve_write_path(root: &Path, target: &Path) -> Result<PathBuf, String> {
     let root = canonical_root(root)?;
     let normalized = normalize_pi_path_input(target)?;
@@ -124,6 +127,289 @@ pub fn resolve_write_path(root: &Path, target: &Path) -> Result<PathBuf, String>
     let real_ancestor = fs::canonicalize(ancestor)
         .map_err(|error| format!("Parent directory is unavailable: {error}"))?;
     ensure_inside(&root, &real_ancestor)?;
+    Ok(candidate)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountedFolder {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsScope {
+    pub primary_root: PathBuf,
+    pub extra_mounts: Vec<MountedFolder>,
+    pub protect_sensitive: bool,
+    pub unrestricted: bool,
+}
+
+impl FsScope {
+    pub fn from_config(cfg: &serde_json::Value, unrestricted: bool) -> Self {
+        let fs_root_str = cfg
+            .get("fsRoot")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("~/");
+        let primary_root = crate::platform::expand_home(fs_root_str);
+        let protect_sensitive = cfg
+            .get("protectSensitivePaths")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let extra_mounts = cfg
+            .get("mountedFolders")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let raw_path = item
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?;
+                        let alias = item
+                            .get("alias")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| s.trim().trim_start_matches('@').to_string())
+                            .unwrap_or_default();
+                        let read_only = item
+                            .get("readOnly")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        Some(MountedFolder {
+                            path: crate::platform::expand_home(raw_path),
+                            alias,
+                            read_only,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            primary_root,
+            extra_mounts,
+            protect_sensitive,
+            unrestricted,
+        }
+    }
+}
+
+fn expand_mounted_alias(scope: &FsScope, target: &Path) -> Option<PathBuf> {
+    let raw = target.to_str()?;
+    let rest = raw.strip_prefix('@')?;
+    let (alias_part, sub_part) = match rest.find(['/', '\\']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    if alias_part.is_empty() {
+        return None;
+    }
+    let mount = scope.extra_mounts.iter().find(|entry| {
+        !entry.alias.is_empty() && entry.alias.eq_ignore_ascii_case(alias_part)
+    })?;
+    let base = fs::canonicalize(&mount.path).unwrap_or_else(|_| mount.path.clone());
+    match sub_part {
+        Some(sub) if !sub.is_empty() => Some(base.join(sub)),
+        _ => Some(base),
+    }
+}
+
+pub fn normalize_scoped_target(scope: &FsScope, target: &Path) -> Result<PathBuf, String> {
+    if let Some(expanded) = expand_mounted_alias(scope, target) {
+        return Ok(expanded);
+    }
+    normalize_pi_path_input(target)
+}
+
+pub fn is_sensitive_path(path: &Path) -> bool {
+    let components = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => os.to_str().map(|s| s.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    for (idx, part) in components.iter().enumerate() {
+        if matches!(
+            part.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | "keychains"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "aura-config.json"
+                | "aura-tokens.json"
+        ) {
+            return true;
+        }
+        if part == ".docker"
+            && components
+                .get(idx + 1)
+                .is_some_and(|next| next == "config.json")
+        {
+            return true;
+        }
+        if (part == ".env" || part.starts_with(".env."))
+            && !matches!(
+                part.as_str(),
+                ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct CanonicalMount {
+    root: PathBuf,
+    raw_root: PathBuf,
+    read_only: bool,
+}
+
+fn collect_canonical_mounts(scope: &FsScope) -> Result<(PathBuf, Vec<CanonicalMount>), String> {
+    let primary = canonical_root(&scope.primary_root)?;
+    let mut mounts = Vec::with_capacity(1 + scope.extra_mounts.len());
+    mounts.push(CanonicalMount {
+        root: primary.clone(),
+        raw_root: path_clean::PathClean::clean(&scope.primary_root),
+        read_only: false,
+    });
+    for extra in &scope.extra_mounts {
+        if let Ok(canon) = fs::canonicalize(&extra.path) {
+            mounts.push(CanonicalMount {
+                root: canon,
+                raw_root: path_clean::PathClean::clean(&extra.path),
+                read_only: extra.read_only,
+            });
+        }
+    }
+    // Longest-prefix match first so a read-only sub-mount inside a broader root takes precedence.
+    mounts.sort_by(|a, b| {
+        b.root
+            .as_os_str()
+            .len()
+            .cmp(&a.root.as_os_str().len())
+            .then_with(|| b.read_only.cmp(&a.read_only))
+    });
+    Ok((primary, mounts))
+}
+
+fn match_mount_lexical<'a>(mounts: &'a [CanonicalMount], path: &Path) -> Option<&'a CanonicalMount> {
+    mounts
+        .iter()
+        .find(|mount| path.starts_with(&mount.root) || path.starts_with(&mount.raw_root))
+}
+
+fn match_mount_canonical<'a>(mounts: &'a [CanonicalMount], real: &Path) -> Option<&'a CanonicalMount> {
+    mounts.iter().find(|mount| real.starts_with(&mount.root))
+}
+
+fn reject_if_sensitive(scope: &FsScope, path: &Path) -> Result<(), String> {
+    if scope.protect_sensitive && is_sensitive_path(path) {
+        return Err(
+            "Access denied: Path matches a protected sensitive location (disable 'Protect Sensitive Paths' or switch to Power mode to override)."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn resolve_scoped_read_path(scope: &FsScope, target: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_scoped_target(scope, target)?;
+    if scope.unrestricted {
+        let base = fs::canonicalize(&scope.primary_root).unwrap_or_else(|_| scope.primary_root.clone());
+        let candidate = lexical_candidate(&base, &normalized);
+        return fs::canonicalize(&candidate)
+            .map_err(|error| format!("Path is unavailable: {error}"));
+    }
+
+    let (primary, mounts) = collect_canonical_mounts(scope)?;
+    let candidate = lexical_candidate(&primary, &normalized);
+    if match_mount_lexical(&mounts, &candidate).is_none() {
+        return Err(
+            "Access denied: Path resolves outside the configured Filesystem Root and Mounted Folders."
+                .into(),
+        );
+    }
+    reject_if_sensitive(scope, &candidate)?;
+    let real =
+        fs::canonicalize(&candidate).map_err(|error| format!("Path is unavailable: {error}"))?;
+    if match_mount_canonical(&mounts, &real).is_none() {
+        return Err(
+            "Access denied: Path resolves outside the configured Filesystem Root and Mounted Folders."
+                .into(),
+        );
+    }
+    reject_if_sensitive(scope, &real)?;
+    Ok(real)
+}
+
+pub fn resolve_scoped_write_path(scope: &FsScope, target: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_scoped_target(scope, target)?;
+    if scope.unrestricted {
+        let base = fs::canonicalize(&scope.primary_root).unwrap_or_else(|_| scope.primary_root.clone());
+        return Ok(lexical_candidate(&base, &normalized));
+    }
+
+    let (primary, mounts) = collect_canonical_mounts(scope)?;
+    let candidate = lexical_candidate(&primary, &normalized);
+    let lexical_mount = match_mount_lexical(&mounts, &candidate).ok_or_else(|| {
+        "Access denied: Path resolves outside the configured Filesystem Root and Mounted Folders."
+            .to_string()
+    })?;
+    if lexical_mount.read_only {
+        return Err("Access denied: Mounted folder is configured as Read-Only.".into());
+    }
+    reject_if_sensitive(scope, &candidate)?;
+
+    if fs::symlink_metadata(&candidate).is_ok() {
+        let real = fs::canonicalize(&candidate)
+            .map_err(|error| format!("Path is unavailable: {error}"))?;
+        let real_mount = match_mount_canonical(&mounts, &real).ok_or_else(|| {
+            "Access denied: Path resolves outside the configured Filesystem Root and Mounted Folders."
+                .to_string()
+        })?;
+        if real_mount.read_only {
+            return Err("Access denied: Mounted folder is configured as Read-Only.".into());
+        }
+        reject_if_sensitive(scope, &real)?;
+        return Ok(candidate);
+    }
+
+    let mut ancestor = candidate
+        .parent()
+        .ok_or_else(|| "Path has no parent directory.".to_string())?;
+    while fs::symlink_metadata(ancestor).is_err() {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| "Unable to resolve a safe parent directory.".to_string())?;
+    }
+    let real_ancestor = fs::canonicalize(ancestor)
+        .map_err(|error| format!("Parent directory is unavailable: {error}"))?;
+    let ancestor_mount = match_mount_canonical(&mounts, &real_ancestor).ok_or_else(|| {
+        "Access denied: Path resolves outside the configured Filesystem Root and Mounted Folders."
+            .to_string()
+    })?;
+    if ancestor_mount.read_only {
+        return Err("Access denied: Mounted folder is configured as Read-Only.".into());
+    }
+    reject_if_sensitive(scope, &real_ancestor)?;
     Ok(candidate)
 }
 
@@ -1174,5 +1460,66 @@ mod tests {
         assert!(validate_shell_policy_for_os(r"\rm file.txt", "denylist", &allow, &deny, false).is_err());
         assert!(validate_shell_policy_for_os(r"r\m file.txt", "denylist", &allow, &deny, false).is_err());
         assert!(validate_shell_policy_for_os(r#"echo "\${HOME}""#, "allowlist", &HashSet::from(["echo".to_string()]), &deny, false).is_ok());
+    }
+
+    #[test]
+    fn scoped_mounts_support_aliases_readonly_and_lazy_unrestricted_mode() {
+        let temp = std::env::temp_dir().join(format!("aura-scope-test-{}", uuid::Uuid::new_v4()));
+        let primary = temp.join("primary");
+        let extra_rw = temp.join("docs");
+        let extra_ro = primary.join("locked");
+        let outside = temp.join("outside");
+        fs::create_dir_all(&extra_ro).unwrap();
+        fs::create_dir_all(&extra_rw).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(extra_rw.join("readme.md"), "docs").unwrap();
+        fs::write(extra_ro.join("secret.txt"), "ro").unwrap();
+        fs::write(outside.join("other.txt"), "outside").unwrap();
+        fs::write(primary.join(".env"), "API_KEY=1").unwrap();
+        fs::write(primary.join(".env.example"), "API_KEY=example").unwrap();
+
+        let scoped = FsScope {
+            primary_root: primary.clone(),
+            extra_mounts: vec![
+                MountedFolder {
+                    path: extra_rw.clone(),
+                    alias: "docs".into(),
+                    read_only: false,
+                },
+                MountedFolder {
+                    path: extra_ro.clone(),
+                    alias: "locked".into(),
+                    read_only: true,
+                },
+            ],
+            protect_sensitive: true,
+            unrestricted: false,
+        };
+
+        // Extra mount reachable by both @alias and absolute path
+        assert!(resolve_scoped_read_path(&scoped, Path::new("@docs/readme.md")).is_ok());
+        assert!(resolve_scoped_write_path(&scoped, Path::new("@docs/new.md")).is_ok());
+        assert!(resolve_scoped_read_path(&scoped, &extra_rw.join("readme.md")).is_ok());
+
+        // Read-only sub-mount inside primary root allows reads but blocks writes
+        assert!(resolve_scoped_read_path(&scoped, Path::new("@locked/secret.txt")).is_ok());
+        assert!(resolve_scoped_write_path(&scoped, Path::new("@locked/secret.txt")).is_err());
+        assert!(resolve_scoped_write_path(&scoped, &extra_ro.join("new.txt")).is_err());
+
+        // Sensitive paths blocked when protect_sensitive = true, examples allowed
+        assert!(resolve_scoped_read_path(&scoped, Path::new(".env")).is_err());
+        assert!(resolve_scoped_read_path(&scoped, Path::new(".env.example")).is_ok());
+
+        // Outside path blocked in Standard mode
+        assert!(resolve_scoped_read_path(&scoped, &outside.join("other.txt")).is_err());
+
+        // Power / Lazy unrestricted mode bypasses folder bounds and sensitive guard
+        let mut lazy = scoped.clone();
+        lazy.unrestricted = true;
+        assert!(resolve_scoped_read_path(&lazy, &outside.join("other.txt")).is_ok());
+        assert!(resolve_scoped_read_path(&lazy, Path::new(".env")).is_ok());
+        assert!(resolve_scoped_write_path(&lazy, &extra_ro.join("override.txt")).is_ok());
+
+        let _ = fs::remove_dir_all(&temp);
     }
 }

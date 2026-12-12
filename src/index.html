@@ -2236,6 +2236,36 @@
             <div class="surface-group guide-body" id="endpoint-guide-container"></div>
           </div>
 
+          <div class="section-block" id="safety-control-block">
+            <div class="section-head">
+              <h2 class="section-title" data-i18n="Real-Time Safety Control">Real-Time Safety Control</h2>
+              <span class="pill-tag" id="safety-status-pill" data-i18n="Standard">Standard</span>
+            </div>
+            <div class="surface-group">
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Emergency Kill Switch">Emergency Kill Switch</div>
+                  <div class="pref-hint" id="kill-switch-hint" data-i18n="Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions. Also available in the system tray.">Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions. Also available in the system tray.</div>
+                </div>
+                <div style="display:flex; justify-content:flex-end;">
+                  <button type="button" class="switch-btn" id="kill-switch-toggle" role="switch" aria-checked="false" aria-label="Emergency Kill Switch"></button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="Safety Profile">Safety Profile</div>
+                  <div class="pref-hint" id="safety-profile-hint" data-i18n="Hot-switch without restarting. Read-Only blocks writes/shell; Standard uses Sandbox rules; Power (Lazy) unlocks all shell commands & local paths.">Hot-switch without restarting. Read-Only blocks writes/shell; Standard uses Sandbox rules; Power (Lazy) unlocks all shell commands &amp; local paths.</div>
+                </div>
+                <div class="segmented" id="safety-profile-segmented" role="radiogroup" aria-label="Safety Profile">
+                  <span class="segmented-slider" aria-hidden="true"></span>
+                  <button type="button" class="segmented-tab" data-safety-profile="readonly" role="radio" aria-checked="false" data-i18n="Read-Only">Read-Only</button>
+                  <button type="button" class="segmented-tab is-active" data-safety-profile="standard" role="radio" aria-checked="true" data-i18n="Standard">Standard</button>
+                  <button type="button" class="segmented-tab" data-safety-profile="power" role="radio" aria-checked="false" data-i18n="Power (Lazy)">Power (Lazy)</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="section-block" id="oauth-access-block">
             <div class="section-head">
               <h2 class="section-title" data-i18n="Access & OAuth Passcode">Access &amp; OAuth Passcode</h2>
@@ -2249,6 +2279,17 @@
                 <div class="field-inline">
                   <input type="password" class="field-input is-mono" id="admin-pass" data-dynamic-placeholder="true" placeholder="Set a secure password for OAuth approvals" autocomplete="off" />
                   <button type="button" class="btn btn-sm" id="toggle-pass-btn" data-i18n="Show">Show</button>
+                </div>
+              </div>
+              <div class="pref-row">
+                <div>
+                  <div class="pref-label" data-i18n="One-Time Pairing Code">One-Time Pairing Code</div>
+                  <div class="pref-hint" id="pairing-code-hint" data-i18n="2-minute single-use code (XXXX-XXXX) accepted on the OAuth consent page instead of your Admin Password.">2-minute single-use code (XXXX-XXXX) accepted on the OAuth consent page instead of your Admin Password.</div>
+                </div>
+                <div class="field-inline" style="gap:8px; justify-content:flex-end;">
+                  <code class="pill-tag is-mono" id="pairing-code-display" style="display:none; font-size:13px; letter-spacing:0.08em;"></code>
+                  <button type="button" class="btn btn-sm" id="copy-pairing-code-btn" style="display:none;" data-i18n="Copy">Copy</button>
+                  <button type="button" class="btn btn-sm" id="generate-pairing-code-btn" data-i18n="Generate Code">Generate Code</button>
                 </div>
               </div>
               <div class="pref-row">
@@ -2274,7 +2315,7 @@
                 <div class="pref-label" data-i18n="Static OAuth Client (Optional)">Static OAuth Client (Optional)</div>
                 <div class="pref-hint" data-i18n="Leave blank to use automatic OAuth 2.1 DCR + PKCE + CIMD (recommended).">Leave blank to use automatic OAuth 2.1 DCR + PKCE + CIMD (recommended).</div>
               </div>
-              <span class="pill-tag" id="oauth-mode-pill" data-i18n="Auto: DCR + PKCE">Auto: DCR + PKCE</span>
+              <span class="pill-tag" id="oauth-mode-pill" data-i18n="Auto: CIMD + DCR + PKCE">Auto: CIMD + DCR + PKCE</span>
             </button>
             <div class="disclosure-body" id="oauth-client-disclosure-body" style="padding:0;">
               <div class="pref-row">
@@ -2432,8 +2473,39 @@
               </button>
               <div class="disclosure-body" id="local-sandbox-disclosure-body" style="padding:0; gap:0;">
                 <div class="pref-row">
+                  <div>
+                    <div class="pref-label" data-i18n="Lazy Mode (All Shell & Paths)">Lazy Mode (All Shell &amp; Paths)</div>
+                    <div class="pref-hint" data-i18n="One-click preset: switches Safety Profile to Power (Lazy) so every shell command and local path works without folder rules.">One-click preset: switches Safety Profile to Power (Lazy) so every shell command and local path works without folder rules.</div>
+                  </div>
+                  <div style="display:flex; justify-content:flex-end;">
+                    <button type="button" class="btn btn-sm" id="lazy-mode-preset-btn" data-i18n="Enable Lazy Mode">Enable Lazy Mode</button>
+                  </div>
+                </div>
+                <div class="pref-row">
                   <div class="pref-label" data-i18n="Filesystem Root">Filesystem Root</div>
-                  <input type="text" class="field-input is-mono" id="fs-root" data-dynamic-placeholder="true" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
+                  <div class="field-inline">
+                    <input type="text" class="field-input is-mono" id="fs-root" data-dynamic-placeholder="true" placeholder="e.g. ~/ or /Users/yourname/Projects" spellcheck="false" />
+                    <button type="button" class="btn btn-sm" id="pick-fs-root-btn" data-i18n="Browse">Browse</button>
+                  </div>
+                </div>
+                <div class="pref-row" style="grid-template-columns: 1fr; gap: 8px;">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+                    <div>
+                      <div class="pref-label" data-i18n="Extra Mounted Folders (Optional)">Extra Mounted Folders (Optional)</div>
+                      <div class="pref-hint" data-i18n="Mount extra directories with optional @alias and Read-Only flag. Leave empty if you only need Filesystem Root or Lazy Mode.">Mount extra directories with optional @alias and Read-Only flag. Leave empty if you only need Filesystem Root or Lazy Mode.</div>
+                    </div>
+                    <button type="button" class="btn btn-sm" id="add-mounted-folder-btn" data-i18n="+ Add Folder">+ Add Folder</button>
+                  </div>
+                  <div id="mounted-folders-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+                </div>
+                <div class="pref-row">
+                  <div>
+                    <div class="pref-label" data-i18n="Protect Sensitive Paths">Protect Sensitive Paths</div>
+                    <div class="pref-hint" data-i18n="Optional guard blocking .ssh, .aws, .gnupg, .env, and Aura config in Standard/Read-Only modes (bypassed in Power Lazy mode).">Optional guard blocking .ssh, .aws, .gnupg, .env, and Aura config in Standard/Read-Only modes (bypassed in Power Lazy mode).</div>
+                  </div>
+                  <div style="display:flex; justify-content:flex-end;">
+                    <button type="button" class="switch-btn" id="protect-sensitive-toggle" role="switch" aria-checked="false" aria-label="Protect Sensitive Paths"></button>
+                  </div>
                 </div>
                 <div class="pref-row">
                   <div>
@@ -2642,6 +2714,8 @@
               <button type="button" class="segmented-tab is-active" id="log-subtab-mcp" data-stream="mcp" role="tab" aria-selected="true" data-i18n="MCP Requests">MCP Requests</button>
               <button type="button" class="segmented-tab" id="log-subtab-tunnel" data-stream="tunnel" role="tab" aria-selected="false" data-i18n="Tunnel">Tunnel</button>
               <button type="button" class="segmented-tab" id="log-subtab-runtime" data-stream="runtime" role="tab" aria-selected="false" data-i18n="App Runtime">App Runtime</button>
+              <button type="button" class="segmented-tab" id="log-subtab-checkpoints" data-stream="checkpoints" role="tab" aria-selected="false" data-i18n="Checkpoints">Checkpoints</button>
+              <button type="button" class="segmented-tab" id="log-subtab-doctor" data-stream="doctor" role="tab" aria-selected="false" data-i18n="Doctor">Doctor</button>
             </div>
             <input type="search" class="field-input is-mono" id="log-search-input" placeholder="Filter tool, path, status, script..." autocomplete="off" spellcheck="false" />
             <button type="button" class="btn btn-sm" id="export-safe-log-btn" data-i18n="Safe Copy">Safe Copy</button>
@@ -2669,6 +2743,8 @@
             <div class="stream-box" id="activity-table-container" role="list"></div>
             <div class="log-console-box" id="tunnel-table-container" role="log" style="display:none;"></div>
             <div class="log-console-box" id="runtime-table-container" role="log" style="display:none;"></div>
+            <div class="log-console-box" id="checkpoints-container" style="display:none; padding:12px;"></div>
+            <div class="log-console-box" id="doctor-container" style="display:none; padding:12px;"></div>
 
             <div class="diag-resizer is-hidden" id="diag-resizer" role="separator" aria-orientation="horizontal" title="Drag to resize inspector (double-click to reset)"></div>
             <div class="inspector-box is-hidden" id="diag-inspector">

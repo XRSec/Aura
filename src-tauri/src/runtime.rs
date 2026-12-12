@@ -1,4 +1,10 @@
-use crate::{config, config_tree, pi::PiBridge, platform, security, skills};
+use crate::{
+    cimd, config, config_tree,
+    pi::PiBridge,
+    platform,
+    safety::{SafetyControl, SecurityProfile},
+    security, skills,
+};
 use axum::{
     extract::{Form, Json, Query, State},
     http::{
@@ -17,7 +23,7 @@ use base64::{
 use rmcp::{
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo, Tool,
+        CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig, Tool,
         ToolAnnotations,
     },
     schemars, tool, tool_handler, tool_router,
@@ -200,6 +206,8 @@ fn valid_redirect_uri(value: &str) -> bool {
             if host == "chatgpt.com" {
                 let canonical = parsed.as_str();
                 canonical == CHATGPT_CALLBACK || parsed.path().starts_with("/connector/oauth/")
+            } else if host == "claude.ai" || host == "claude.com" {
+                parsed.path() == "/api/mcp/auth_callback" || parsed.path().starts_with("/api/mcp/")
             } else if GEMINI_REDIRECT_HOSTS.contains(&host.as_str()) {
                 parsed.path().starts_with('/')
             } else if host == VERTEX_REDIRECT_HOST {
@@ -208,6 +216,29 @@ fn valid_redirect_uri(value: &str) -> bool {
             } else {
                 false
             }
+        }
+        "http" => matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"),
+        _ => false,
+    }
+}
+
+fn valid_cimd_redirect_uri(value: &str) -> bool {
+    let Ok(parsed) = Url::parse(value.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|host| host.to_ascii_lowercase()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => {
+            host.parse::<std::net::IpAddr>()
+                .map(cimd::is_public_ip)
+                .unwrap_or(true)
+                && host != "localhost"
+                && !host.ends_with(".localhost")
         }
         "http" => matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"),
         _ => false,
@@ -367,6 +398,8 @@ fn prune_expired_auth_data(data: &mut AuthData, now: u64) -> bool {
     let codes_before = data.codes.len();
     data.codes.retain(|_, code| code.expires_at > now);
 
+    data.pairing_codes.retain(|_, expiry| *expiry > now);
+
     let tokens_before = data.tokens.len();
     data.tokens
         .retain(|_, record| record.expires_at.is_none_or(|expiry| expiry > now));
@@ -412,6 +445,7 @@ struct AuthData {
     tokens: HashMap<String, TokenRecord>,
     clients: HashMap<String, ClientRecord>,
     codes: HashMap<String, AuthCode>,
+    pairing_codes: HashMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -431,6 +465,7 @@ impl AuthStore {
             tokens: persisted.tokens.into_iter().collect(),
             clients: persisted.clients.into_iter().collect(),
             codes: HashMap::new(),
+            pairing_codes: HashMap::new(),
         };
         let pruned = prune_expired_auth_data(&mut auth_data, now_ms());
         if existed && pruned {
@@ -619,6 +654,31 @@ impl AuthStore {
         }
         deleted.0
     }
+
+    pub async fn create_pairing_code(&self) -> (String, u64) {
+        let code = cimd::generate_one_time_pairing_code();
+        let hash = cimd::hash_pairing_code(&code);
+        let now = now_ms();
+        let expires_at = now + cimd::PAIRING_CODE_TTL_MS;
+        let mut data = self.data.write().await;
+        data.pairing_codes.retain(|_, expiry| *expiry > now);
+        data.pairing_codes.insert(hash, expires_at);
+        (code, expires_at)
+    }
+
+    pub async fn consume_pairing_code(&self, candidate: &str) -> bool {
+        let normalized = cimd::normalize_pairing_code(candidate);
+        if normalized.len() != 8 {
+            return false;
+        }
+        let hash = cimd::hash_pairing_code(&normalized);
+        let now = now_ms();
+        let mut data = self.data.write().await;
+        data.pairing_codes.retain(|_, expiry| *expiry > now);
+        data.pairing_codes
+            .remove(&hash)
+            .is_some_and(|expiry| expiry > now)
+    }
 }
 
 #[derive(Clone)]
@@ -629,6 +689,9 @@ struct WebState {
     admin_secret_marker: Option<String>,
     oauth_client_id: Option<String>,
     oauth_client_secret_marker: Option<String>,
+    safety: Arc<SafetyControl>,
+    cimd_cache: Arc<cimd::CimdCache>,
+    cimd_allowed_hosts: Vec<String>,
 }
 
 impl WebState {
@@ -679,7 +742,7 @@ fn authorization_metadata(state: &WebState) -> Value {
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": ["mcp"],
         "authorization_response_iss_parameter_supported": true,
-        "client_id_metadata_document_supported": false
+        "client_id_metadata_document_supported": true
     })
 }
 
@@ -738,6 +801,17 @@ async fn register_client(State(state): State<Arc<WebState>>, Json(body): Json<Va
             Json(json!({"error":"invalid_redirect_uri"})),
         )
             .into_response();
+    }
+    if let Some(app_type) = body.get("application_type") {
+        if !app_type.is_null()
+            && !matches!(app_type.as_str(), Some("native" | "web"))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_client_metadata"})),
+            )
+                .into_response();
+        }
     }
     let auth_method = match body.get("token_endpoint_auth_method") {
         None | Some(Value::Null) => "none",
@@ -807,12 +881,40 @@ async fn register_client(State(state): State<Arc<WebState>>, Json(body): Json<Va
     (StatusCode::CREATED, Json(payload)).into_response()
 }
 
-fn auth_html(values: &HashMap<String, String>, error: &str) -> String {
+struct ResolvedAuthClient {
+    display_name: String,
+    host_domain: Option<String>,
+    is_cimd: bool,
+}
+
+fn auth_html(
+    values: &HashMap<String, String>,
+    resolved_client: Option<&ResolvedAuthClient>,
+    error: &str,
+) -> String {
     let client_id = values
         .get("client_id")
         .map(String::as_str)
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("MCP Client");
+    let display_name = resolved_client
+        .map(|c| c.display_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(client_id);
+    let host_badge = resolved_client
+        .and_then(|c| c.host_domain.as_deref())
+        .map(|host| {
+            let kind = if resolved_client.is_some_and(|c| c.is_cimd) {
+                "CIMD Host"
+            } else {
+                "Client Host"
+            };
+            format!(
+                "<div class=\"meta-row\"><span class=\"meta-label\">{kind}</span><code class=\"meta-val\">{}</code></div>",
+                safe_text(host)
+            )
+        })
+        .unwrap_or_default();
     let redirect_uri = values
         .get("redirect_uri")
         .map(String::as_str)
@@ -833,7 +935,9 @@ fn auth_html(values: &HashMap<String, String>, error: &str) -> String {
         format!("<div class=\"error\">{}</div>", safe_text(error))
     };
     format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Aura</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0d0d0f;color:#f4f4f5;min-height:100vh;display:grid;place-items:center;margin:0}}main{{width:min(390px,calc(100% - 40px));background:#18181bcc;border:1px solid #ffffff14;border-radius:12px;padding:28px}}h1{{font-size:19px}}p,label{{color:#a1a1aa;font-size:13px}}input{{box-sizing:border-box;width:100%;height:42px;background:#ffffff0a;border:1px solid #ffffff18;border-radius:9px;color:#fff;padding:0 12px;margin:8px 0 18px}}button{{width:100%;height:42px;border:0;border-radius:9px;background:#339cff;color:#fff;font-weight:600}}.error{{color:#fca5a5;background:#ef44441f;border:1px solid #ef444447;padding:10px;border-radius:8px;margin:12px 0}}</style></head><body><main><h1>Authorize Aura</h1><p>Client <strong>{client}</strong> is requesting access to Aura tools on this computer.</p>{error}<form method="post"><input type="hidden" name="client_id" value="{client}"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="S256"><input type="hidden" name="response_type" value="code">{state_input}<label>Admin Password</label><input name="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Approve Access</button></form></main></body></html>"#,
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Aura</title><style>body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0d0d0f;color:#f4f4f5;min-height:100vh;display:grid;place-items:center;margin:0}}main{{width:min(440px,calc(100% - 40px));background:#18181bcc;border:1px solid #ffffff14;border-radius:12px;padding:28px}}h1{{font-size:19px;margin:0 0 10px}}p,label{{color:#a1a1aa;font-size:13px}}.verify-box{{background:#ffffff07;border:1px solid #ffffff14;border-radius:9px;padding:10px 12px;margin:14px 0 18px;display:flex;flex-direction:column;gap:8px}}.meta-row{{display:flex;flex-direction:column;gap:3px}}.meta-label{{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:#71717a}}.meta-val{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#e4e4e7;word-break:break-all;background:#00000033;padding:4px 7px;border-radius:5px}}input{{box-sizing:border-box;width:100%;height:42px;background:#ffffff0a;border:1px solid #ffffff18;border-radius:9px;color:#fff;padding:0 12px;margin:8px 0 18px}}button{{width:100%;height:42px;border:0;border-radius:9px;background:#339cff;color:#fff;font-weight:600;cursor:pointer}}.error{{color:#fca5a5;background:#ef44441f;border:1px solid #ef444447;padding:10px;border-radius:8px;margin:12px 0}}</style></head><body><main><h1>Authorize Aura</h1><p>Client <strong>{display_name}</strong> is requesting access to Aura tools on this computer. Verify the callback destination below before approving.</p><div class="verify-box">{host_badge}<div class="meta-row"><span class="meta-label">Client ID</span><code class="meta-val">{client}</code></div><div class="meta-row"><span class="meta-label">Redirect URI</span><code class="meta-val">{redirect}</code></div></div>{error}<form method="post"><input type="hidden" name="client_id" value="{client}"><input type="hidden" name="redirect_uri" value="{redirect}"><input type="hidden" name="code_challenge" value="{challenge}"><input type="hidden" name="code_challenge_method" value="S256"><input type="hidden" name="response_type" value="code">{state_input}<label>Admin Password or One-Time Pairing Code (XXXX-XXXX)</label><input name="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Approve Access</button></form></main></body></html>"#,
+        display_name = safe_text(display_name),
+        host_badge = host_badge,
         client = safe_text(client_id),
         redirect = safe_text(redirect_uri),
         challenge = safe_text(challenge),
@@ -842,7 +946,10 @@ fn auth_html(values: &HashMap<String, String>, error: &str) -> String {
     )
 }
 
-async fn valid_auth_request(state: &WebState, values: &HashMap<String, String>) -> bool {
+async fn resolve_auth_request(
+    state: &WebState,
+    values: &HashMap<String, String>,
+) -> Option<ResolvedAuthClient> {
     let redirect = values
         .get("redirect_uri")
         .map(String::as_str)
@@ -851,7 +958,20 @@ async fn valid_auth_request(state: &WebState, values: &HashMap<String, String>) 
         .get("code_challenge")
         .map(String::as_str)
         .unwrap_or_default();
-    if !(valid_redirect_uri(redirect)
+    let client_id = values
+        .get("client_id")
+        .map(String::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if client_id.is_empty() {
+        return None;
+    }
+    let redirect_ok = if cimd::is_cimd_client_id(client_id) {
+        valid_cimd_redirect_uri(redirect)
+    } else {
+        valid_redirect_uri(redirect)
+    };
+    if !(redirect_ok
         && !challenge.is_empty()
         && values
             .get("code_challenge_method")
@@ -864,65 +984,109 @@ async fn valid_auth_request(state: &WebState, values: &HashMap<String, String>) 
             .unwrap_or("code")
             == "code")
     {
-        return false;
-    }
-
-    let client_id = values
-        .get("client_id")
-        .map(String::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if client_id.is_empty() {
-        return false;
+        return None;
     }
 
     if state.oauth_client_id.as_deref() == Some(client_id) {
-        return true;
+        return Some(ResolvedAuthClient {
+            display_name: client_id.to_string(),
+            host_domain: Url::parse(redirect)
+                .ok()
+                .and_then(|u| u.host_str().map(ToOwned::to_owned)),
+            is_cimd: false,
+        });
+    }
+
+    if cimd::is_cimd_client_id(client_id) {
+        if state.oauth_client_id.is_some() {
+            return None;
+        }
+        let metadata = cimd::resolve_cimd_metadata(
+            &state.cimd_cache,
+            client_id,
+            &state.cimd_allowed_hosts,
+            valid_cimd_redirect_uri,
+        )
+        .await
+        .ok()?;
+        if !metadata.redirect_uris.iter().any(|uri| uri == redirect) {
+            return None;
+        }
+        let host_domain = Url::parse(&metadata.client_id)
+            .ok()
+            .and_then(|u| u.host_str().map(ToOwned::to_owned));
+        return Some(ResolvedAuthClient {
+            display_name: metadata.client_name,
+            host_domain,
+            is_cimd: true,
+        });
     }
 
     let data = state.auth.data.read().await;
     if let Some(client) = data.clients.get(client_id) {
-        return client.redirect_uris.iter().any(|uri| uri == redirect);
+        if client.redirect_uris.iter().any(|uri| uri == redirect) {
+            return Some(ResolvedAuthClient {
+                display_name: client.client_name.clone(),
+                host_domain: Url::parse(redirect)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToOwned::to_owned)),
+                is_cimd: false,
+            });
+        }
+        return None;
     }
 
-    state.oauth_client_id.is_none()
+    if state.oauth_client_id.is_none() {
+        return Some(ResolvedAuthClient {
+            display_name: client_id.to_string(),
+            host_domain: Url::parse(redirect)
+                .ok()
+                .and_then(|u| u.host_str().map(ToOwned::to_owned)),
+            is_cimd: false,
+        });
+    }
+
+    None
 }
 
 async fn authorize_get(
     State(state): State<Arc<WebState>>,
     Query(values): Query<HashMap<String, String>>,
 ) -> Response {
-    if !valid_auth_request(&state, &values).await {
+    let Some(resolved) = resolve_auth_request(&state, &values).await else {
         return (
             StatusCode::BAD_REQUEST,
             "Invalid OAuth request. Reconnect from your MCP Client.",
         )
             .into_response();
-    }
-    Html(auth_html(&values, "")).into_response()
+    };
+    Html(auth_html(&values, Some(&resolved), "")).into_response()
 }
 
 async fn authorize_post(
     State(state): State<Arc<WebState>>,
     Form(values): Form<HashMap<String, String>>,
 ) -> Response {
-    if !valid_auth_request(&state, &values).await {
+    let Some(resolved) = resolve_auth_request(&state, &values).await else {
         return (
             StatusCode::BAD_REQUEST,
             "Invalid OAuth request. Reconnect from your MCP Client.",
         )
             .into_response();
-    }
+    };
     let password = values
         .get("password")
         .map(String::as_str)
         .unwrap_or_default();
-    if !verify_admin_secret(state.admin_secret_marker.as_deref(), password) {
+    let authorized = verify_admin_secret(state.admin_secret_marker.as_deref(), password)
+        || state.auth.consume_pairing_code(password).await;
+    if !authorized {
         return (
             StatusCode::UNAUTHORIZED,
             Html(auth_html(
                 &values,
-                "Incorrect Admin Password. Please try again.",
+                Some(&resolved),
+                "Incorrect Admin Password or Pairing Code. Please try again.",
             )),
         )
             .into_response();
@@ -1137,6 +1301,19 @@ async fn authenticate_client(state: &WebState, auth: &ParsedClientAuth) -> bool 
     if state.oauth_client_id.is_some() {
         return false;
     }
+    if cimd::is_cimd_client_id(&auth.client_id) {
+        if auth.method != ClientAuthMethod::None || auth.client_secret.is_some() {
+            return false;
+        }
+        return cimd::resolve_cimd_metadata(
+            &state.cimd_cache,
+            &auth.client_id,
+            &state.cimd_allowed_hosts,
+            valid_cimd_redirect_uri,
+        )
+        .await
+        .is_ok();
+    }
     auth.method == ClientAuthMethod::None && auth.client_secret.is_none()
 }
 
@@ -1286,6 +1463,16 @@ async fn authorize_mcp(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    if state.safety.is_kill_switch_engaged() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "service_unavailable",
+                "error_description": "Aura emergency Kill Switch is engaged."
+            })),
+        )
+            .into_response();
+    }
     if state.mode == "openai" {
         return next.run(request).await;
     }
@@ -1416,14 +1603,6 @@ fn default_skill_file() -> String {
     "SKILL.md".into()
 }
 
-fn resolve_safe_path(fs_root: &str, target: &str) -> Result<PathBuf, String> {
-    security::resolve_existing_path(&platform::expand_home(fs_root), Path::new(target))
-}
-
-fn resolve_safe_write_path(fs_root: &str, target: &str) -> Result<PathBuf, String> {
-    security::resolve_write_path(&platform::expand_home(fs_root), Path::new(target))
-}
-
 fn bounded_log_text(value: &str) -> String {
     const LIMIT: usize = 5000;
     if value.len() <= LIMIT {
@@ -1447,6 +1626,7 @@ struct AuraMcpServer {
     live_config: Arc<std::sync::RwLock<Value>>,
     live_pi: Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
     runtime: Option<RuntimeControl>,
+    safety: Arc<SafetyControl>,
 }
 
 impl std::fmt::Debug for AuraMcpServer {
@@ -1456,6 +1636,37 @@ impl std::fmt::Debug for AuraMcpServer {
             .field("pi_enabled", &self.current_pi().is_some())
             .finish()
     }
+}
+
+#[cfg(unix)]
+fn terminate_process_group(pid: Option<u32>) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) {
+        // Send SIGKILL to the entire process group (-pgid) so child subshells cannot outlive Aura.
+        unsafe {
+            let _ = kill(-pid, 9);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(_pid: Option<u32>) {}
+
+fn strip_invisible_control_chars(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
 }
 
 fn sanitize_schema_value(value: &mut Value) {
@@ -1470,6 +1681,12 @@ fn sanitize_schema_value(value: &mut Value) {
                 Some("uint32" | "uint64")
             ) {
                 map.remove("format");
+            }
+            if let Some(Value::String(desc)) = map.get_mut("description") {
+                let cleaned = strip_invisible_control_chars(desc);
+                if cleaned.len() != desc.len() {
+                    *desc = cleaned;
+                }
             }
             for union_key in ["anyOf", "oneOf"] {
                 if let Some(Value::Array(variants)) = map.get_mut(union_key) {
@@ -1690,23 +1907,49 @@ impl AuraMcpServer {
         live_pi: Arc<std::sync::RwLock<Option<Arc<PiBridge>>>>,
         runtime: RuntimeControl,
     ) -> Self {
+        let safety = runtime.safety.clone();
         Self {
             app,
             tool_router: Self::build_tool_router(),
             live_config,
             live_pi,
             runtime: Some(runtime),
+            safety,
         }
     }
 
     #[cfg(test)]
     fn new(app: Option<tauri::AppHandle>, config: Value, pi: Option<Arc<PiBridge>>) -> Self {
+        let profile = SecurityProfile::parse(
+            config
+                .get("securityProfile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard"),
+        );
         Self {
             app,
             tool_router: Self::build_tool_router(),
             live_config: Arc::new(std::sync::RwLock::new(config)),
             live_pi: Arc::new(std::sync::RwLock::new(pi)),
             runtime: None,
+            safety: Arc::new(SafetyControl::new(profile)),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_safety(
+        app: Option<tauri::AppHandle>,
+        config: Value,
+        pi: Option<Arc<PiBridge>>,
+        safety: Arc<SafetyControl>,
+    ) -> Self {
+        Self {
+            app,
+            tool_router: Self::build_tool_router(),
+            live_config: Arc::new(std::sync::RwLock::new(config)),
+            live_pi: Arc::new(std::sync::RwLock::new(pi)),
+            runtime: None,
+            safety,
         }
     }
 
@@ -1716,6 +1959,11 @@ impl AuraMcpServer {
             .and_then(Value::as_str)
             .unwrap_or("~/")
             .to_string()
+    }
+
+    fn fs_scope(&self) -> security::FsScope {
+        let cfg = self.current_config();
+        security::FsScope::from_config(&cfg, self.safety.is_unrestricted_power())
     }
 
     fn environment_path(&self) -> Option<String> {
@@ -1836,12 +2084,13 @@ impl AuraMcpServer {
         _bridge: &PiBridge,
         pi_tool: &crate::pi::PiTool,
     ) -> Tool {
-        let mut description = if pi_tool.description.is_empty() {
+        let raw_desc = strip_invisible_control_chars(&pi_tool.description);
+        let mut description = if raw_desc.is_empty() {
             "Pi tool.".to_string()
         } else if pi_tool.uses_pi_default_model {
-            format!("{}\n\nNote: May invoke the Pi default model.", pi_tool.description)
+            format!("{raw_desc}\n\nNote: May invoke the Pi default model.")
         } else {
-            pi_tool.description.clone()
+            raw_desc
         };
         if pi_tool.name == "codemode" {
             if let Some(instructions) = config
@@ -1890,7 +2139,29 @@ impl AuraMcpServer {
             return CallToolResult::error(vec![ContentBlock::text(error)]);
         };
 
-        match bridge.execute_cancellable(name, args, cancel).await {
+        let safety_token = self.safety.active_cancel_token();
+        let combined_cancel = CancellationToken::new();
+        let merged_guard = combined_cancel.clone();
+        let req_cancel = cancel.cloned();
+        let watcher = tokio::spawn(async move {
+            tokio::select! {
+                _ = safety_token.cancelled() => { merged_guard.cancel(); }
+                _ = async {
+                    if let Some(tok) = req_cancel {
+                        tok.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => { merged_guard.cancel(); }
+                _ = merged_guard.cancelled() => {}
+            }
+        });
+        let exec_result = bridge
+            .execute_cancellable(name, args, Some(&combined_cancel))
+            .await;
+        combined_cancel.cancel();
+        watcher.abort();
+        match exec_result {
             Ok(result) => {
                 let is_error = result
                     .get("isError")
@@ -1961,8 +2232,8 @@ impl AuraMcpServer {
     )]
     async fn read_file(&self, Parameters(request): Parameters<ReadFileRequest>) -> CallToolResult {
         let started = std::time::Instant::now();
-        let fs_root = self.fs_root();
-        let result = resolve_safe_path(&fs_root, &request.path)
+        let scope = self.fs_scope();
+        let result = security::resolve_scoped_read_path(&scope, Path::new(&request.path))
             .and_then(|path| fs::read_to_string(path).map_err(|error| error.to_string()));
         let duration = started.elapsed().as_millis() as u64;
         match result {
@@ -2011,13 +2282,19 @@ impl AuraMcpServer {
             "bytes": request.content.len()
         });
         let result = (|| -> Result<String, String> {
-            let fs_root = self.fs_root();
-            let path = resolve_safe_write_path(&fs_root, &request.path)?;
+            let scope = self.fs_scope();
+            let path = security::resolve_scoped_write_path(&scope, Path::new(&request.path))?;
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                security::resolve_existing_path(&platform::expand_home(&fs_root), parent)?;
+                if !scope.unrestricted {
+                    security::resolve_scoped_read_path(&scope, parent)?;
+                }
             }
-            fs::write(&path, request.content.as_bytes()).map_err(|error| error.to_string())?;
+            if path.is_file() {
+                let _ = crate::checkpoint::capture_before_edit("write_file", &path);
+            }
+            platform::atomic_write_bytes(&path, request.content.as_bytes())
+                .map_err(|error| error.to_string())?;
             Ok(format!("Successfully wrote to {}", request.path))
         })();
         let duration = started.elapsed().as_millis() as u64;
@@ -2064,10 +2341,13 @@ impl AuraMcpServer {
         let started = std::time::Instant::now();
         let command = request.command.trim().to_string();
         let cfg = self.current_config();
-        let policy = cfg
+        let configured_policy = cfg
             .get("shellPolicy")
             .and_then(Value::as_str)
-            .unwrap_or("unrestricted")
+            .unwrap_or("unrestricted");
+        let policy = self
+            .safety
+            .effective_shell_policy(configured_policy)
             .to_string();
         let params = serde_json::json!({"command": command, "policy": policy});
         let allowlist = cfg
@@ -2127,6 +2407,10 @@ impl AuraMcpServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            process.process_group(0);
+        }
 
         let mut child = match process.spawn() {
             Ok(child) => child,
@@ -2144,6 +2428,7 @@ impl AuraMcpServer {
             }
         };
 
+        let child_pid = child.id();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let execution = async {
@@ -2164,16 +2449,14 @@ impl AuraMcpServer {
             )
         };
 
+        let safety_cancel = self.safety.active_cancel_token();
         let ((stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), status_result) =
-            match tokio::time::timeout(SHELL_TIMEOUT, execution).await {
-                Ok(result) => result,
-                Err(_) => {
+            tokio::select! {
+                _ = safety_cancel.cancelled() => {
+                    terminate_process_group(child_pid);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    let error = format!(
-                        "Shell command timed out after {} seconds.",
-                        SHELL_TIMEOUT.as_secs()
-                    );
+                    let error = "Shell command aborted because Aura emergency Kill Switch was engaged.".to_string();
                     self.log_execution(
                         "execute_shell",
                         params,
@@ -2185,6 +2468,29 @@ impl AuraMcpServer {
                     return CallToolResult::error(vec![ContentBlock::text(format!(
                         "Error: {error}"
                     ))]);
+                }
+                timed = tokio::time::timeout(SHELL_TIMEOUT, execution) => match timed {
+                    Ok(result) => result,
+                    Err(_) => {
+                        terminate_process_group(child_pid);
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        let error = format!(
+                            "Shell command timed out after {} seconds.",
+                            SHELL_TIMEOUT.as_secs()
+                        );
+                        self.log_execution(
+                            "execute_shell",
+                            params,
+                            "Error",
+                            None,
+                            Some(error.clone()),
+                            started.elapsed().as_millis() as u64,
+                        );
+                        return CallToolResult::error(vec![ContentBlock::text(format!(
+                            "Error: {error}"
+                        ))]);
+                    }
                 }
             };
 
@@ -2642,20 +2948,32 @@ async fn run_aura_config_with_logging_prep(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             let pi_snapshot = pi_snapshot_from(&effective, pi.as_deref());
-            let (running, config_path, oauth_summary) = match runtime {
+            let (running, kill_switch, security_profile, config_path, oauth_summary) = match runtime {
                 Some(ctrl) => (
                     ctrl.is_running().await,
+                    ctrl.safety.is_kill_switch_engaged(),
+                    ctrl.safety.profile().as_str(),
                     ctrl.config_path(),
                     ctrl.oauth_summary().await,
                 ),
                 None => (
                     false,
+                    false,
+                    SecurityProfile::parse(
+                        effective
+                            .get("securityProfile")
+                            .and_then(Value::as_str)
+                            .unwrap_or("standard"),
+                    )
+                    .as_str(),
                     config::config_path(),
                     json!({"activeTokenCount": 0, "sessions": []}),
                 ),
             };
             let ctx = config_tree::RuntimeContext {
                 running,
+                kill_switch,
+                security_profile,
                 config_path: &config_path,
                 effective_config: &effective,
                 pi: &pi_snapshot,
@@ -2674,20 +2992,32 @@ async fn run_aura_config_with_logging_prep(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             let pi_snapshot = pi_snapshot_from(&effective, pi.as_deref());
-            let (running, config_path, oauth_summary) = match runtime {
+            let (running, kill_switch, security_profile, config_path, oauth_summary) = match runtime {
                 Some(ctrl) => (
                     ctrl.is_running().await,
+                    ctrl.safety.is_kill_switch_engaged(),
+                    ctrl.safety.profile().as_str(),
                     ctrl.config_path(),
                     ctrl.oauth_summary().await,
                 ),
                 None => (
                     false,
+                    false,
+                    SecurityProfile::parse(
+                        effective
+                            .get("securityProfile")
+                            .and_then(Value::as_str)
+                            .unwrap_or("standard"),
+                    )
+                    .as_str(),
                     config::config_path(),
                     json!({"activeTokenCount": 0, "sessions": []}),
                 ),
             };
             let ctx = config_tree::RuntimeContext {
                 running,
+                kill_switch,
+                security_profile,
                 config_path: &config_path,
                 effective_config: &effective,
                 pi: &pi_snapshot,
@@ -2781,6 +3111,21 @@ impl ServerHandler for AuraMcpServer {
 
         crate::http_logger::scope_mcp_log_collector(collector, async move {
             let name = request.name.to_string();
+            let raw_args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if let Err(reason) = self.safety.check_tool_call(&name, &raw_args) {
+                self.log_execution(
+                    &name,
+                    raw_args,
+                    "Error",
+                    None,
+                    Some(reason.clone()),
+                    0,
+                );
+                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {reason}"
+                ))])
+                .into());
+            }
             if self.tool_router.has_route(&name) {
                 let before_cfg = self.current_config();
                 let before_pi = self.current_pi();
@@ -2938,6 +3283,7 @@ impl ServerHandler for AuraMcpServer {
                 );
             }
         }
+        tools.retain(|tool| self.safety.is_tool_visible_in_list(tool.name.as_ref()));
         tools.sort_by(|a, b| {
             (a.name != "codemode")
                 .cmp(&(b.name != "codemode"))
@@ -2975,7 +3321,7 @@ impl ServerHandler for AuraMcpServer {
             meta: None,
             next_cursor: None,
             ttl_ms: supports_cache_hints.then_some(0),
-            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Private),
         })
     }
 
@@ -3001,7 +3347,20 @@ impl ServerHandler for AuraMcpServer {
             .map(|tool| self.pi_tool_definition(&cfg, &pi, &tool))
     }
 
-    fn get_info(&self) -> ServerInfo {
+    async fn discover(
+        &self,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::DiscoverResult, rmcp::ErrorData> {
+        let mut result = rmcp::model::DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        );
+        result.ttl_ms = 0;
+        result.cache_scope = rmcp::model::CacheScope::Private;
+        Ok(result)
+    }
+
+    fn get_info(&self) -> ServerConfig {
         let cfg = self.current_config();
         let pi = self.current_pi();
         let mut instructions = cfg
@@ -3016,7 +3375,7 @@ impl ServerHandler for AuraMcpServer {
                 instructions = format!("{}\n\n{appendix}", instructions.trim_end());
             }
         }
-        ServerInfo::new(
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
@@ -3167,6 +3526,8 @@ pub(crate) struct RuntimeControl {
     debug_mode: Arc<AtomicBool>,
     config_path: Arc<PathBuf>,
     auth: Arc<AuthStore>,
+    safety: Arc<SafetyControl>,
+    cimd_cache: Arc<cimd::CimdCache>,
     app_handle: Arc<std::sync::RwLock<Option<AppHandle>>>,
     #[cfg(test)]
     restart_hook: Option<RestartHook>,
@@ -3403,10 +3764,17 @@ fn build_mcp_router(
 
 impl RuntimeControl {
     fn new(config_path: PathBuf, auth: Arc<AuthStore>) -> Self {
-        let initial_debug = config::load_from(&config_path)
+        let initial_cfg = config::load_from(&config_path);
+        let initial_debug = initial_cfg
             .get("debugMode")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let initial_profile = SecurityProfile::parse(
+            initial_cfg
+                .get("securityProfile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard"),
+        );
         Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
                 running: false,
@@ -3424,6 +3792,8 @@ impl RuntimeControl {
             debug_mode: Arc::new(AtomicBool::new(initial_debug)),
             config_path: Arc::new(config_path),
             auth,
+            safety: Arc::new(SafetyControl::new(initial_profile)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(test)]
             restart_hook: None,
@@ -3462,12 +3832,20 @@ impl RuntimeControl {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let initial_debug = live_config
+        let initial_cfg = live_config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let initial_debug = initial_cfg
             .get("debugMode")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let initial_profile = SecurityProfile::parse(
+            initial_cfg
+                .get("securityProfile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard"),
+        );
         Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
                 running,
@@ -3485,6 +3863,8 @@ impl RuntimeControl {
             debug_mode: Arc::new(AtomicBool::new(initial_debug)),
             config_path: Arc::new(config_path),
             auth,
+            safety: Arc::new(SafetyControl::new(initial_profile)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
             app_handle: Arc::new(std::sync::RwLock::new(None)),
             restart_hook,
         }
@@ -3541,10 +3921,22 @@ impl RuntimeControl {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         );
-        let lock = self.inner.lock().await.live_config.clone();
+        if let Some(profile_str) = effective.get("securityProfile").and_then(Value::as_str) {
+            self.safety.set_profile(SecurityProfile::parse(profile_str));
+        }
+        let (lock, pi_lock) = {
+            let guard = self.inner.lock().await;
+            (guard.live_config.clone(), guard.live_pi.clone())
+        };
         if let Some(lock) = lock {
             if let Ok(mut guard) = lock.write() {
                 *guard = effective.clone();
+            }
+        }
+        if let Some(pi_lock) = pi_lock {
+            let pi_opt = pi_lock.read().ok().and_then(|guard| guard.clone());
+            if let Some(pi) = pi_opt {
+                pi.sync_sandbox_config(&effective);
             }
         }
         effective
@@ -3666,7 +4058,13 @@ impl RuntimeControl {
 
         if running && pi_enabled {
             let handler = self.host_tool_handler();
-            match PiBridge::initialize_with_handler(&effective, Some(handler)).await {
+            match PiBridge::initialize_with_handler_and_safety(
+                &effective,
+                Some(handler),
+                self.safety.clone(),
+            )
+            .await
+            {
                 Ok(bridge) => {
                     let bridge = Arc::new(bridge);
                     let outcome = PiReloadOutcome {
@@ -4089,7 +4487,11 @@ impl RuntimeControl {
                     _ = startup_token.cancelled() => {
                         return Err("Aura startup cancelled.".to_string());
                     }
-                    result = PiBridge::initialize_with_handler(&effective, Some(handler)) => {
+                    result = PiBridge::initialize_with_handler_and_safety(
+                        &effective,
+                        Some(handler),
+                        self.safety.clone(),
+                    ) => {
                         result.map_err(|error| format!("Pi bridge initialization failed: {error}"))?
                     }
                 };
@@ -4148,6 +4550,19 @@ impl RuntimeControl {
                     stream_config,
                 );
 
+            let cimd_allowed_hosts = effective
+                .get("cimdAllowedHosts")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             let web_state = Arc::new(WebState {
                 auth: self.auth.clone(),
                 mode: mode.clone(),
@@ -4170,6 +4585,9 @@ impl RuntimeControl {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(ToOwned::to_owned),
+                safety: self.safety.clone(),
+                cimd_cache: self.cimd_cache.clone(),
+                cimd_allowed_hosts,
             });
             let http_logger_state = crate::http_logger::HttpLoggerState {
                 app: Some(app.clone()),
@@ -4362,6 +4780,61 @@ impl RuntimeManager {
 
     pub async fn sync_live_config(&self, raw_config: &Value) {
         let _ = self.control.sync_live_config(raw_config).await;
+    }
+
+    pub fn safety_state(&self) -> Value {
+        self.control.safety.snapshot()
+    }
+
+    pub fn set_kill_switch(&self, app: &AppHandle, engaged: bool) -> Value {
+        let changed = self.control.safety.set_kill_switch(engaged);
+        let snapshot = self.control.safety.snapshot();
+        if changed {
+            emit_runtime(
+                app,
+                if engaged { "warn" } else { "info" },
+                if engaged {
+                    "Emergency Kill Switch ENGAGED: all MCP requests paused (HTTP 503) and active executions aborted."
+                } else {
+                    "Emergency Kill Switch disengaged: MCP traffic resumed."
+                },
+            );
+        }
+        let _ = app.emit("safety-state-changed", snapshot.clone());
+        snapshot
+    }
+
+    pub async fn set_security_profile(
+        &self,
+        app: &AppHandle,
+        profile_raw: &str,
+    ) -> Result<Value, String> {
+        let profile = SecurityProfile::parse(profile_raw);
+        let changed = self.control.safety.set_profile(profile);
+        {
+            let _write_guard = self.control.config_write_lock.lock().await;
+            let current = config::load_from(&self.control.config_path);
+            let updated = config::update(
+                current,
+                &json!({ "securityProfile": profile.as_str() }),
+            );
+            config::write_to(&self.control.config_path, &updated)
+                .map_err(|error| error.to_string())?;
+            let _ = self.control.sync_live_config(&updated).await;
+        }
+        let snapshot = self.control.safety.snapshot();
+        if changed {
+            emit_runtime(
+                app,
+                "info",
+                &format!(
+                    "Safety profile hot-switched to '{}' (no tunnel or OAuth restart required).",
+                    profile.as_str()
+                ),
+            );
+        }
+        let _ = app.emit("safety-state-changed", snapshot.clone());
+        Ok(snapshot)
     }
 
     pub async fn is_running(&self) -> bool {
@@ -5940,6 +6413,9 @@ mod tests {
             admin_secret_marker: Some("test:test-password".into()),
             oauth_client_id: None,
             oauth_client_secret_marker: None,
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
         });
         let router = build_mcp_router(
             mcp_path,
@@ -5975,7 +6451,7 @@ mod tests {
         assert_eq!(status, 200);
         let meta_json: Value = serde_json::from_str(&body).expect("metadata JSON");
         assert_eq!(meta_json["authorization_response_iss_parameter_supported"], true);
-        assert_eq!(meta_json["client_id_metadata_document_supported"], false);
+        assert_eq!(meta_json["client_id_metadata_document_supported"], true);
         assert!(body.contains("authorization_endpoint"));
         assert!(body.contains("t.xrsec.fun"));
 
@@ -6242,6 +6718,9 @@ mod tests {
             admin_secret_marker: Some("test:pw".into()),
             oauth_client_id: None,
             oauth_client_secret_marker: None,
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
         });
         let router = build_mcp_router(
             mcp_path,
@@ -6436,6 +6915,9 @@ mod tests {
             admin_secret_marker: Some("test:pw".into()),
             oauth_client_id: Some(static_id.into()),
             oauth_client_secret_marker: Some(format!("test:{static_secret}")),
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
         });
         let router = build_mcp_router(
             mcp_path,
@@ -6699,6 +7181,9 @@ mod tests {
             admin_secret_marker: Some("test:pw".into()),
             oauth_client_id: None,
             oauth_client_secret_marker: None,
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
         });
         let router = build_mcp_router(
             mcp_path,
@@ -7077,6 +7562,9 @@ export async function createAgentSession(options = {}) {
             admin_secret_marker: Some("test:pw".into()),
             oauth_client_id: None,
             oauth_client_secret_marker: None,
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
         });
         let router = build_mcp_router(
             mcp_path,
@@ -7243,6 +7731,9 @@ export async function createAgentSession(options = {}) {
             admin_secret_marker: Some("test:pw".into()),
             oauth_client_id: None,
             oauth_client_secret_marker: None,
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
         });
         let router = build_mcp_router(
             mcp_path,
@@ -7719,6 +8210,428 @@ ingress:
         let warn_msg = warning.expect("expected hostname-mismatch warning");
         assert!(warn_msg.contains("No matching ingress rule"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_readonly_profile_and_private_cache_scope_e2e() {
+        let dir = env::temp_dir().join(format!("aura-safety-e2e-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        fs::write(dir.join("note.txt"), "hello-aura").expect("write note");
+        let auth_store = Arc::new(AuthStore::load_from(dir.join("tokens.json")));
+        let issued = auth_store
+            .issue_tokens("safety-client")
+            .await
+            .expect("issue token");
+        let token = issued["access_token"].as_str().unwrap().to_string();
+
+        let safety = Arc::new(SafetyControl::new(SecurityProfile::Standard));
+        let cfg = json!({
+            "fsRoot": dir.to_string_lossy().to_string(),
+            "shellPolicy": "unrestricted",
+            "defaultCapabilitiesEnabled": true,
+            "defaultTools": ["read_file", "write_file", "execute_shell"]
+        });
+
+        let mcp_path = "/safety-mcp";
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts(vec!["127.0.0.1".to_string(), "localhost".to_string()]);
+        let server_safety = safety.clone();
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || {
+                    Ok(AuraMcpServer::new_with_safety(
+                        None,
+                        cfg.clone(),
+                        None,
+                        server_safety.clone(),
+                    ))
+                },
+                Default::default(),
+                stream_config,
+            );
+        let web_state = Arc::new(WebState {
+            auth: auth_store.clone(),
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new(
+                "https://mcp.example.com/safety-mcp".into(),
+            )),
+            admin_secret_marker: Some("test:pw".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
+            safety: safety.clone(),
+            cimd_cache: Arc::new(cimd::CimdCache::new()),
+            cimd_allowed_hosts: Vec::new(),
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            vec![],
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base_mcp = format!("http://{addr}{mcp_path}");
+
+        // 1. MCP 2026-07-28 server/discover returns cacheScope: "private" & ttlMs: 0
+        let discover_resp = client
+            .post(&base_mcp)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "server/discover")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let discover_status = discover_resp.status().as_u16();
+        let discover_body = discover_resp.text().await.unwrap();
+        assert_eq!(discover_status, 200, "discover failed: {discover_body}");
+        let discover_json: Value = serde_json::from_str(&discover_body).unwrap();
+        assert_eq!(discover_json["result"]["cacheScope"], "private");
+        assert_eq!(discover_json["result"]["ttlMs"], 0);
+
+        // 2. tools/list in 2026-07-28 returns cacheScope: "private"
+        let list_resp = client
+            .post(&base_mcp)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/list")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let list_status = list_resp.status().as_u16();
+        let list_body = list_resp.text().await.unwrap();
+        assert_eq!(list_status, 200, "tools/list failed: {list_body}");
+        let list_json: Value = serde_json::from_str(&list_body).unwrap();
+        assert_eq!(list_json["result"]["cacheScope"], "private");
+
+        // 3. Hot-switch to Read-Only profile: tools/list hides write_file & execute_shell, and direct call fails closed
+        safety.set_profile(SecurityProfile::ReadOnly);
+        let ro_list_resp = client
+            .post(&base_mcp)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/list")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        let ro_list_json: Value = serde_json::from_slice(&ro_list_resp.bytes().await.unwrap()).unwrap();
+        let ro_names: Vec<&str> = ro_list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(ro_names.contains(&"read_file"));
+        assert!(!ro_names.contains(&"write_file"));
+        assert!(!ro_names.contains(&"execute_shell"));
+
+        let blocked_resp = client
+            .post(&base_mcp)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/call")
+            .header("Mcp-Name", "write_file")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        },
+                        "name": "write_file",
+                        "arguments": {
+                            "path": dir.join("blocked.txt").to_string_lossy().to_string(),
+                            "content": "should-not-write"
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_resp.status().as_u16(), 200);
+        let blocked_json: Value = serde_json::from_slice(&blocked_resp.bytes().await.unwrap()).unwrap();
+        assert_eq!(blocked_json["result"]["isError"], true);
+        assert!(!dir.join("blocked.txt").exists());
+
+        // 4. Engage Emergency Kill Switch: /mcp immediately returns HTTP 503
+        safety.set_kill_switch(true);
+        let kill_resp = client
+            .post(&base_mcp)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kill_resp.status().as_u16(), 503);
+
+        // Disengaging Kill Switch resumes traffic immediately
+        safety.set_kill_switch(false);
+        let resume_resp = client
+            .post(&base_mcp)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "server/discover")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resume_resp.status().as_u16(), 200);
+
+        cancel.cancel();
+        let _ = handle.await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oauth_cimd_and_one_time_pairing_code_flow() {
+        let dir = env::temp_dir().join(format!("aura-cimd-e2e-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let auth_store = Arc::new(AuthStore::load_from(dir.join("tokens.json")));
+        let cimd_cache = Arc::new(cimd::CimdCache::new());
+        let cimd_url = "https://claude.ai/oauth/client.json";
+        let redirect_uri = "https://claude.ai/api/mcp/auth_callback";
+        cimd_cache
+            .insert(
+                cimd_url.to_string(),
+                cimd::CimdMetadata {
+                    client_id: cimd_url.to_string(),
+                    client_name: "Claude Web".to_string(),
+                    redirect_uris: vec![redirect_uri.to_string()],
+                    token_endpoint_auth_method: "none".to_string(),
+                },
+                Duration::from_secs(300),
+            )
+            .await;
+
+        let mcp_path = "/cimd-mcp";
+        let stream_config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true);
+        let mcp_service: StreamableHttpService<AuraMcpServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                || Ok(AuraMcpServer::new(None, json!({}), None)),
+                Default::default(),
+                stream_config,
+            );
+        let web_state = Arc::new(WebState {
+            auth: auth_store.clone(),
+            mode: "cloudflare-named".into(),
+            resource_url: Arc::new(std::sync::RwLock::new(
+                "https://mcp.example.com/cimd-mcp".into(),
+            )),
+            admin_secret_marker: Some("test:strong-admin-pw".into()),
+            oauth_client_id: None,
+            oauth_client_secret_marker: None,
+            safety: Arc::new(SafetyControl::new(SecurityProfile::Standard)),
+            cimd_cache,
+            cimd_allowed_hosts: Vec::new(),
+        });
+        let router = build_mcp_router(
+            mcp_path,
+            mcp_service,
+            web_state,
+            crate::http_logger::HttpLoggerState::default(),
+            vec![],
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. SSRF CIMD URL (loopback) is rejected with 400
+        let ssrf_resp = client
+            .get(format!(
+                "{base}{mcp_path}/oauth/authorize?client_id=https%3A%2F%2F127.0.0.1%2Fclient.json&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge=abc&code_challenge_method=S256&response_type=code"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf_resp.status().as_u16(), 400);
+
+        // 2. Valid CIMD client_id renders consent page with CIMD Host & Redirect URI
+        let verifier = "cimd-verifier-0123456789abcdef0123456789abcdef";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let get_resp = client
+            .get(format!(
+                "{base}{mcp_path}/oauth/authorize?client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&response_type=code&state=s1",
+                url::form_urlencoded::byte_serialize(cimd_url.as_bytes()).collect::<String>(),
+                url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect::<String>(),
+                challenge
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status().as_u16(), 200);
+        let html = get_resp.text().await.unwrap();
+        assert!(html.contains("Claude Web"));
+        assert!(html.contains("CIMD Host"));
+        assert!(html.contains("claude.ai"));
+        assert!(html.contains(redirect_uri));
+
+        // 3. One-time pairing code authorizes once and is immediately consumed (replay fails 401)
+        let (pairing_code, _) = auth_store.create_pairing_code().await;
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("client_id", cimd_url)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("response_type", "code")
+            .append_pair("state", "s1")
+            .append_pair("password", &pairing_code)
+            .finish();
+
+        let post_resp = client
+            .post(format!("{base}{mcp_path}/oauth/authorize"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status().as_u16(), 303);
+        let location = post_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let parsed_loc = Url::parse(&location).unwrap();
+        let auth_code = parsed_loc
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("authorization code in redirect");
+
+        // Replaying the exact same pairing code must fail with 401
+        let replay_resp = client
+            .post(format!("{base}{mcp_path}/oauth/authorize"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status().as_u16(), 401);
+
+        // 4. Token exchange succeeds for CIMD public client (no client_secret)
+        let token_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", &auth_code)
+            .append_pair("client_id", cimd_url)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("code_verifier", verifier)
+            .finish();
+        let token_resp = client
+            .post(format!("{base}{mcp_path}/oauth/token"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(token_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(token_resp.status().as_u16(), 200);
+        let token_json: Value = serde_json::from_slice(&token_resp.bytes().await.unwrap()).unwrap();
+        assert!(token_json["access_token"].as_str().is_some());
+
+        cancel.cancel();
+        let _ = handle.await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

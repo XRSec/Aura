@@ -457,3 +457,66 @@ test('Tailscale Funnel UI, funnelPort selector, shim & collapsible guide card', 
   assert.match(shimSrc, /inspectTailscaleStatus:\s*\(binaryPath,\s*funnelPort\)\s*=>\s*invoke\('inspect_tailscale_status'/);
   assert.match(shimSrc, /'tailscale-funnel':\s*\{[\s\S]*?funnelPort:\s*443/);
 });
+
+test('Cloudflare Named Tunnel auto-fills empty cfConfigPath & wires Safety Control + Pairing Code UI', () => {
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'src/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer.js'), 'utf8');
+  const shimSrc = fs.readFileSync(path.join(repoRoot, 'src/tauri-shim.js'), 'utf8');
+
+  // A-3: reloadCfConfigFiles auto-fills empty input with configs[0] and refreshes hostnames
+  assert.match(
+    rendererSrc,
+    /async function reloadCfConfigFiles\(\)\s*\{[\s\S]*?if \(!configInput\.value\.trim\(\)\)\s*\{\s*configInput\.value = configs\[0\];\s*autoFilled = true;\s*\}[\s\S]*?if \(autoFilled\)\s*\{\s*await reloadCfHostnames\(\);\s*updateDirtyState\(\);\s*\}/
+  );
+
+  // P0-2 & P0-3 UI elements
+  assert.match(htmlSrc, /id="safety-control-block"/);
+  assert.match(htmlSrc, /id="kill-switch-toggle"/);
+  assert.match(htmlSrc, /id="safety-profile-segmented"/);
+  assert.match(htmlSrc, /data-safety-profile="readonly"/);
+  assert.match(htmlSrc, /data-safety-profile="standard"/);
+  assert.match(htmlSrc, /data-safety-profile="power"/);
+  assert.match(htmlSrc, /id="generate-pairing-code-btn"/);
+  assert.match(htmlSrc, /id="pairing-code-display"/);
+  assert.match(htmlSrc, /Auto: CIMD \+ DCR \+ PKCE/);
+
+  // Tauri shim bindings
+  assert.match(shimSrc, /getSafetyState:\s*\(\)\s*=>\s*invoke\('get_safety_state'\)/);
+  assert.match(shimSrc, /setKillSwitch:\s*engaged\s*=>\s*invoke\('set_kill_switch'/);
+  assert.match(shimSrc, /setSecurityProfile:\s*profile\s*=>\s*invoke\('set_security_profile'/);
+  assert.match(shimSrc, /generatePairingCode:\s*\(\)\s*=>\s*invoke\('generate_pairing_code'\)/);
+  assert.match(shimSrc, /onSafetyStateChanged:\s*callback\s*=>\s*on\('safety-state-changed'/);
+});
+
+test('Lazy Mode preset, Extra Mounted Folders, Checkpoints, and Doctor UI + IPC wiring', () => {
+  const htmlSrc = fs.readFileSync(path.join(repoRoot, 'src/index.html'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(repoRoot, 'src/renderer.js'), 'utf8');
+  const shimSrc = fs.readFileSync(path.join(repoRoot, 'src/tauri-shim.js'), 'utf8');
+
+  // Lazy mode + multi-folder + sensitive guard UI
+  assert.match(htmlSrc, /data-safety-profile="power"[^>]*data-i18n="Power \(Lazy\)"/);
+  assert.match(htmlSrc, /id="lazy-mode-preset-btn"/);
+  assert.match(htmlSrc, /id="pick-fs-root-btn"/);
+  assert.match(htmlSrc, /id="add-mounted-folder-btn"/);
+  assert.match(htmlSrc, /id="mounted-folders-list"/);
+  assert.match(htmlSrc, /id="protect-sensitive-toggle"/);
+
+  // Checkpoints & Doctor tabs
+  assert.match(htmlSrc, /id="log-subtab-checkpoints"[^>]*data-stream="checkpoints"/);
+  assert.match(htmlSrc, /id="log-subtab-doctor"[^>]*data-stream="doctor"/);
+  assert.match(htmlSrc, /id="checkpoints-container"/);
+  assert.match(htmlSrc, /id="doctor-container"/);
+
+  // Renderer handlers + i18n
+  assert.match(rendererSrc, /'Power \(Lazy\)':\s*'强力 \(懒人\)'/);
+  assert.match(rendererSrc, /function renderMountedFolders\(\)/);
+  assert.match(rendererSrc, /async function renderCheckpointsPanel\(\)/);
+  assert.match(rendererSrc, /async function renderDoctorPanel\(\)/);
+
+  // Tauri shim bindings
+  assert.match(shimSrc, /pickFolder:\s*\(\)\s*=>\s*invoke\('pick_folder'\)/);
+  assert.match(shimSrc, /listCheckpoints:\s*\(\)\s*=>\s*invoke\('list_checkpoints'\)/);
+  assert.match(shimSrc, /restoreCheckpoint:\s*id\s*=>\s*invoke\('restore_checkpoint'/);
+  assert.match(shimSrc, /clearCheckpoints:\s*\(\)\s*=>\s*invoke\('clear_checkpoints'\)/);
+  assert.match(shimSrc, /runDoctor:\s*\(\)\s*=>\s*invoke\('run_doctor'\)/);
+});
