@@ -2963,7 +2963,7 @@ async fn run_aura_config_with_logging_prep(
                         effective
                             .get("securityProfile")
                             .and_then(Value::as_str)
-                            .unwrap_or("standard"),
+                            .unwrap_or("power"),
                     )
                     .as_str(),
                     config::config_path(),
@@ -3007,7 +3007,7 @@ async fn run_aura_config_with_logging_prep(
                         effective
                             .get("securityProfile")
                             .and_then(Value::as_str)
-                            .unwrap_or("standard"),
+                            .unwrap_or("power"),
                     )
                     .as_str(),
                     config::config_path(),
@@ -3773,7 +3773,7 @@ impl RuntimeControl {
             initial_cfg
                 .get("securityProfile")
                 .and_then(Value::as_str)
-                .unwrap_or("standard"),
+                .unwrap_or("power"),
         );
         Self {
             inner: Arc::new(Mutex::new(RuntimeInner {

@@ -311,16 +311,16 @@
     validateSslFiles: async () => ({ valid: false, error: 'Tauri runtime unavailable' }),
     getSafetyState: async () => ({
       killSwitch: false,
-      securityProfile: stubConfig.securityProfile || 'standard',
-      readOnly: (stubConfig.securityProfile || 'standard') === 'readonly'
+      securityProfile: stubConfig.securityProfile || 'power',
+      readOnly: (stubConfig.securityProfile || 'power') === 'readonly'
     }),
     setKillSwitch: async engaged => ({
       killSwitch: Boolean(engaged),
-      securityProfile: stubConfig.securityProfile || 'standard',
-      readOnly: (stubConfig.securityProfile || 'standard') === 'readonly'
+      securityProfile: stubConfig.securityProfile || 'power',
+      readOnly: (stubConfig.securityProfile || 'power') === 'readonly'
     }),
     setSecurityProfile: async profile => {
-      stubConfig.securityProfile = profile || 'standard';
+      stubConfig.securityProfile = profile || 'power';
       return {
         killSwitch: false,
         securityProfile: stubConfig.securityProfile,

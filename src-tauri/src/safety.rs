@@ -24,8 +24,8 @@ impl SecurityProfile {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "readonly" | "read-only" | "read_only" => Self::ReadOnly,
-            "power" => Self::Power,
-            _ => Self::Standard,
+            "standard" => Self::Standard,
+            _ => Self::Power,
         }
     }
 }

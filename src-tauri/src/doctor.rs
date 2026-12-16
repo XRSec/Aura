@@ -158,7 +158,7 @@ pub async fn run_doctor(
     let profile = safety
         .get("securityProfile")
         .and_then(Value::as_str)
-        .unwrap_or("standard");
+        .unwrap_or("power");
     let shell_policy = effective_cfg
         .get("shellPolicy")
         .and_then(Value::as_str)
@@ -169,7 +169,7 @@ pub async fn run_doctor(
             title: "Safety Profile & Kill Switch".into(),
             status: "error",
             detail: "Emergency Kill Switch is ENGAGED — all /mcp requests return HTTP 503.".into(),
-            hint: Some("Turn off Kill Switch in Connect or the System Tray to resume.".into()),
+            hint: Some("Turn off Kill Switch in Connect to resume.".into()),
         });
     } else {
         let mode_desc = match profile {

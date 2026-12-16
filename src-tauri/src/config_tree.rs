@@ -641,7 +641,7 @@ const NODES: &[ConfigNode] = &[
     ro_leaf(
         "/runtime/killSwitch",
         "/runtime",
-        "Whether Aura's local emergency Kill Switch is engaged (read-only; can only be toggled from the local tray or desktop UI).",
+        "Whether Aura's local emergency Kill Switch is engaged (read-only; can only be toggled from the desktop UI).",
         schema_boolean,
     ),
     ro_leaf(

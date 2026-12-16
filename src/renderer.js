@@ -92,7 +92,7 @@
     'Auto: CIMD + DCR + PKCE': '自动：CIMD + DCR + PKCE',
     'Real-Time Safety Control': '实时安全控制面',
     'Emergency Kill Switch': '一键急停熔断（Kill Switch）',
-    'Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions. Also available in the system tray.': '立即暂停全部 /mcp 请求（返回 HTTP 503）并中止正在执行的 Shell / Pi 任务；系统托盘也可随时切换。',
+    'Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions.': '立即暂停全部 /mcp 请求（返回 HTTP 503）并中止正在执行的 Shell / Pi 任务。',
     'Safety Profile': '安全档位（热切）',
     'Hot-switch without restarting. Read-Only blocks writes/shell; Standard uses Sandbox rules; Power (Lazy) unlocks all shell commands & local paths.': '无需重启隧道或重做 OAuth。只读熔断拦截写入与 Shell；标准按沙箱规则运行；强力（懒人）全放行所有 Shell 命令与本机路径。',
     'Read-Only': '只读熔断',
@@ -724,7 +724,7 @@
     const killSwitch = !!safety?.killSwitch;
     const profile = ['readonly', 'standard', 'power'].includes(safety?.securityProfile)
       ? safety.securityProfile
-      : 'standard';
+      : 'power';
     state.killSwitch = killSwitch;
     state.securityProfile = profile;
 
@@ -5966,7 +5966,7 @@
 
     document.querySelectorAll('#safety-profile-segmented .segmented-tab').forEach(btn => {
       btn.addEventListener('click', async () => {
-        const profile = btn.dataset.safetyProfile || 'standard';
+        const profile = btn.dataset.safetyProfile || 'power';
         try {
           const snapshot = await window.api.setSecurityProfile(profile);
           renderSafetyState(snapshot);

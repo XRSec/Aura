@@ -2239,13 +2239,13 @@
           <div class="section-block" id="safety-control-block">
             <div class="section-head">
               <h2 class="section-title" data-i18n="Real-Time Safety Control">Real-Time Safety Control</h2>
-              <span class="pill-tag" id="safety-status-pill" data-i18n="Standard">Standard</span>
+              <span class="pill-tag is-cyan" id="safety-status-pill" data-i18n="Power (Lazy)">Power (Lazy)</span>
             </div>
             <div class="surface-group">
               <div class="pref-row">
                 <div>
                   <div class="pref-label" data-i18n="Emergency Kill Switch">Emergency Kill Switch</div>
-                  <div class="pref-hint" id="kill-switch-hint" data-i18n="Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions. Also available in the system tray.">Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions. Also available in the system tray.</div>
+                  <div class="pref-hint" id="kill-switch-hint" data-i18n="Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions.">Immediately pauses all /mcp requests (HTTP 503) and aborts active Shell / Pi executions.</div>
                 </div>
                 <div style="display:flex; justify-content:flex-end;">
                   <button type="button" class="switch-btn" id="kill-switch-toggle" role="switch" aria-checked="false" aria-label="Emergency Kill Switch"></button>
@@ -2259,8 +2259,8 @@
                 <div class="segmented" id="safety-profile-segmented" role="radiogroup" aria-label="Safety Profile">
                   <span class="segmented-slider" aria-hidden="true"></span>
                   <button type="button" class="segmented-tab" data-safety-profile="readonly" role="radio" aria-checked="false" data-i18n="Read-Only">Read-Only</button>
-                  <button type="button" class="segmented-tab is-active" data-safety-profile="standard" role="radio" aria-checked="true" data-i18n="Standard">Standard</button>
-                  <button type="button" class="segmented-tab" data-safety-profile="power" role="radio" aria-checked="false" data-i18n="Power (Lazy)">Power (Lazy)</button>
+                  <button type="button" class="segmented-tab" data-safety-profile="standard" role="radio" aria-checked="false" data-i18n="Standard">Standard</button>
+                  <button type="button" class="segmented-tab is-active" data-safety-profile="power" role="radio" aria-checked="true" data-i18n="Power (Lazy)">Power (Lazy)</button>
                 </div>
               </div>
             </div>

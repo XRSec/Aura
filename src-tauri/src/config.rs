@@ -186,7 +186,7 @@ fn normalize_mounted_folders(value: Option<&Value>) -> Value {
 }
 
 fn normalize_security_profile(value: Option<&Value>) -> String {
-    crate::safety::SecurityProfile::parse(value.and_then(Value::as_str).unwrap_or("standard"))
+    crate::safety::SecurityProfile::parse(value.and_then(Value::as_str).unwrap_or("power"))
         .as_str()
         .to_string()
 }
@@ -221,7 +221,7 @@ pub fn default_config() -> Value {
         "shellPolicy": "unrestricted",
         "shellAllowlist": [],
         "shellDenylist": [],
-        "securityProfile": "standard",
+        "securityProfile": "power",
         "cimdAllowedHosts": [],
         "tokenValidity": "24h",
         "oauthClientId": "",

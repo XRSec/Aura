@@ -328,7 +328,6 @@ async fn save_config(
             .unwrap_or(false),
     );
     runtime.sync_live_config(&updated).await;
-    sync_tray_safety_items(&app, &runtime.safety_state());
     Ok(config_for_frontend(
         &updated,
         cfg.get("tunnelMode").and_then(Value::as_str),
@@ -703,7 +702,6 @@ async fn set_kill_switch(
     engaged: bool,
 ) -> Result<Value, String> {
     let snapshot = runtime.set_kill_switch(&app, engaged);
-    sync_tray_safety_items(&app, &snapshot);
     Ok(snapshot)
 }
 
@@ -714,7 +712,6 @@ async fn set_security_profile(
     profile: String,
 ) -> Result<Value, String> {
     let snapshot = runtime.set_security_profile(&app, &profile).await?;
-    sync_tray_safety_items(&app, &snapshot);
     Ok(snapshot)
 }
 
@@ -730,30 +727,6 @@ async fn generate_pairing_code(
     }))
 }
 
-struct TraySafetyItems {
-    kill_switch: tauri::menu::CheckMenuItem<tauri::Wry>,
-    profile_readonly: tauri::menu::CheckMenuItem<tauri::Wry>,
-    profile_standard: tauri::menu::CheckMenuItem<tauri::Wry>,
-    profile_power: tauri::menu::CheckMenuItem<tauri::Wry>,
-}
-
-fn sync_tray_safety_items(app: &tauri::AppHandle, snapshot: &Value) {
-    let Some(items) = app.try_state::<TraySafetyItems>() else {
-        return;
-    };
-    let kill = snapshot
-        .get("killSwitch")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let profile = snapshot
-        .get("securityProfile")
-        .and_then(Value::as_str)
-        .unwrap_or("standard");
-    let _ = items.kill_switch.set_checked(kill);
-    let _ = items.profile_readonly.set_checked(profile == "readonly");
-    let _ = items.profile_standard.set_checked(profile == "standard");
-    let _ = items.profile_power.set_checked(profile == "power");
-}
 
 struct QuitState(std::sync::atomic::AtomicBool);
 
@@ -837,108 +810,17 @@ pub fn run() {
 
             let _ = app.set_menu(app_menu);
 
-            // 2. Setup Tray Icon Menu with Emergency Kill Switch & Security Profile hot-switching
-            let initial_safety = app.state::<runtime::RuntimeManager>().safety_state();
-            let init_kill = initial_safety
-                .get("killSwitch")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let init_profile = initial_safety
-                .get("securityProfile")
-                .and_then(Value::as_str)
-                .unwrap_or("standard");
-
-            let tray_kill_i = tauri::menu::CheckMenuItem::with_id(
-                app,
-                "tray_kill_switch",
-                "Emergency Kill Switch (Pause MCP)",
-                true,
-                init_kill,
-                None::<&str>,
-            )?;
-            let tray_sep_1 = tauri::menu::PredefinedMenuItem::separator(app)?;
-            let tray_profile_ro_i = tauri::menu::CheckMenuItem::with_id(
-                app,
-                "tray_profile_readonly",
-                "Safety Profile: Read-Only (Fuse)",
-                true,
-                init_profile == "readonly",
-                None::<&str>,
-            )?;
-            let tray_profile_std_i = tauri::menu::CheckMenuItem::with_id(
-                app,
-                "tray_profile_standard",
-                "Safety Profile: Standard",
-                true,
-                init_profile == "standard",
-                None::<&str>,
-            )?;
-            let tray_profile_pwr_i = tauri::menu::CheckMenuItem::with_id(
-                app,
-                "tray_profile_power",
-                "Safety Profile: Power (Lazy · Full Access)",
-                true,
-                init_profile == "power",
-                None::<&str>,
-            )?;
-            let tray_sep_2 = tauri::menu::PredefinedMenuItem::separator(app)?;
+            // 2. Setup Minimal Tray Icon Menu (Safety controls live in the desktop panel)
             let tray_show_i =
                 tauri::menu::MenuItem::with_id(app, "tray_show", "Show Aura", true, None::<&str>)?;
             let tray_quit_i =
                 tauri::menu::MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?;
 
-            app.manage(TraySafetyItems {
-                kill_switch: tray_kill_i.clone(),
-                profile_readonly: tray_profile_ro_i.clone(),
-                profile_standard: tray_profile_std_i.clone(),
-                profile_power: tray_profile_pwr_i.clone(),
-            });
-
-            let tray_menu = tauri::menu::Menu::with_items(
-                app,
-                &[
-                    &tray_kill_i,
-                    &tray_sep_1,
-                    &tray_profile_ro_i,
-                    &tray_profile_std_i,
-                    &tray_profile_pwr_i,
-                    &tray_sep_2,
-                    &tray_show_i,
-                    &tray_quit_i,
-                ],
-            )?;
+            let tray_menu = tauri::menu::Menu::with_items(app, &[&tray_show_i, &tray_quit_i])?;
 
             let mut tray = tauri::tray::TrayIconBuilder::with_id("aura-tray")
                 .menu(&tray_menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    "tray_kill_switch" => {
-                        let runtime = app.state::<runtime::RuntimeManager>();
-                        let current = runtime
-                            .safety_state()
-                            .get("killSwitch")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let next = runtime.set_kill_switch(app, !current);
-                        sync_tray_safety_items(app, &next);
-                    }
-                    "tray_profile_readonly"
-                    | "tray_profile_standard"
-                    | "tray_profile_power" => {
-                        let target = match event.id().as_ref() {
-                            "tray_profile_readonly" => "readonly",
-                            "tray_profile_power" => "power",
-                            _ => "standard",
-                        }
-                        .to_string();
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let runtime = handle.state::<runtime::RuntimeManager>();
-                            if let Ok(snapshot) = runtime.set_security_profile(&handle, &target).await
-                            {
-                                sync_tray_safety_items(&handle, &snapshot);
-                            }
-                        });
-                    }
                     "tray_quit" => {
                         app.state::<QuitState>()
                             .0
